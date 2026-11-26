@@ -1,0 +1,22 @@
+[package]
+name = "majestix-vk"
+version = "0.1.0"
+authors = ["Zinedin Polic"]
+edition = "2024"
+rust-version = "1.100.0"
+description = "A safe Vulkan call layer over ash: handles that cannot outlive the GPU's use of them, frames, typestate command buffers"
+license = "MIT OR Apache-2.0"
+categories = ["graphics", "rendering::graphics-api"]
+
+[dependencies]
+ash = "0.38.0"
+# The waterfall (`Plan`), `Pod`, memory types per use.
+numerobis = { version = "0.5.6", default-features = false, features = ["vulkan"] }
+
+# The project's standard: clippy::pedantic, with the exceptions reasoned
+# where they are (`#[allow(..., reason = "...")]`).
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

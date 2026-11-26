@@ -1,0 +1,274 @@
+//! The generation table: which handles of a device are live.
+//!
+//! Every handle the layer hands out names a slot here and the slot's
+//! generation at the time. Retiring bumps the generation, so a stale copy
+//! of the handle (retired, or from another device) no longer matches.
+//! Checking is one atomic load, without a lock: the slots live in chunks
+//! that never move once allocated.
+//!
+//! A generation is odd while its slot is live and even while it is free.
+
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::SeqCst};
+use std::sync::{Mutex, OnceLock, PoisonError};
+
+use crate::handle::Kind;
+
+const CHUNK_BITS: u32 = 10;
+const CHUNK: usize = 1 << CHUNK_BITS;
+/// 4096 chunks of 1024: four million live handles per device.
+const CHUNKS: usize = 1 << 12;
+
+/// Which slot of which device's table, at which generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Id {
+    pub(crate) device: u32,
+    pub(crate) slot: u32,
+    pub(crate) generation: u32,
+}
+
+/// What destroying a handle takes: its kind, the raw handle, and the
+/// memory it owns (0 for none).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Dead {
+    pub kind: Kind,
+    pub raw: u64,
+    pub memory: u64,
+}
+
+struct Entry {
+    generation: AtomicU32,
+    kind: AtomicU8,
+    raw: AtomicU64,
+    memory: AtomicU64,
+}
+
+impl Entry {
+    const fn new() -> Self {
+        Self {
+            generation: AtomicU32::new(0),
+            kind: AtomicU8::new(0),
+            raw: AtomicU64::new(0),
+            memory: AtomicU64::new(0),
+        }
+    }
+}
+
+struct Free {
+    list: Vec<u32>,
+    next: u32,
+}
+
+pub(crate) struct Registry {
+    device: u32,
+    chunks: Box<[OnceLock<Box<[Entry]>>]>,
+    free: Mutex<Free>,
+}
+
+impl Registry {
+    pub fn new(device: u32) -> Self {
+        Self {
+            device,
+            chunks: (0..CHUNKS).map(|_| OnceLock::new()).collect(),
+            free: Mutex::new(Free {
+                list: Vec::new(),
+                next: 0,
+            }),
+        }
+    }
+
+    fn entry(&self, slot: u32) -> Option<&Entry> {
+        let chunk = self.chunks.get((slot >> CHUNK_BITS) as usize)?.get()?;
+        chunk.get(slot as usize & (CHUNK - 1))
+    }
+
+    /// Files a live handle and returns its id.
+    ///
+    /// # Panics
+    ///
+    /// With four million handles of the device live.
+    pub fn insert(&self, kind: Kind, raw: u64, memory: u64) -> Id {
+        let mut free = self.free.lock().unwrap_or_else(PoisonError::into_inner);
+        let slot = if let Some(slot) = free.list.pop() {
+            slot
+        } else {
+            let slot = free.next;
+            assert!(
+                (slot as usize) < CHUNK * CHUNKS,
+                "more than {} live Vulkan handles on one device",
+                CHUNK * CHUNKS
+            );
+            free.next += 1;
+            slot
+        };
+        drop(free);
+        let chunk = self.chunks[(slot >> CHUNK_BITS) as usize]
+            .get_or_init(|| (0..CHUNK).map(|_| Entry::new()).collect());
+        let entry = &chunk[slot as usize & (CHUNK - 1)];
+        entry.kind.store(kind as u8, SeqCst);
+        entry.raw.store(raw, SeqCst);
+        entry.memory.store(memory, SeqCst);
+        // Even (free) to odd (live).
+        let generation = entry.generation.fetch_add(1, SeqCst).wrapping_add(1);
+        debug_assert_eq!(generation % 2, 1);
+        Id {
+            device: self.device,
+            slot,
+            generation,
+        }
+    }
+
+    pub fn is_live(&self, id: Id) -> bool {
+        id.device == self.device
+            && self
+                .entry(id.slot)
+                .is_some_and(|e| e.generation.load(SeqCst) == id.generation)
+    }
+
+    /// Marks `id` dead and frees its slot. `None` when it was not live
+    /// (retired before, or from another device): exactly one caller gets
+    /// the handle to destroy.
+    pub fn remove(&self, id: Id) -> Option<Dead> {
+        if id.device != self.device {
+            return None;
+        }
+        let entry = self.entry(id.slot)?;
+        entry
+            .generation
+            .compare_exchange(id.generation, id.generation.wrapping_add(1), SeqCst, SeqCst)
+            .ok()?;
+        let dead = Dead {
+            kind: Kind::from_u8(entry.kind.load(SeqCst)),
+            raw: entry.raw.load(SeqCst),
+            memory: entry.memory.load(SeqCst),
+        };
+        self.free
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .list
+            .push(id.slot);
+        Some(dead)
+    }
+
+    /// Every handle still live, marked dead: what the device destroys when
+    /// it goes.
+    pub fn drain(&mut self) -> Vec<Dead> {
+        let next = self
+            .free
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .next;
+        let mut dead = Vec::new();
+        for slot in 0..next {
+            let Some(entry) = self.entry(slot) else {
+                continue;
+            };
+            let generation = entry.generation.load(SeqCst);
+            if generation % 2 == 1 {
+                entry.generation.store(generation.wrapping_add(1), SeqCst);
+                dead.push(Dead {
+                    kind: Kind::from_u8(entry.kind.load(SeqCst)),
+                    raw: entry.raw.load(SeqCst),
+                    memory: entry.memory.load(SeqCst),
+                });
+            }
+        }
+        dead
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retire_makes_copies_stale() {
+        let registry = Registry::new(7);
+        let a = registry.insert(Kind::Buffer, 0x10, 0x20);
+        let copy = a;
+        assert!(registry.is_live(copy));
+        let dead = registry.remove(a).unwrap();
+        assert_eq!(
+            dead,
+            Dead {
+                kind: Kind::Buffer,
+                raw: 0x10,
+                memory: 0x20
+            }
+        );
+        assert!(!registry.is_live(copy));
+        assert_eq!(registry.remove(copy), None, "retired twice");
+    }
+
+    #[test]
+    fn reused_slot_has_new_generation() {
+        let registry = Registry::new(1);
+        let a = registry.insert(Kind::Image, 1, 0);
+        registry.remove(a).unwrap();
+        let b = registry.insert(Kind::Image, 2, 0);
+        assert_eq!(a.slot, b.slot);
+        assert_ne!(a.generation, b.generation);
+        assert!(!registry.is_live(a));
+        assert!(registry.is_live(b));
+    }
+
+    #[test]
+    fn other_device() {
+        let one = Registry::new(1);
+        let two = Registry::new(2);
+        let a = one.insert(Kind::Sampler, 1, 0);
+        let b = two.insert(Kind::Sampler, 1, 0);
+        assert_eq!(a.slot, b.slot);
+        assert!(!two.is_live(a));
+        assert_eq!(two.remove(a), None);
+        assert!(two.is_live(b));
+    }
+
+    #[test]
+    fn unknown_slot_is_not_live() {
+        let registry = Registry::new(1);
+        let forged = Id {
+            device: 1,
+            slot: 5000,
+            generation: 1,
+        };
+        assert!(!registry.is_live(forged));
+        assert_eq!(registry.remove(forged), None);
+    }
+
+    #[test]
+    fn drain_takes_the_live_ones() {
+        let mut registry = Registry::new(1);
+        let a = registry.insert(Kind::Buffer, 1, 0);
+        let _b = registry.insert(Kind::Image, 2, 3);
+        let c = registry.insert(Kind::Semaphore, 4, 0);
+        registry.remove(a).unwrap();
+        let raws: Vec<u64> = registry.drain().iter().map(|d| d.raw).collect();
+        assert_eq!(raws, [2, 4]);
+        assert!(!registry.is_live(c));
+    }
+
+    #[test]
+    fn crosses_chunks() {
+        let registry = Registry::new(1);
+        let ids: Vec<Id> = (0..(CHUNK as u64 + 10))
+            .map(|i| registry.insert(Kind::Buffer, i, 0))
+            .collect();
+        assert!(ids.iter().all(|&id| registry.is_live(id)));
+        assert_eq!(ids.last().unwrap().slot as usize, CHUNK + 9);
+    }
+
+    #[test]
+    fn one_remover_wins() {
+        let registry = Registry::new(1);
+        for _ in 0..100 {
+            let id = registry.insert(Kind::Buffer, 1, 0);
+            let wins: usize = std::thread::scope(|s| {
+                let handles: Vec<_> = (0..4)
+                    .map(|_| s.spawn(|| usize::from(registry.remove(id).is_some())))
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).sum()
+            });
+            assert_eq!(wins, 1);
+        }
+    }
+}

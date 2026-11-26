@@ -1,0 +1,339 @@
+//! The frame ring: frames in flight, each with its fence and command pool,
+//! and the epochs the retire queue counts.
+
+use std::cell::{Cell, RefCell};
+use std::sync::Arc;
+use std::sync::atomic::Ordering::SeqCst;
+
+use ash::vk;
+
+use crate::command::{Recorded, Recording};
+use crate::device::{Device, Queue, Shared};
+use crate::error::{Error, Result};
+use crate::handle::Semaphore;
+
+struct SlotState {
+    fence: vk::Fence,
+    pool: vk::CommandPool,
+    buffers: Vec<vk::CommandBuffer>,
+    used: usize,
+    /// The fence was submitted and has not been waited for.
+    pending: bool,
+}
+
+/// The frames in flight of a device: one ring per device, as the retire
+/// queue counts its frames.
+///
+/// [`begin`](Self::begin) waits for the slot's last frame, destroys what
+/// every finished frame retired, and hands out the [`Frame`] that command
+/// buffers are recorded in and submitted with.
+pub struct Frames {
+    shared: Arc<Shared>,
+    family: u32,
+    slots: Vec<SlotState>,
+}
+
+/// Which slot of the ring a frame uses: what [`Mapped`](crate::Mapped)
+/// rings are indexed by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Slot {
+    pub(crate) device: u32,
+    pub(crate) index: u32,
+    pub(crate) count: u32,
+}
+
+impl Slot {
+    #[must_use]
+    pub fn index(&self) -> u32 {
+        self.index
+    }
+
+    /// The ring's slot count.
+    #[must_use]
+    pub fn count(&self) -> u32 {
+        self.count
+    }
+}
+
+impl Frames {
+    /// A ring of `count` frames whose command buffers go to queues of
+    /// `queue`'s family.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::FramesTaken`] when the device has a ring already, else out
+    /// of memory.
+    ///
+    /// # Panics
+    ///
+    /// With `count` 0, or `queue` of another device.
+    pub fn new(device: &Device, queue: &Queue, count: u32) -> Result<Self> {
+        assert!(count > 0, "a ring of no frames");
+        assert!(
+            Arc::ptr_eq(&device.shared, &queue.shared),
+            "queue of another device"
+        );
+        let shared = device.shared.clone();
+        shared
+            .frames
+            .compare_exchange(0, count, SeqCst, SeqCst)
+            .map_err(|_| Error::FramesTaken)?;
+        let mut frames = Self {
+            shared,
+            family: queue.family(),
+            slots: Vec::new(),
+        };
+        for _ in 0..count {
+            let s = &*frames.shared;
+            let info = vk::CommandPoolCreateInfo::default()
+                .flags(vk::CommandPoolCreateFlags::TRANSIENT)
+                .queue_family_index(frames.family);
+            // SAFETY: a family the device has a queue of.
+            let pool = unsafe { s.raw.create_command_pool(&info, None)? };
+            // SAFETY: an empty create info.
+            let fence = match unsafe { s.raw.create_fence(&vk::FenceCreateInfo::default(), None) } {
+                Ok(f) => f,
+                Err(e) => {
+                    // SAFETY: unused.
+                    unsafe { s.raw.destroy_command_pool(pool, None) };
+                    return Err(e.into());
+                }
+            };
+            frames.slots.push(SlotState {
+                fence,
+                pool,
+                buffers: Vec::new(),
+                used: 0,
+                pending: false,
+            });
+        }
+        Ok(frames)
+    }
+
+    #[must_use]
+    #[expect(clippy::cast_possible_truncation, reason = "made from a u32")]
+    pub fn count(&self) -> u32 {
+        self.slots.len() as u32
+    }
+
+    #[must_use]
+    pub fn device_id(&self) -> u32 {
+        self.shared.id
+    }
+
+    /// The next frame: waits until its slot's last frame has finished,
+    /// then destroys what every finished frame retired.
+    ///
+    /// # Errors
+    ///
+    /// When the device is lost.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the index is below the slot count"
+    )]
+    pub fn begin(&mut self) -> Result<Frame<'_>> {
+        let shared = self.shared.clone();
+        let epoch = shared.epoch.load(SeqCst);
+        let n = self.slots.len() as u64;
+        let index = (epoch % n) as usize;
+        let slot = &mut self.slots[index];
+        if slot.pending {
+            // SAFETY: our fence, submitted.
+            unsafe { shared.raw.wait_for_fences(&[slot.fence], true, u64::MAX)? };
+            slot.pending = false;
+        }
+        // The slot held frame `epoch - n`, and every older frame was
+        // waited for when the frame after it in its slot began.
+        shared.collect(epoch.saturating_sub(n));
+        // SAFETY: every buffer of the pool belongs to the finished frame.
+        unsafe {
+            shared
+                .raw
+                .reset_command_pool(slot.pool, vk::CommandPoolResetFlags::empty())?;
+        };
+        slot.used = 0;
+        let count = self.count();
+        Ok(Frame {
+            slot: Slot {
+                device: shared.id,
+                index: index as u32,
+                count,
+            },
+            shared,
+            frames: RefCell::new(self),
+            epoch,
+            index,
+            recording: Cell::new(false),
+        })
+    }
+}
+
+impl Drop for Frames {
+    fn drop(&mut self) {
+        let s = &*self.shared;
+        for slot in &self.slots {
+            // SAFETY: our fences and pools; each pool is done once its
+            // fence has signalled.
+            unsafe {
+                if slot.pending {
+                    let _ = s.raw.wait_for_fences(&[slot.fence], true, u64::MAX);
+                }
+                s.raw.destroy_command_pool(slot.pool, None);
+                s.raw.destroy_fence(slot.fence, None);
+            }
+        }
+        s.frames.store(0, SeqCst);
+        // Every frame has finished, and none is being recorded.
+        s.collect(u64::MAX);
+    }
+}
+
+/// One frame being recorded. Command buffers are recorded from it one at a
+/// time ([`record`](Self::record)), on its thread, and handed back to
+/// [`submit`](Self::submit). Dropping it without submitting skips the
+/// frame.
+pub struct Frame<'a> {
+    shared: Arc<Shared>,
+    frames: RefCell<&'a mut Frames>,
+    epoch: u64,
+    index: usize,
+    slot: Slot,
+    recording: Cell<bool>,
+}
+
+impl Frame<'_> {
+    /// The frame's number, counting from 1.
+    #[must_use]
+    pub fn number(&self) -> u64 {
+        self.epoch
+    }
+
+    /// The slot of the ring it uses.
+    #[must_use]
+    pub fn slot(&self) -> Slot {
+        self.slot
+    }
+
+    /// A primary command buffer to record. One at a time: finish or drop
+    /// it before the next.
+    ///
+    /// # Errors
+    ///
+    /// Out of memory.
+    ///
+    /// # Panics
+    ///
+    /// While another recording of the frame is open.
+    pub fn record(&self) -> Result<Recording<'_>> {
+        assert!(
+            !self.recording.replace(true),
+            "one recording at a time per frame"
+        );
+        let s = &*self.shared;
+        let cmd = (|| -> Result<vk::CommandBuffer> {
+            let mut frames = self.frames.borrow_mut();
+            let slot = &mut frames.slots[self.index];
+            if slot.used == slot.buffers.len() {
+                let info = vk::CommandBufferAllocateInfo::default()
+                    .command_pool(slot.pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1);
+                // SAFETY: the slot's pool, which only this frame uses.
+                let new = unsafe { s.raw.allocate_command_buffers(&info)? };
+                slot.buffers.extend(new);
+            }
+            let cmd = slot.buffers[slot.used];
+            slot.used += 1;
+            let begin = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            // SAFETY: reset with its pool when the frame began.
+            unsafe { s.raw.begin_command_buffer(cmd, &begin)? };
+            Ok(cmd)
+        })();
+        match cmd {
+            Ok(cmd) => Ok(Recording::new(
+                s,
+                cmd,
+                self.epoch,
+                Some((&self.recording, self.slot)),
+            )),
+            Err(e) => {
+                self.recording.set(false);
+                Err(e)
+            }
+        }
+    }
+
+    /// Submits the frame's command buffers to `queue`, after `waits` (each
+    /// with the stages that wait), signalling `signals` and the slot's
+    /// fence.
+    ///
+    /// # Errors
+    ///
+    /// Out of memory, or the device is lost. The frame is skipped then.
+    ///
+    /// # Panics
+    ///
+    /// When a command buffer is of another frame, `queue` of another
+    /// device or queue family, or a semaphore stale.
+    pub fn submit(
+        mut self,
+        queue: &Queue,
+        commands: impl IntoIterator<Item = Recorded>,
+        waits: &[(Semaphore, vk::PipelineStageFlags)],
+        signals: &[Semaphore],
+    ) -> Result<()> {
+        let s = &*self.shared;
+        assert!(
+            Arc::ptr_eq(&queue.shared, &self.shared),
+            "queue of another device"
+        );
+        let frames = self.frames.get_mut();
+        assert_eq!(
+            queue.family(),
+            frames.family,
+            "queue of another family than the frames'"
+        );
+        let cmds: Vec<vk::CommandBuffer> = commands
+            .into_iter()
+            .map(|r| {
+                assert!(
+                    r.device == s.id && r.epoch == self.epoch,
+                    "command buffer of another frame"
+                );
+                r.raw
+            })
+            .collect();
+        for (semaphore, _) in waits {
+            s.check(semaphore);
+        }
+        for semaphore in signals {
+            s.check(semaphore);
+        }
+        let wait_raw: Vec<_> = waits.iter().map(|(w, _)| w.raw).collect();
+        let stages: Vec<_> = waits.iter().map(|&(_, st)| st).collect();
+        let signal_raw: Vec<_> = signals.iter().map(|w| w.raw).collect();
+        let submit = vk::SubmitInfo::default()
+            .wait_semaphores(&wait_raw)
+            .wait_dst_stage_mask(&stages)
+            .command_buffers(&cmds)
+            .signal_semaphores(&signal_raw);
+        let slot = &mut frames.slots[self.index];
+        // SAFETY: the slot's fence, waited for when the frame began.
+        unsafe { s.raw.reset_fences(&[slot.fence])? };
+        let submitted = queue.with_raw(|q| {
+            // SAFETY: buffers of this frame, recorded and ended; live
+            // semaphores; the queue is locked.
+            unsafe { s.raw.queue_submit(q, &[submit], slot.fence) }
+        });
+        slot.pending = submitted.is_ok();
+        submitted.map_err(Into::into)
+    }
+}
+
+impl Drop for Frame<'_> {
+    fn drop(&mut self) {
+        // What is retired from now on goes under the next frame.
+        self.shared.epoch.store(self.epoch + 1, SeqCst);
+    }
+}
