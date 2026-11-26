@@ -13,7 +13,9 @@
 //!   a handle under the frame being recorded and destroys it once that
 //!   frame (and every one before it) has finished. As nothing can be
 //!   destroyed another way, every handle a command buffer names is alive
-//!   until its fence.
+//!   until its fence. What depends on a retired handle goes with it: a
+//!   swapchain's images, the descriptor sets that name a buffer, view,
+//!   image or sampler.
 //! - **Handles are `Copy` and carry their device.** Each holds its slot in
 //!   the device's generation table instead of an `Arc`; every command
 //!   checks it (one atomic load), so a stale handle (retired, or from
@@ -22,50 +24,72 @@
 //!   behaviour in safe code.
 //! - **Command buffers as typestate.** A [`Recording`] takes copies,
 //!   barriers and dispatches; [`Recording::begin_pass`] gives an
-//!   [`InPass`], which takes draws. Ranges are checked against the buffer
-//!   or image they lie in. A frame records one command buffer at a time,
-//!   on its own thread (it is `!Sync`).
-//! - **Mapped memory as slices.** A [`Mapped`] ring hands out the `&mut
-//!   [T]` of the frame being recorded only, `T:`
+//!   [`InPass`], which takes draws; both deref to [`Commands`]. Ranges are
+//!   checked against the buffer or image they lie in. A frame records one
+//!   command buffer at a time, on its own thread (it is `!Sync`).
+//! - **Memory in shared blocks.** Buffers and images take ranges of
+//!   `vkAllocateMemory` blocks per memory type ([`MemoryUse`]), host memory
+//!   first past the VRAM budget; host-visible blocks stay mapped.
+//! - **Mapped memory as slices.** A [`Mapped`] ring (or one slot's buffer)
+//!   hands out the `&mut [T]` of the frame being recorded only, `T:`
 //!   [`Pod`](numerobis::elem::Pod).
+//! - **Descriptor sets written once** ([`Device::create_descriptor_set`])
+//!   from the layer's handles, checked against their layout, bound with
+//!   their dynamic offsets checked.
 //! - **Routes from the plan.** Barriers go through `vkCmdPipelineBarrier2`
 //!   or are lowered to `vkCmdPipelineBarrier`; passes through dynamic
-//!   rendering or a render pass with framebuffers. The host keeps one code
-//!   path per feature, on a Vulkan 1.0 floor.
+//!   rendering or a render pass with framebuffers, and pipelines
+//!   ([`Device::create_graphics_pipeline`]) are made for either. The host
+//!   keeps one code path per feature, on a Vulkan 1.0 floor.
+//! - **Swapchains** ([`Presenter`]) acquire, present and recreate by
+//!   numerobis's policy.
 //!
 //! What stays the host's job: image layouts and barriers between passes
 //! (correctness, not memory safety), what shaders read, and the calls the
 //! layer doesn't wrap yet, through [`Device::raw`] and
-//! [`Recording::raw`], which take `unsafe` as before.
+//! [`Commands::raw`], which take `unsafe` as before.
 //!
 //! The device is created by the host from a numerobis
 //! [`Plan`](numerobis::vulkan::Plan), then handed over with
 //! [`Device::adopt`].
 
-pub mod barrier;
-mod command;
-mod device;
+//! # The tree, by what it is for
+//!
+//! - [`device`]: the device, its queues, the handles it makes, uploads.
+//! - [`memory`]: where resources live; mapped rings and buffers.
+//! - [`sync`]: frames in flight, barriers.
+//! - [`command`]: recording: transfers, compute, passes and draws, queries.
+//! - [`render`]: passes, pipelines, descriptor sets.
+//! - [`present`]: the swapchain of a surface.
+//! - [`format`](mod@format): what copies need to know about formats.
+//!
+//! The types used everywhere are re-exported here.
+
+mod base;
+pub mod command;
+pub mod device;
 mod error;
-pub mod format;
-mod frame;
-mod handle;
-mod mapped;
-mod pass;
-mod registry;
-mod retire;
+pub mod memory;
+pub mod present;
+pub mod render;
+pub mod sync;
 
 pub use ash;
 pub use numerobis;
 
-pub use barrier::{Barriers, BufferBarrier, ImageBarrier, MemoryBarrier, Scope};
-pub use command::{InPass, Recorded, Recording};
+pub use base::format;
+pub use base::handle::{
+    Buffer, DescriptorPool, DescriptorSet, DescriptorSetLayout, Event, Fence, Framebuffer, Handle,
+    Id, Image, ImageView, Kind, Pipeline, PipelineCache, PipelineLayout, QueryPool, RenderPass,
+    Sampler, Semaphore, ShaderModule, Simple, Swapchain,
+};
+pub use command::{Commands, InPass, Recorded, Recording};
 pub use device::{Binding, BufferDesc, Device, ImageDesc, Queue, ViewDesc};
 pub use error::{Error, Result};
-pub use frame::{Frame, Frames, Slot};
-pub use handle::{
-    Buffer, DescriptorPool, DescriptorSetLayout, Event, Fence, Framebuffer, Handle, Id, Image,
-    ImageView, Kind, Pipeline, PipelineCache, PipelineLayout, QueryPool, RenderPass, Sampler,
-    Semaphore, ShaderModule, Simple, Swapchain,
+pub use memory::{BLOCK_CAP, Mapped, MemoryUse, Warning};
+pub use present::{Acquired, PresentConfig, Presenter};
+pub use render::{
+    Attachment, DepthBias, DepthTest, Descriptor, Graphics, Pass, PipelineTarget, Shader, Target,
+    Write,
 };
-pub use mapped::Mapped;
-pub use pass::{Attachment, Pass, PipelineTarget, Target};
+pub use sync::{Barriers, BufferBarrier, Frame, Frames, ImageBarrier, MemoryBarrier, Scope, Slot};

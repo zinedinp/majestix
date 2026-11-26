@@ -1,0 +1,610 @@
+//! The device: its handles, the retire queue, memory, queues.
+//!
+//! - `create.rs`: the handles the layer makes and adopts.
+//! - `immediate.rs`: recording outside the frames, uploads.
+//! - `route.rs`: how a command the plan granted is reached.
+//! - `deps.rs`: which handles go stale with which.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+
+use ash::vk::{self, Handle as _};
+use numerobis::vulkan::alloc::AllocationCount;
+use numerobis::vulkan::{Capability, Memory, Plan};
+
+use crate::base::handle::{Handle, Id, Kind};
+use crate::base::registry::{Dead, Registry};
+use crate::base::retire::Retired;
+use crate::error::{Error, Result};
+use crate::memory::{Allocator, Warning};
+
+mod create;
+mod deps;
+mod immediate;
+mod route;
+
+use deps::Deps;
+pub(crate) use route::{DrawCount, Rendering, Sync2, Via};
+
+pub use create::{Binding, BufferDesc, ImageDesc, ViewDesc};
+
+static NEXT_DEVICE: AtomicU32 = AtomicU32::new(1);
+
+/// The epoch of command buffers recorded by [`Device::run_now`]: never a
+/// frame's, so they can't be handed to [`Frame::submit`](crate::Frame::submit).
+pub(crate) const IMMEDIATE: u64 = u64::MAX;
+
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The limits the layer checks against or aligns to.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Limits {
+    pub uniform_align: u64,
+    pub storage_align: u64,
+    pub texel_align: u64,
+    pub push_constants: u32,
+    pub uniform_range: u32,
+    pub storage_range: u32,
+    pub timestamp_period: f32,
+}
+
+struct QueueSlot {
+    family: u32,
+    index: u32,
+    raw: Mutex<vk::Queue>,
+}
+
+/// The command pool and fence [`Device::run_now`] records and waits with,
+/// one per queue family.
+struct Immediate {
+    family: u32,
+    pool: vk::CommandPool,
+    fence: vk::Fence,
+}
+
+pub(crate) struct Shared {
+    pub id: u32,
+    pub instance: ash::Instance,
+    pub physical: vk::PhysicalDevice,
+    pub raw: ash::Device,
+    pub plan: Plan,
+    pub sync2: Option<Sync2>,
+    pub rendering: Option<Rendering>,
+    pub draw_count: Option<DrawCount>,
+    swapchain: OnceLock<Arc<ash::khr::swapchain::Device>>,
+    pub allocator: Allocator,
+    pub limits: Limits,
+    pub registry: Registry,
+    retired: Mutex<Retired>,
+    deps: Mutex<Deps>,
+    any_deps: AtomicBool,
+    /// The bindings of the set layouts the layer made.
+    pub layouts: Mutex<HashMap<Id, Arc<[Binding]>>>,
+    /// The pools descriptor sets come from, newest last.
+    pub descriptor_pools: Mutex<Vec<vk::DescriptorPool>>,
+    /// The epoch (frame) being recorded, or the next one between frames.
+    /// Starts at 1.
+    pub epoch: AtomicU64,
+    /// The frame ring's slot count, 0 while there is none.
+    pub frames: AtomicU32,
+    /// For [`Pass`](crate::Pass) and [`Target`](crate::Target) matching.
+    pub next_pass: AtomicU64,
+    queues: Vec<QueueSlot>,
+    immediate: Mutex<Vec<Immediate>>,
+}
+
+/// A logical device the layer owns: creates, checks and destroys its
+/// handles. Cheap to clone (an `Arc`); the `VkDevice` is destroyed with
+/// the last clone, its queues and frames, after waiting for it to go idle
+/// and destroying every handle still live.
+#[derive(Clone)]
+pub struct Device {
+    pub(crate) shared: Arc<Shared>,
+}
+
+/// A queue the device was created with. Submissions lock it, as Vulkan
+/// requires (`vkQueueSubmit` and `vkQueuePresentKHR` are externally
+/// synchronized on the queue).
+#[derive(Clone)]
+pub struct Queue {
+    pub(crate) shared: Arc<Shared>,
+    pub(crate) index: usize,
+}
+
+impl Device {
+    /// Takes over a device the host created from `plan`.
+    ///
+    /// # Errors
+    ///
+    /// When the device lacks a queue in `queues`.
+    ///
+    /// # Safety
+    ///
+    /// - `device` was created on `physical` of `instance`, with the
+    ///   extensions and feature bits of `plan` ([`Plan::extensions`],
+    ///   [`Plan::device_chain`]), and the queues `queues` lists as
+    ///   `(family, count)`.
+    /// - `instance` outlives the returned device and every clone, queue
+    ///   and frame ring of it.
+    /// - The host destroys neither `device` nor any handle it hands to the
+    ///   layer, and every command buffer it records and submits itself
+    ///   (through [`raw`](Self::raw)) has completed before a handle it
+    ///   names is retired.
+    pub unsafe fn adopt(
+        instance: &ash::Instance,
+        physical: vk::PhysicalDevice,
+        device: ash::Device,
+        plan: Plan,
+        queues: &[(u32, u32)],
+    ) -> Result<Self> {
+        // SAFETY: `physical` belongs to `instance` (the caller's promise).
+        let (properties, memory, families) = unsafe {
+            (
+                instance.get_physical_device_properties(physical),
+                instance.get_physical_device_memory_properties(physical),
+                instance.get_physical_device_queue_family_properties(physical),
+            )
+        };
+        // SAFETY: ash's struct is the C `VkPhysicalDeviceMemoryProperties`,
+        // filled by the driver.
+        let memory = unsafe { Memory::from_properties(std::ptr::from_ref(&memory).cast()) }
+            .ok_or(Error::NoMemoryType)?;
+        let mut slots = Vec::new();
+        for &(family, count) in queues {
+            let offered = families.get(family as usize).map_or(0, |f| f.queue_count);
+            if count > offered {
+                return Err(Error::NoQueue {
+                    family,
+                    index: count - 1,
+                });
+            }
+            for index in 0..count {
+                // SAFETY: the device was created with this queue.
+                let raw = unsafe { device.get_device_queue(family, index) };
+                slots.push(QueueSlot {
+                    family,
+                    index,
+                    raw: Mutex::new(raw),
+                });
+            }
+        }
+        let sync2 = Via::of(&plan, Capability::Synchronization2, || {
+            ash::khr::synchronization2::Device::new(instance, &device)
+        });
+        let rendering = Via::of(&plan, Capability::DynamicRendering, || {
+            ash::khr::dynamic_rendering::Device::new(instance, &device)
+        });
+        let draw_count = Via::of(&plan, Capability::DrawIndirectCount, || {
+            ash::khr::draw_indirect_count::Device::new(instance, &device)
+        });
+        let l = &properties.limits;
+        let allocator = Allocator::new(
+            memory,
+            &plan,
+            l.max_memory_allocation_count,
+            l.buffer_image_granularity,
+        );
+        let id = NEXT_DEVICE.fetch_add(1, SeqCst);
+        Ok(Self {
+            shared: Arc::new(Shared {
+                id,
+                instance: instance.clone(),
+                physical,
+                raw: device,
+                plan,
+                sync2,
+                rendering,
+                draw_count,
+                swapchain: OnceLock::new(),
+                allocator,
+                limits: Limits {
+                    uniform_align: l.min_uniform_buffer_offset_alignment,
+                    storage_align: l.min_storage_buffer_offset_alignment,
+                    texel_align: l.min_texel_buffer_offset_alignment,
+                    push_constants: l.max_push_constants_size,
+                    uniform_range: l.max_uniform_buffer_range,
+                    storage_range: l.max_storage_buffer_range,
+                    timestamp_period: l.timestamp_period,
+                },
+                registry: Registry::new(id),
+                retired: Mutex::new(Retired::default()),
+                deps: Mutex::new(Deps::default()),
+                any_deps: AtomicBool::new(false),
+                layouts: Mutex::new(HashMap::new()),
+                descriptor_pools: Mutex::new(Vec::new()),
+                epoch: AtomicU64::new(1),
+                frames: AtomicU32::new(0),
+                next_pass: AtomicU64::new(1),
+                queues: slots,
+                immediate: Mutex::new(Vec::new()),
+            }),
+        })
+    }
+
+    /// The ash device, for calls the layer doesn't wrap. Every one of them
+    /// is `unsafe`, and the three rules are the caller's there: handles
+    /// alive, nothing in flight changed, one thread per command buffer.
+    #[must_use]
+    pub fn raw(&self) -> &ash::Device {
+        &self.shared.raw
+    }
+
+    #[must_use]
+    pub fn instance(&self) -> &ash::Instance {
+        &self.shared.instance
+    }
+
+    #[must_use]
+    pub fn physical(&self) -> vk::PhysicalDevice {
+        self.shared.physical
+    }
+
+    /// The plan the device was created from.
+    #[must_use]
+    pub fn plan(&self) -> &Plan {
+        &self.shared.plan
+    }
+
+    /// The device's heaps and memory types.
+    #[must_use]
+    pub fn memory(&self) -> &Memory {
+        self.shared.allocator.memory()
+    }
+
+    /// The live `vkAllocateMemory` count against the device's limit.
+    #[must_use]
+    pub fn allocations(&self) -> &AllocationCount {
+        &self.shared.allocator.count
+    }
+
+    /// The memory blocks live: shared ones, and dedicated ones (a resource
+    /// of more than half a block).
+    #[must_use]
+    pub fn memory_blocks(&self) -> (usize, usize) {
+        self.shared.allocator.blocks()
+    }
+
+    /// Where [`Warning`]s go (to stderr until this is called): nearing
+    /// `maxMemoryAllocationCount`, VRAM past its budget. Each is said once
+    /// until its cause went away.
+    pub fn on_warning(&self, hook: impl Fn(Warning) + Send + Sync + 'static) {
+        self.shared.allocator.set_hook(Box::new(hook));
+    }
+
+    /// Nanoseconds per timestamp tick (`timestampPeriod`).
+    #[must_use]
+    pub fn timestamp_period(&self) -> f32 {
+        self.shared.limits.timestamp_period
+    }
+
+    /// Whether barriers go through `vkCmdPipelineBarrier2`.
+    #[must_use]
+    pub fn has_synchronization2(&self) -> bool {
+        self.shared.sync2.is_some()
+    }
+
+    /// Whether passes go through `vkCmdBeginRendering` instead of render
+    /// pass objects.
+    #[must_use]
+    pub fn has_dynamic_rendering(&self) -> bool {
+        self.shared.rendering.is_some()
+    }
+
+    /// Whether draws can take their count from a buffer
+    /// ([`InPass::draw_indexed_indirect_count`](crate::InPass::draw_indexed_indirect_count)).
+    #[must_use]
+    pub fn has_draw_indirect_count(&self) -> bool {
+        self.shared.draw_count.is_some()
+    }
+
+    /// The layout to write wherever Vulkan takes one (descriptors, a
+    /// pipeline's attachments): `layout` itself with `synchronization2`,
+    /// else the 1.0 layout for `aspect` (see [`barrier`](crate::sync::barrier)).
+    #[must_use]
+    pub fn layout(&self, layout: vk::ImageLayout, aspect: vk::ImageAspectFlags) -> vk::ImageLayout {
+        self.shared.layout(layout, aspect)
+    }
+
+    /// Whether `handle` is live on this device.
+    #[must_use]
+    pub fn is_live(&self, handle: &impl Handle) -> bool {
+        self.shared.registry.is_live(handle.id())
+    }
+
+    /// The queue `index` of `family`, as [`adopt`](Self::adopt) was told.
+    ///
+    /// # Errors
+    ///
+    /// When the device has no such queue.
+    pub fn queue(&self, family: u32, index: u32) -> Result<Queue> {
+        self.shared
+            .queues
+            .iter()
+            .position(|q| q.family == family && q.index == index)
+            .map(|index| Queue {
+                shared: self.shared.clone(),
+                index,
+            })
+            .ok_or(Error::NoQueue { family, index })
+    }
+
+    /// Destroys `handle` once the GPU is done with it: filed under the
+    /// frame being recorded (the next one between frames), destroyed when
+    /// that frame's fence has signalled. Every copy of it is stale from
+    /// now on, and so is what depends on it: a swapchain's images, the
+    /// descriptor sets that name it.
+    ///
+    /// `false` when it was stale already (retired before, with something
+    /// it depends on, or of another device): nothing happens then.
+    pub fn retire<H: Handle>(&self, handle: H) -> bool {
+        self.shared.retire_id(handle.id())
+    }
+
+    /// `vkDeviceWaitIdle`, then destroys what was retired before the frame
+    /// being recorded.
+    ///
+    /// # Errors
+    ///
+    /// When the device is lost.
+    pub fn wait_idle(&self) -> Result<()> {
+        let s = &*self.shared;
+        let queues: Vec<_> = s.queues.iter().map(|q| lock(&q.raw)).collect();
+        // SAFETY: every queue is locked, as vkDeviceWaitIdle requires.
+        let waited = unsafe { s.raw.device_wait_idle() };
+        drop(queues);
+        waited?;
+        // Without a frame ring nothing is being recorded but `run_now`'s,
+        // which pins its epoch.
+        let completed = if s.frames.load(SeqCst) == 0 {
+            u64::MAX
+        } else {
+            s.epoch.load(SeqCst) - 1
+        };
+        s.collect(completed);
+        Ok(())
+    }
+}
+
+/// Holds back the retire queue from the epoch it was made in: what is
+/// retired from then on stays until it is dropped.
+pub(crate) struct Pin<'a> {
+    shared: &'a Shared,
+    epoch: u64,
+}
+
+impl<'a> Pin<'a> {
+    pub fn new(shared: &'a Shared) -> Self {
+        let mut retired = lock(&shared.retired);
+        let epoch = shared.epoch.load(SeqCst);
+        retired.pin(epoch);
+        Self { shared, epoch }
+    }
+}
+
+impl Drop for Pin<'_> {
+    fn drop(&mut self) {
+        lock(&self.shared.retired).unpin(self.epoch);
+    }
+}
+
+impl Queue {
+    #[must_use]
+    pub fn family(&self) -> u32 {
+        self.shared.queues[self.index].family
+    }
+
+    /// Runs `f` with the raw queue locked, for calls the layer doesn't wrap.
+    pub fn with_raw<R>(&self, f: impl FnOnce(vk::Queue) -> R) -> R {
+        f(*lock(&self.shared.queues[self.index].raw))
+    }
+}
+
+impl Shared {
+    /// Panics unless `handle` is live on this device.
+    pub fn check<H: Handle>(&self, handle: &H) {
+        assert!(
+            self.registry.is_live(handle.id()),
+            "{} used after it (or a handle it names) was retired, or on another device",
+            H::NAME
+        );
+    }
+
+    pub fn layout(&self, layout: vk::ImageLayout, aspect: vk::ImageAspectFlags) -> vk::ImageLayout {
+        if self.sync2.is_some() {
+            layout
+        } else {
+            crate::sync::barrier::legacy_layout(layout, aspect)
+        }
+    }
+
+    /// The swapchain functions, loaded the first time.
+    pub fn swapchain_fns(&self) -> Arc<ash::khr::swapchain::Device> {
+        self.swapchain
+            .get_or_init(|| Arc::new(ash::khr::swapchain::Device::new(&self.instance, &self.raw)))
+            .clone()
+    }
+
+    /// Files `dead` under the epoch being recorded. Read after it was
+    /// marked dead: a recording that saw it live belongs to this epoch or
+    /// an earlier one.
+    pub fn file(&self, dead: Dead) {
+        let mut retired = lock(&self.retired);
+        let epoch = self.epoch.load(SeqCst);
+        retired.push(epoch, dead);
+    }
+
+    /// Marks `id` dead and files it, with everything that depends on it;
+    /// `false` when it was stale already.
+    pub fn retire_id(&self, id: Id) -> bool {
+        let Some(dead) = self.registry.remove(id) else {
+            return false;
+        };
+        if dead.kind == Kind::DescriptorSetLayout {
+            lock(&self.layouts).remove(&id);
+        }
+        self.file(dead);
+        if self.any_deps.load(SeqCst) {
+            let mut deps = lock(&self.deps);
+            deps.detach(id);
+            let mut stack = deps.children.remove(&id).unwrap_or_default();
+            while let Some(child) = stack.pop() {
+                deps.detach(child);
+                if let Some(dead) = self.registry.remove(child) {
+                    self.file(dead);
+                }
+                stack.extend(deps.children.remove(&child).unwrap_or_default());
+            }
+        }
+        true
+    }
+
+    /// Makes `child` go stale with each of `parents`. `false` when one of
+    /// them is stale already (nothing is recorded then). Checked under the
+    /// same lock retiring takes, so a parent retired meanwhile takes the
+    /// child with it.
+    pub fn depend(&self, child: Id, parents: &[Id]) -> bool {
+        let mut deps = lock(&self.deps);
+        if !parents.iter().all(|&p| self.registry.is_live(p)) {
+            return false;
+        }
+        self.any_deps.store(true, SeqCst);
+        for &p in parents {
+            deps.children.entry(p).or_default().push(child);
+        }
+        deps.parents
+            .entry(child)
+            .or_default()
+            .extend_from_slice(parents);
+        true
+    }
+
+    /// Destroys what every epoch up to `completed` has finished with.
+    pub fn collect(&self, completed: u64) {
+        let dead = lock(&self.retired).take(completed);
+        for d in dead {
+            // SAFETY: retired, and its epoch has completed.
+            unsafe { self.destroy(d) };
+        }
+    }
+
+    /// # Safety
+    ///
+    /// Nothing on the GPU uses `dead` any more, and it is not destroyed
+    /// otherwise.
+    pub unsafe fn destroy(&self, dead: Dead) {
+        let d = &self.raw;
+        let raw = dead.raw;
+        // SAFETY: the caller's promise; each raw value is of its kind.
+        unsafe {
+            match dead.kind {
+                Kind::Buffer => d.destroy_buffer(vk::Buffer::from_raw(raw), None),
+                Kind::Image => d.destroy_image(vk::Image::from_raw(raw), None),
+                Kind::SwapchainImage => {}
+                Kind::ImageView => d.destroy_image_view(vk::ImageView::from_raw(raw), None),
+                Kind::Sampler => d.destroy_sampler(vk::Sampler::from_raw(raw), None),
+                Kind::ShaderModule => {
+                    d.destroy_shader_module(vk::ShaderModule::from_raw(raw), None);
+                }
+                Kind::PipelineLayout => {
+                    d.destroy_pipeline_layout(vk::PipelineLayout::from_raw(raw), None);
+                }
+                Kind::Pipeline => d.destroy_pipeline(vk::Pipeline::from_raw(raw), None),
+                Kind::PipelineCache => {
+                    d.destroy_pipeline_cache(vk::PipelineCache::from_raw(raw), None);
+                }
+                Kind::DescriptorSetLayout => {
+                    d.destroy_descriptor_set_layout(vk::DescriptorSetLayout::from_raw(raw), None);
+                }
+                Kind::DescriptorPool => {
+                    d.destroy_descriptor_pool(vk::DescriptorPool::from_raw(raw), None);
+                }
+                Kind::DescriptorSet => {
+                    // The pool is externally synchronized: freed under the
+                    // lock that allocates from it.
+                    let _pools = lock(&self.descriptor_pools);
+                    let set = [vk::DescriptorSet::from_raw(raw)];
+                    let _ = d.free_descriptor_sets(vk::DescriptorPool::from_raw(dead.owner), &set);
+                    return;
+                }
+                Kind::RenderPass => d.destroy_render_pass(vk::RenderPass::from_raw(raw), None),
+                Kind::Framebuffer => d.destroy_framebuffer(vk::Framebuffer::from_raw(raw), None),
+                Kind::Semaphore => d.destroy_semaphore(vk::Semaphore::from_raw(raw), None),
+                Kind::Fence => d.destroy_fence(vk::Fence::from_raw(raw), None),
+                Kind::Event => d.destroy_event(vk::Event::from_raw(raw), None),
+                Kind::QueryPool => d.destroy_query_pool(vk::QueryPool::from_raw(raw), None),
+                Kind::Swapchain => {
+                    self.swapchain_fns()
+                        .destroy_swapchain(vk::SwapchainKHR::from_raw(raw), None);
+                }
+            }
+            if dead.owner != 0 {
+                self.allocator.free(d, dead.owner, dead.offset);
+            }
+        }
+    }
+
+    fn immediate(&self, family: u32) -> Result<Immediate> {
+        let info = vk::CommandPoolCreateInfo::default()
+            .flags(vk::CommandPoolCreateFlags::TRANSIENT)
+            .queue_family_index(family);
+        // SAFETY: a family the device has a queue of.
+        let pool = unsafe { self.raw.create_command_pool(&info, None)? };
+        // SAFETY: an empty create info.
+        let fence = match unsafe { self.raw.create_fence(&vk::FenceCreateInfo::default(), None) } {
+            Ok(f) => f,
+            Err(e) => {
+                // SAFETY: unused.
+                unsafe { self.raw.destroy_command_pool(pool, None) };
+                return Err(e.into());
+            }
+        };
+        Ok(Immediate {
+            family,
+            pool,
+            fence,
+        })
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        // SAFETY: the last owner: no queue, frame ring or recording is
+        // left, so after the wait nothing is in use.
+        unsafe {
+            let _ = self.raw.device_wait_idle();
+            let mut dead = self
+                .retired
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner)
+                .drain();
+            dead.extend(self.registry.drain());
+            dead.sort_by_key(|d| d.kind.order());
+            for d in dead {
+                self.destroy(d);
+            }
+            for i in self
+                .immediate
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner)
+                .drain(..)
+            {
+                self.raw.destroy_command_pool(i.pool, None);
+                self.raw.destroy_fence(i.fence, None);
+            }
+            for pool in self
+                .descriptor_pools
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner)
+                .drain(..)
+            {
+                self.raw.destroy_descriptor_pool(pool, None);
+            }
+            let raw = self.raw.clone();
+            self.allocator.drain(&raw);
+            self.raw.destroy_device(None);
+        }
+    }
+}

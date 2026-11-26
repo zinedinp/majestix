@@ -9,7 +9,7 @@
 
 use std::collections::VecDeque;
 
-use crate::registry::Dead;
+use crate::base::registry::Dead;
 
 #[derive(Default)]
 pub(crate) struct Retired {
@@ -69,13 +69,14 @@ impl Retired {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::handle::Kind;
+    use crate::base::handle::Kind;
 
     fn dead(raw: u64) -> Dead {
         Dead {
             kind: Kind::Buffer,
             raw,
-            memory: 0,
+            owner: 0,
+            offset: 0,
         }
     }
 

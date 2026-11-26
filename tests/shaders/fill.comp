@@ -1,0 +1,8 @@
+#version 450
+// Writes its invocation index plus the push constant into a storage buffer.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) buffer Out { uint values[]; } o;
+layout(push_constant) uniform Push { uint add; } p;
+void main() {
+    o.values[gl_GlobalInvocationID.x] = gl_GlobalInvocationID.x + p.add;
+}

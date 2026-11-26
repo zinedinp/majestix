@@ -12,7 +12,7 @@
 
 use ash::vk;
 
-use crate::handle::{Buffer, Image};
+use crate::base::handle::{Buffer, Image};
 
 /// One side of a dependency: the stages and the accesses in them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

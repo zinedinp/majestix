@@ -7,10 +7,10 @@ use std::sync::atomic::Ordering::SeqCst;
 
 use ash::vk;
 
+use crate::base::handle::Semaphore;
 use crate::command::{Recorded, Recording};
 use crate::device::{Device, Queue, Shared};
 use crate::error::{Error, Result};
-use crate::handle::Semaphore;
 
 struct SlotState {
     fence: vk::Fence,

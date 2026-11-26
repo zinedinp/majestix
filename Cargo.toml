@@ -1,12 +1,13 @@
 [package]
 name = "majestix-vk"
-version = "0.1.0"
+version = "0.1.1"
 authors = ["Zinedin Polic"]
 edition = "2024"
 rust-version = "1.100.0"
 description = "A safe Vulkan call layer over ash: handles that cannot outlive the GPU's use of them, frames, typestate command buffers"
 license = "MIT OR Apache-2.0"
 categories = ["graphics", "rendering::graphics-api"]
+repository = "https://github.com/zinedinp/majestix-vk"
 
 [dependencies]
 ash = "0.38.0"
@@ -20,3 +21,12 @@ pedantic = { level = "warn", priority = -1 }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
+
+# The swapchain test opens a Win32 window.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_LibraryLoader",
+] }

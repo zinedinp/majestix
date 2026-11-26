@@ -8,13 +8,14 @@
 //! without `synchronization2`), and barriers before and after move them,
 //! as dynamic rendering needs anyway.
 
+use std::sync::Arc;
 use std::sync::atomic::Ordering::SeqCst;
 
 use ash::vk::{self, Handle as _};
 
-use crate::device::{Device, Rendering, Shared};
+use crate::base::handle::{Framebuffer, ImageView, Kind, RenderPass};
+use crate::device::{Device, Shared, Via};
 use crate::error::Result;
-use crate::handle::{Framebuffer, ImageView, Kind, RenderPass};
 
 /// One attachment of a [`Pass`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,8 +49,13 @@ impl Attachment {
 }
 
 /// What a pass draws into: its attachments' formats and load and store
-/// operations, and on the render pass route the render pass.
+/// operations, and on the render pass route the render pass, which stays
+/// until the pass and every [`Target`] made for it are gone.
 pub struct Pass {
+    core: Arc<PassCore>,
+}
+
+struct PassCore {
     device: Device,
     key: u64,
     render: Option<RenderPass>,
@@ -67,11 +73,11 @@ pub enum PipelineTarget<'a> {
 }
 
 fn has_stencil(format: vk::Format) -> bool {
-    crate::format::aspect(format).contains(vk::ImageAspectFlags::STENCIL)
+    crate::base::format::aspect(format).contains(vk::ImageAspectFlags::STENCIL)
 }
 
 fn has_depth(format: vk::Format) -> bool {
-    crate::format::aspect(format).contains(vk::ImageAspectFlags::DEPTH)
+    crate::base::format::aspect(format).contains(vk::ImageAspectFlags::DEPTH)
 }
 
 impl Pass {
@@ -108,7 +114,7 @@ impl Pass {
                         )
                     }
                 };
-                let aspect = crate::format::aspect(a.format);
+                let aspect = crate::base::format::aspect(a.format);
                 let (load, store) =
                     ops(aspect
                         .intersects(vk::ImageAspectFlags::COLOR | vk::ImageAspectFlags::DEPTH));
@@ -159,37 +165,44 @@ impl Pass {
                 .subpasses(&subpasses);
             // SAFETY: the arrays outlive the call and name no handles.
             let raw = unsafe { s.raw.create_render_pass(&info, None)? };
-            let id = s.registry.insert(Kind::RenderPass, raw.as_raw(), 0);
+            let id = s.registry.insert(Kind::RenderPass, raw.as_raw(), 0, 0);
             Some(RenderPass { raw, id })
         };
         Ok(Self {
-            device: device.clone(),
-            key,
-            render: render_pass,
-            colors: colors.to_vec(),
-            color_formats: colors.iter().map(|a| a.format).collect(),
-            depth,
+            core: Arc::new(PassCore {
+                device: device.clone(),
+                key,
+                render: render_pass,
+                colors: colors.to_vec(),
+                color_formats: colors.iter().map(|a| a.format).collect(),
+                depth,
+            }),
         })
     }
 
     #[must_use]
     pub fn colors(&self) -> &[Attachment] {
-        &self.colors
+        &self.core.colors
     }
 
     #[must_use]
     pub fn depth(&self) -> Option<Attachment> {
-        self.depth
+        self.core.depth
+    }
+
+    pub(crate) fn device_id(&self) -> u32 {
+        self.core.device.shared.id
     }
 
     /// What its graphics pipelines are created with.
     #[must_use]
     pub fn pipeline_target(&self) -> PipelineTarget<'_> {
-        if let Some(rp) = self.render {
+        let core = &*self.core;
+        if let Some(rp) = core.render {
             PipelineTarget::RenderPass(rp.raw)
         } else {
-            let depth = self.depth.map_or(vk::Format::UNDEFINED, |d| d.format);
-            let stencil = self
+            let depth = core.depth.map_or(vk::Format::UNDEFINED, |d| d.format);
+            let stencil = core
                 .depth
                 .filter(|d| has_stencil(d.format))
                 .map_or(vk::Format::UNDEFINED, |d| d.format);
@@ -200,7 +213,7 @@ impl Pass {
             };
             PipelineTarget::Rendering(
                 vk::PipelineRenderingCreateInfo::default()
-                    .color_attachment_formats(&self.color_formats)
+                    .color_attachment_formats(&core.color_formats)
                     .depth_attachment_format(depth)
                     .stencil_attachment_format(stencil),
             )
@@ -208,7 +221,7 @@ impl Pass {
     }
 }
 
-impl Drop for Pass {
+impl Drop for PassCore {
     fn drop(&mut self) {
         if let Some(rp) = self.render {
             self.device.retire(rp);
@@ -219,9 +232,7 @@ impl Drop for Pass {
 /// The image views a [`Pass`] draws into, all of one extent; on the render
 /// pass route with its framebuffer.
 pub struct Target {
-    device: Device,
-    key: u64,
-    render_pass: Option<RenderPass>,
+    core: Arc<PassCore>,
     framebuffer: Option<Framebuffer>,
     colors: Vec<(ImageView, Attachment)>,
     depth: Option<(ImageView, Attachment)>,
@@ -240,22 +251,23 @@ impl Target {
     /// When a view is stale, the views don't match the pass's attachments
     /// (count, format, samples), or differ in extent.
     pub fn new(pass: &Pass, colors: &[ImageView], depth: Option<ImageView>) -> Result<Self> {
-        let s = &*pass.device.shared;
+        let core = &*pass.core;
+        let s = &*core.device.shared;
         assert_eq!(
             colors.len(),
-            pass.colors.len(),
+            core.colors.len(),
             "colour views for another pass"
         );
         assert_eq!(
             depth.is_some(),
-            pass.depth.is_some(),
+            core.depth.is_some(),
             "depth view for another pass"
         );
         let all: Vec<(ImageView, Attachment)> = colors
             .iter()
             .copied()
-            .zip(pass.colors.iter().copied())
-            .chain(depth.zip(pass.depth))
+            .zip(core.colors.iter().copied())
+            .chain(depth.zip(core.depth))
             .collect();
         let extent = all
             .first()
@@ -274,7 +286,7 @@ impl Target {
             width: extent.width,
             height: extent.height,
         };
-        let framebuffer = match pass.render {
+        let framebuffer = match core.render {
             None => None,
             Some(rp) => {
                 s.check(&rp);
@@ -287,15 +299,13 @@ impl Target {
                     .layers(1);
                 // SAFETY: live views matching the pass's attachments.
                 let raw = unsafe { s.raw.create_framebuffer(&info, None)? };
-                let id = s.registry.insert(Kind::Framebuffer, raw.as_raw(), 0);
+                let id = s.registry.insert(Kind::Framebuffer, raw.as_raw(), 0, 0);
                 Some(Framebuffer { raw, id })
             }
         };
-        let depth = depth.zip(pass.depth);
+        let depth = depth.zip(core.depth);
         Ok(Self {
-            device: pass.device.clone(),
-            key: pass.key,
-            render_pass: pass.render,
+            core: pass.core.clone(),
             framebuffer,
             colors: all.into_iter().take(colors.len()).collect(),
             depth,
@@ -307,10 +317,34 @@ impl Target {
         self.extent
     }
 
+    /// How many colour attachments it has.
+    pub(crate) fn color_count(&self) -> u32 {
+        u32::try_from(self.colors.len()).unwrap_or(u32::MAX)
+    }
+
+    /// The aspects of its depth attachment, empty without one.
+    pub(crate) fn depth_aspect(&self) -> vk::ImageAspectFlags {
+        self.depth
+            .map_or(vk::ImageAspectFlags::empty(), |(view, _)| {
+                crate::base::format::aspect(view.format())
+            })
+    }
+
+    /// The layers every view of it has.
+    pub(crate) fn layers(&self) -> u32 {
+        self.colors
+            .iter()
+            .map(|(view, _)| view)
+            .chain(self.depth.as_ref().map(|(view, _)| view))
+            .map(|view| view.range().layer_count)
+            .min()
+            .unwrap_or(1)
+    }
+
     /// The key of the pass it was made for.
     #[must_use]
     pub fn pass_key(&self) -> u64 {
-        self.key
+        self.core.key
     }
 
     /// Records the begin; `true` when it went through dynamic rendering.
@@ -320,7 +354,7 @@ impl Target {
         cmd: vk::CommandBuffer,
         clears: &[vk::ClearValue],
     ) -> bool {
-        assert_eq!(s.id, self.device.shared.id, "target of another device");
+        assert_eq!(s.id, self.core.device.shared.id, "target of another device");
         for (view, _) in self.colors.iter().chain(&self.depth) {
             s.check(view);
             assert!(s.registry.is_live(view.image), "view of a retired image");
@@ -346,7 +380,8 @@ impl Target {
                 .framebuffer
                 .expect("render pass route without a framebuffer");
             let rp = self
-                .render_pass
+                .core
+                .render
                 .expect("render pass route without a render pass");
             s.check(&fb);
             s.check(&rp);
@@ -406,8 +441,8 @@ impl Target {
         // SAFETY: live views; the attachment infos outlive the call.
         unsafe {
             match route {
-                Rendering::Core => s.raw.cmd_begin_rendering(cmd, &info),
-                Rendering::Khr(fns) => fns.cmd_begin_rendering(cmd, &info),
+                Via::Core => s.raw.cmd_begin_rendering(cmd, &info),
+                Via::Ext(fns) => fns.cmd_begin_rendering(cmd, &info),
             }
         }
         true
@@ -417,7 +452,7 @@ impl Target {
 impl Drop for Target {
     fn drop(&mut self) {
         if let Some(fb) = self.framebuffer {
-            self.device.retire(fb);
+            self.core.device.retire(fb);
         }
     }
 }

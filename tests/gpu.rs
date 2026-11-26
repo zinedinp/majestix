@@ -5,256 +5,16 @@
 //! `synchronization2` asked for, and with nothing asked for, which leaves
 //! render passes and `vkCmdPipelineBarrier`.
 
-use std::ffi::{CStr, c_void};
+mod common;
+
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
-use majestix_vk::ash::{self, vk};
-use majestix_vk::barrier::{BufferBarrier, ImageBarrier, Scope};
-use majestix_vk::numerobis::vulkan::alloc::Usage;
-use majestix_vk::numerobis::vulkan::{self as nv, ApiVersion, Capability as Cap, Offer, Probe};
+use common::both;
+use majestix_vk::ash::vk;
+use majestix_vk::sync::barrier::{BufferBarrier, ImageBarrier, Scope};
 use majestix_vk::{
-    Attachment, Barriers, BufferDesc, Device, Frames, ImageDesc, Mapped, Pass, Queue, Target,
-    ViewDesc,
+    Attachment, Barriers, BufferDesc, Frames, ImageDesc, Mapped, MemoryUse, Pass, Target, ViewDesc,
 };
-
-static ERRORS: AtomicUsize = AtomicUsize::new(0);
-
-unsafe extern "system" fn on_message(
-    severity: vk::DebugUtilsMessageSeverityFlagsEXT,
-    _types: vk::DebugUtilsMessageTypeFlagsEXT,
-    data: *const vk::DebugUtilsMessengerCallbackDataEXT<'_>,
-    _user: *mut c_void,
-) -> vk::Bool32 {
-    // SAFETY: the layer passes a valid callback data with a message.
-    let message = unsafe { CStr::from_ptr((*data).p_message) }.to_string_lossy();
-    if severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR) {
-        ERRORS.fetch_add(1, Ordering::SeqCst);
-        eprintln!("validation error: {message}");
-    } else {
-        eprintln!("validation: {message}");
-    }
-    vk::FALSE
-}
-
-struct Gpu {
-    _entry: ash::Entry,
-    instance: ash::Instance,
-    messenger: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
-    device: Option<Device>,
-    queue: Option<Queue>,
-    validated: bool,
-}
-
-impl Gpu {
-    fn device(&self) -> &Device {
-        self.device.as_ref().unwrap()
-    }
-
-    fn queue(&self) -> &Queue {
-        self.queue.as_ref().unwrap()
-    }
-}
-
-impl Drop for Gpu {
-    fn drop(&mut self) {
-        self.queue = None;
-        self.device = None;
-        // SAFETY: the device and everything of it is gone.
-        unsafe {
-            if let Some((fns, messenger)) = self.messenger.take() {
-                fns.destroy_debug_utils_messenger(messenger, None);
-            }
-            self.instance.destroy_instance(None);
-        }
-    }
-}
-
-/// A device of the first GPU with a graphics queue (a discrete one
-/// first), probed for `wanted`; `None` without a driver.
-#[expect(
-    clippy::too_many_lines,
-    reason = "instance, probe and device in one go"
-)]
-fn gpu(wanted: &[Cap]) -> Option<Gpu> {
-    // SAFETY: loading the system's Vulkan loader.
-    let entry = unsafe { ash::Entry::load() }.ok()?;
-    // SAFETY: plain queries of the loader.
-    let (loader, extensions, layers) = unsafe {
-        (
-            entry.try_enumerate_instance_version().ok().flatten(),
-            entry.enumerate_instance_extension_properties(None).ok()?,
-            entry.enumerate_instance_layer_properties().ok()?,
-        )
-    };
-    let names: Vec<&CStr> = extensions
-        .iter()
-        .filter_map(|e| e.extension_name_as_c_str().ok())
-        .collect();
-    let plan_instance = nv::Instance::new(
-        loader.and_then(ApiVersion::from_raw),
-        ApiVersion::V1_3,
-        names.iter().copied(),
-    );
-    let debug = names.contains(&ash::ext::debug_utils::NAME);
-    let mut ext_ptrs: Vec<_> = plan_instance
-        .extensions()
-        .iter()
-        .map(|e| e.as_ptr())
-        .collect();
-    if debug {
-        ext_ptrs.push(ash::ext::debug_utils::NAME.as_ptr());
-    }
-    let validation = c"VK_LAYER_KHRONOS_validation";
-    let validated = layers
-        .iter()
-        .any(|l| l.layer_name_as_c_str() == Ok(validation))
-        && debug;
-    let layer_ptrs = if validated {
-        vec![validation.as_ptr()]
-    } else {
-        Vec::new()
-    };
-    let app = vk::ApplicationInfo::default()
-        .application_name(c"majestix-vk tests")
-        .api_version(plan_instance.api.raw());
-    let info = vk::InstanceCreateInfo::default()
-        .flags(vk::InstanceCreateFlags::from_raw(plan_instance.flags))
-        .application_info(&app)
-        .enabled_extension_names(&ext_ptrs)
-        .enabled_layer_names(&layer_ptrs);
-    // SAFETY: a valid create info.
-    let instance = unsafe { entry.create_instance(&info, None) }.ok()?;
-    let messenger = validated.then(|| {
-        let fns = ash::ext::debug_utils::Instance::new(&entry, &instance);
-        let info = vk::DebugUtilsMessengerCreateInfoEXT::default()
-            .message_severity(
-                vk::DebugUtilsMessageSeverityFlagsEXT::ERROR
-                    | vk::DebugUtilsMessageSeverityFlagsEXT::WARNING,
-            )
-            .message_type(
-                vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION
-                    | vk::DebugUtilsMessageTypeFlagsEXT::GENERAL,
-            )
-            .pfn_user_callback(Some(on_message));
-        // SAFETY: a valid create info.
-        let messenger = unsafe { fns.create_debug_utils_messenger(&info, None) }.unwrap();
-        (fns, messenger)
-    });
-    let mut gpu = Gpu {
-        _entry: entry,
-        instance,
-        messenger,
-        device: None,
-        queue: None,
-        validated,
-    };
-    let instance = &gpu.instance;
-    // SAFETY: plain queries of a live instance.
-    let mut physicals = unsafe { instance.enumerate_physical_devices() }.ok()?;
-    physicals.sort_by_key(|&p| {
-        // SAFETY: as above.
-        let ty = unsafe { instance.get_physical_device_properties(p) }.device_type;
-        u8::from(ty != vk::PhysicalDeviceType::DISCRETE_GPU)
-    });
-    let (physical, family) = physicals.into_iter().find_map(|p| {
-        // SAFETY: as above.
-        let families = unsafe { instance.get_physical_device_queue_family_properties(p) };
-        families
-            .iter()
-            .position(|f| {
-                f.queue_flags
-                    .contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)
-            })
-            .map(|i| (p, u32::try_from(i).unwrap()))
-    })?;
-    // SAFETY: as above.
-    let (properties, offered) = unsafe {
-        (
-            instance.get_physical_device_properties(physical),
-            instance
-                .enumerate_device_extension_properties(physical)
-                .ok()?,
-        )
-    };
-    let offer = Offer::new(
-        plan_instance.api,
-        ApiVersion::from_raw(properties.api_version).unwrap_or(ApiVersion::V1_0),
-        offered
-            .iter()
-            .filter_map(|e| e.extension_name_as_c_str().ok()),
-    )
-    .with_instance(plan_instance.extensions().iter().copied());
-    let at_1_0 = offer.api() < ApiVersion::V1_1;
-    let mut probe = Probe::new(offer, wanted);
-    // SAFETY: the probe's chains are the plain C structs.
-    unsafe {
-        if at_1_0 {
-            *probe.core_features().cast::<vk::PhysicalDeviceFeatures>() =
-                instance.get_physical_device_features(physical);
-            *probe
-                .memory_properties()
-                .cast::<vk::PhysicalDeviceMemoryProperties>() =
-                instance.get_physical_device_memory_properties(physical);
-        } else {
-            instance.get_physical_device_features2(physical, &mut *probe.features2().cast());
-            instance.get_physical_device_memory_properties2(
-                physical,
-                &mut *probe.memory_properties2().cast(),
-            );
-        }
-    }
-    let plan = probe.plan();
-    let priorities = [1.0f32];
-    let queues = [vk::DeviceQueueCreateInfo::default()
-        .queue_family_index(family)
-        .queue_priorities(&priorities)];
-    let ext_ptrs: Vec<_> = plan.extensions().iter().map(|e| e.as_ptr()).collect();
-    let mut chain = plan.device_chain();
-    let mut info = vk::DeviceCreateInfo::default()
-        .queue_create_infos(&queues)
-        .enabled_extension_names(&ext_ptrs);
-    if plan.api < ApiVersion::V1_1 {
-        info.p_enabled_features = chain.core_features().cast();
-    } else {
-        info.p_next = chain.features2().cast_const();
-    }
-    // SAFETY: a create info from the plan, its chain alive.
-    let raw = unsafe { instance.create_device(physical, &info, None) }.ok()?;
-    drop(chain);
-    // SAFETY: created from `plan` with this queue; the instance outlives it
-    // (`Gpu` drops the device first).
-    let device = unsafe { Device::adopt(instance, physical, raw, plan, &[(family, 1)]) }.unwrap();
-    gpu.queue = Some(device.queue(family, 0).unwrap());
-    gpu.device = Some(device);
-    Some(gpu)
-}
-
-const MODERN: &[Cap] = &[Cap::DynamicRendering, Cap::Synchronization2];
-const LEGACY: &[Cap] = &[];
-
-/// Runs `test` on both routes.
-fn both(test: impl Fn(&Gpu)) {
-    for (name, wanted) in [("modern", MODERN), ("legacy", LEGACY)] {
-        let Some(gpu) = gpu(wanted) else {
-            eprintln!("no Vulkan device: skipped");
-            return;
-        };
-        let d = gpu.device();
-        eprintln!(
-            "{name}: validation {}, dynamic rendering {}, synchronization2 {}",
-            gpu.validated,
-            d.has_dynamic_rendering(),
-            d.has_synchronization2()
-        );
-        if wanted.is_empty() {
-            assert!(!d.has_dynamic_rendering() && !d.has_synchronization2());
-        }
-        test(&gpu);
-        drop(gpu);
-    }
-    assert_eq!(ERRORS.load(Ordering::SeqCst), 0, "validation errors");
-}
 
 const TRANSFER_WRITE: Scope = Scope::new(
     vk::PipelineStageFlags2::COPY,
@@ -281,13 +41,13 @@ fn ring_round_trip() {
         let queue = gpu.queue();
         let mut frames = Frames::new(device, queue, 2).unwrap();
         let usage = vk::BufferUsageFlags::TRANSFER_SRC;
-        let mut upload = Mapped::<u32>::new(device, &frames, 64, usage, Usage::Upload).unwrap();
+        let mut upload = Mapped::<u32>::new(device, &frames, 64, usage, MemoryUse::Upload).unwrap();
         let readback = Mapped::<u32>::new(
             device,
             &frames,
             64,
             vk::BufferUsageFlags::TRANSFER_DST,
-            Usage::Readback,
+            MemoryUse::Readback,
         )
         .unwrap();
         let both_ways = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
@@ -295,7 +55,7 @@ fn ring_round_trip() {
             .create_buffer(&BufferDesc {
                 size: 256,
                 usage: both_ways,
-                memory: Usage::Device,
+                memory: MemoryUse::Device,
             })
             .unwrap();
         let mut checked = 0;
@@ -311,7 +71,7 @@ fn ring_round_trip() {
                 .create_buffer(&BufferDesc {
                     size: 256,
                     usage: both_ways,
-                    memory: Usage::Device,
+                    memory: MemoryUse::Device,
                 })
                 .unwrap();
             let mut rec = frame.record().unwrap();
@@ -390,7 +150,7 @@ fn pass_clears() {
             &frames,
             256,
             vk::BufferUsageFlags::TRANSFER_DST,
-            Usage::Readback,
+            MemoryUse::Readback,
         )
         .unwrap();
         {
@@ -474,7 +234,7 @@ fn stale_handle_panics() {
         let desc = BufferDesc {
             size: 64,
             usage: vk::BufferUsageFlags::TRANSFER_DST,
-            memory: Usage::Device,
+            memory: MemoryUse::Device,
         };
         let stale = device.create_buffer(&desc).unwrap();
         device.retire(stale);
@@ -482,10 +242,7 @@ fn stale_handle_panics() {
             device.run_now(queue, |rec| rec.fill_buffer(stale, 0, 64, 0))
         }));
         assert!(used.is_err(), "a stale buffer was recorded");
-        assert!(
-            catch_unwind(AssertUnwindSafe(|| device.retire(stale))).is_err(),
-            "retired twice"
-        );
+        assert!(!device.retire(stale), "retired twice");
 
         let live = device.create_buffer(&desc).unwrap();
         device
@@ -500,8 +257,9 @@ fn stale_handle_panics() {
     });
 }
 
-/// Retired handles are destroyed by `wait_idle` without frames, and the
-/// device's drop destroys what is left.
+/// Retired handles are destroyed by `wait_idle` without frames, their
+/// block with the last of them, and the device's drop destroys what is
+/// left.
 #[test]
 fn wait_idle_destroys() {
     both(|gpu| {
@@ -514,12 +272,12 @@ fn wait_idle_destroys() {
                     .create_buffer(&BufferDesc {
                         size: 1024,
                         usage: vk::BufferUsageFlags::TRANSFER_DST,
-                        memory: Usage::Device,
+                        memory: MemoryUse::Device,
                     })
                     .unwrap()
             })
             .collect();
-        assert_eq!(device.allocations().live(), before + 4);
+        assert_eq!(device.allocations().live(), before + 1, "one shared block");
         device
             .run_now(queue, |rec| {
                 for &b in &buffers {
@@ -530,13 +288,166 @@ fn wait_idle_destroys() {
         for &b in &buffers[..3] {
             device.retire(b);
         }
+        device.wait_idle().unwrap();
         assert_eq!(
             device.allocations().live(),
-            before + 4,
-            "retired, not destroyed yet"
+            before + 1,
+            "the fourth keeps the block"
         );
+        device.retire(buffers[3]);
         device.wait_idle().unwrap();
-        assert_eq!(device.allocations().live(), before + 1);
-        // The fourth is left to the device's drop.
+        assert_eq!(
+            device.allocations().live(),
+            before,
+            "the block went with its last buffer"
+        );
+        let kept = device
+            .create_buffer(&BufferDesc {
+                size: 64,
+                usage: vk::BufferUsageFlags::TRANSFER_DST,
+                memory: MemoryUse::Device,
+            })
+            .unwrap();
+        // Left to the device's drop.
+        let _ = kept;
+    });
+}
+
+/// A cleared image blitted to half its size, copied texel for texel into
+/// a third, read back; timestamps around it, read once the frame finished.
+#[test]
+#[expect(clippy::too_many_lines, reason = "one frame records the whole chain")]
+fn blit_copy_and_timestamps() {
+    both(|gpu| {
+        let device = gpu.device();
+        let queue = gpu.queue();
+        let format = vk::Format::R8G8B8A8_UNORM;
+        let usage = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+        let big = device
+            .create_image(&ImageDesc::d2(format, 16, 16, usage))
+            .unwrap();
+        let half = device
+            .create_image(&ImageDesc::d2(format, 8, 8, usage))
+            .unwrap();
+        let copy = device
+            .create_image(&ImageDesc::d2(format, 8, 8, usage))
+            .unwrap();
+        let times = device
+            .create_query_pool(vk::QueryType::TIMESTAMP, 2)
+            .unwrap();
+        let mut frames = Frames::new(device, queue, 2).unwrap();
+        let readback = Mapped::<[u8; 4]>::new(
+            device,
+            &frames,
+            64,
+            vk::BufferUsageFlags::TRANSFER_DST,
+            MemoryUse::Readback,
+        )
+        .unwrap();
+        let to = |image, src, dst, old, new| ImageBarrier::whole(image, src, dst, old, new);
+        let (src, dst) = (
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+        );
+        let undefined = vk::ImageLayout::UNDEFINED;
+        let layers = vk::ImageSubresourceLayers {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let corner = |x, y| vk::Offset3D { x, y, z: 1 };
+        {
+            let frame = frames.begin().unwrap();
+            let mut rec = frame.record().unwrap();
+            let slot = rec.slot().unwrap();
+            rec.reset_query_pool(times, 0, 2);
+            rec.write_timestamp(vk::PipelineStageFlags::TOP_OF_PIPE, times, 0);
+            rec.barrier(&Barriers {
+                images: &[
+                    to(big, Scope::NONE, TRANSFER_WRITE, undefined, dst),
+                    to(half, Scope::NONE, TRANSFER_WRITE, undefined, dst),
+                    to(copy, Scope::NONE, TRANSFER_WRITE, undefined, dst),
+                ],
+                ..Barriers::default()
+            });
+            let color = vk::ClearColorValue {
+                float32: [1.0, 0.0, 1.0, 1.0],
+            };
+            rec.clear_color_image(big, dst, color, &[big.whole()]);
+            rec.barrier(&Barriers {
+                images: &[to(big, TRANSFER_WRITE, TRANSFER_READ, dst, src)],
+                ..Barriers::default()
+            });
+            rec.blit_image(
+                big,
+                src,
+                half,
+                dst,
+                &[vk::ImageBlit {
+                    src_subresource: layers,
+                    src_offsets: [vk::Offset3D::default(), corner(16, 16)],
+                    dst_subresource: layers,
+                    dst_offsets: [vk::Offset3D::default(), corner(8, 8)],
+                }],
+                vk::Filter::LINEAR,
+            );
+            rec.barrier(&Barriers {
+                images: &[to(half, TRANSFER_WRITE, TRANSFER_READ, dst, src)],
+                ..Barriers::default()
+            });
+            rec.copy_image(
+                half,
+                src,
+                copy,
+                dst,
+                &[vk::ImageCopy {
+                    src_subresource: layers,
+                    src_offset: vk::Offset3D::default(),
+                    dst_subresource: layers,
+                    dst_offset: vk::Offset3D::default(),
+                    extent: half.extent(),
+                }],
+            );
+            rec.barrier(&Barriers {
+                images: &[to(copy, TRANSFER_WRITE, TRANSFER_READ, dst, src)],
+                ..Barriers::default()
+            });
+            rec.copy_image_to_buffer(
+                copy,
+                src,
+                readback.buffer(),
+                &[vk::BufferImageCopy {
+                    buffer_offset: readback.offset(slot),
+                    buffer_row_length: 0,
+                    buffer_image_height: 0,
+                    image_subresource: layers,
+                    image_offset: vk::Offset3D::default(),
+                    image_extent: copy.extent(),
+                }],
+            );
+            rec.write_timestamp(vk::PipelineStageFlags::BOTTOM_OF_PIPE, times, 1);
+            let recorded = rec.finish().unwrap();
+            frame.submit(queue, [recorded], &[], &[]).unwrap();
+        }
+        drop(frames.begin().unwrap());
+        let frame = frames.begin().unwrap();
+        assert!(
+            readback
+                .get(&frame)
+                .iter()
+                .all(|&t| t == [255, 0, 255, 255])
+        );
+        let stamps = device
+            .query_results(times, 0, 2)
+            .unwrap()
+            .expect("frame finished");
+        assert!(stamps[1] >= stamps[0], "{stamps:?}");
+        drop(frame);
+        for image in [big, half, copy] {
+            device.retire(image);
+        }
+        device.retire(times);
+        device.wait_idle().unwrap();
     });
 }

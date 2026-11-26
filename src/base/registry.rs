@@ -11,7 +11,7 @@
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::SeqCst};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
-use crate::handle::Kind;
+use crate::base::handle::Kind;
 
 const CHUNK_BITS: u32 = 10;
 const CHUNK: usize = 1 << CHUNK_BITS;
@@ -26,20 +26,24 @@ pub struct Id {
     pub(crate) generation: u32,
 }
 
-/// What destroying a handle takes: its kind, the raw handle, and the
-/// memory it owns (0 for none).
+/// What destroying a handle takes: its kind, the raw handle, and what it
+/// owns: for buffers and images the memory block and the offset in it
+/// ([`Allocation::key`](crate::memory::Allocation)), for descriptor sets
+/// their pool. `owner` 0: nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Dead {
     pub kind: Kind,
     pub raw: u64,
-    pub memory: u64,
+    pub owner: u64,
+    pub offset: u64,
 }
 
 struct Entry {
     generation: AtomicU32,
     kind: AtomicU8,
     raw: AtomicU64,
-    memory: AtomicU64,
+    owner: AtomicU64,
+    offset: AtomicU64,
 }
 
 impl Entry {
@@ -48,7 +52,8 @@ impl Entry {
             generation: AtomicU32::new(0),
             kind: AtomicU8::new(0),
             raw: AtomicU64::new(0),
-            memory: AtomicU64::new(0),
+            owner: AtomicU64::new(0),
+            offset: AtomicU64::new(0),
         }
     }
 }
@@ -86,7 +91,7 @@ impl Registry {
     /// # Panics
     ///
     /// With four million handles of the device live.
-    pub fn insert(&self, kind: Kind, raw: u64, memory: u64) -> Id {
+    pub fn insert(&self, kind: Kind, raw: u64, owner: u64, offset: u64) -> Id {
         let mut free = self.free.lock().unwrap_or_else(PoisonError::into_inner);
         let slot = if let Some(slot) = free.list.pop() {
             slot
@@ -106,7 +111,8 @@ impl Registry {
         let entry = &chunk[slot as usize & (CHUNK - 1)];
         entry.kind.store(kind as u8, SeqCst);
         entry.raw.store(raw, SeqCst);
-        entry.memory.store(memory, SeqCst);
+        entry.owner.store(owner, SeqCst);
+        entry.offset.store(offset, SeqCst);
         // Even (free) to odd (live).
         let generation = entry.generation.fetch_add(1, SeqCst).wrapping_add(1);
         debug_assert_eq!(generation % 2, 1);
@@ -139,7 +145,8 @@ impl Registry {
         let dead = Dead {
             kind: Kind::from_u8(entry.kind.load(SeqCst)),
             raw: entry.raw.load(SeqCst),
-            memory: entry.memory.load(SeqCst),
+            owner: entry.owner.load(SeqCst),
+            offset: entry.offset.load(SeqCst),
         };
         self.free
             .lock()
@@ -168,7 +175,8 @@ impl Registry {
                 dead.push(Dead {
                     kind: Kind::from_u8(entry.kind.load(SeqCst)),
                     raw: entry.raw.load(SeqCst),
-                    memory: entry.memory.load(SeqCst),
+                    owner: entry.owner.load(SeqCst),
+                    offset: entry.offset.load(SeqCst),
                 });
             }
         }
@@ -183,7 +191,7 @@ mod tests {
     #[test]
     fn retire_makes_copies_stale() {
         let registry = Registry::new(7);
-        let a = registry.insert(Kind::Buffer, 0x10, 0x20);
+        let a = registry.insert(Kind::Buffer, 0x10, 0x20, 0);
         let copy = a;
         assert!(registry.is_live(copy));
         let dead = registry.remove(a).unwrap();
@@ -192,7 +200,8 @@ mod tests {
             Dead {
                 kind: Kind::Buffer,
                 raw: 0x10,
-                memory: 0x20
+                owner: 0x20,
+                offset: 0
             }
         );
         assert!(!registry.is_live(copy));
@@ -202,9 +211,9 @@ mod tests {
     #[test]
     fn reused_slot_has_new_generation() {
         let registry = Registry::new(1);
-        let a = registry.insert(Kind::Image, 1, 0);
+        let a = registry.insert(Kind::Image, 1, 0, 0);
         registry.remove(a).unwrap();
-        let b = registry.insert(Kind::Image, 2, 0);
+        let b = registry.insert(Kind::Image, 2, 0, 0);
         assert_eq!(a.slot, b.slot);
         assert_ne!(a.generation, b.generation);
         assert!(!registry.is_live(a));
@@ -215,8 +224,8 @@ mod tests {
     fn other_device() {
         let one = Registry::new(1);
         let two = Registry::new(2);
-        let a = one.insert(Kind::Sampler, 1, 0);
-        let b = two.insert(Kind::Sampler, 1, 0);
+        let a = one.insert(Kind::Sampler, 1, 0, 0);
+        let b = two.insert(Kind::Sampler, 1, 0, 0);
         assert_eq!(a.slot, b.slot);
         assert!(!two.is_live(a));
         assert_eq!(two.remove(a), None);
@@ -238,9 +247,9 @@ mod tests {
     #[test]
     fn drain_takes_the_live_ones() {
         let mut registry = Registry::new(1);
-        let a = registry.insert(Kind::Buffer, 1, 0);
-        let _b = registry.insert(Kind::Image, 2, 3);
-        let c = registry.insert(Kind::Semaphore, 4, 0);
+        let a = registry.insert(Kind::Buffer, 1, 0, 0);
+        let _b = registry.insert(Kind::Image, 2, 3, 0);
+        let c = registry.insert(Kind::Semaphore, 4, 0, 0);
         registry.remove(a).unwrap();
         let raws: Vec<u64> = registry.drain().iter().map(|d| d.raw).collect();
         assert_eq!(raws, [2, 4]);
@@ -251,7 +260,7 @@ mod tests {
     fn crosses_chunks() {
         let registry = Registry::new(1);
         let ids: Vec<Id> = (0..(CHUNK as u64 + 10))
-            .map(|i| registry.insert(Kind::Buffer, i, 0))
+            .map(|i| registry.insert(Kind::Buffer, i, 0, 0))
             .collect();
         assert!(ids.iter().all(|&id| registry.is_live(id)));
         assert_eq!(ids.last().unwrap().slot as usize, CHUNK + 9);
@@ -261,7 +270,7 @@ mod tests {
     fn one_remover_wins() {
         let registry = Registry::new(1);
         for _ in 0..100 {
-            let id = registry.insert(Kind::Buffer, 1, 0);
+            let id = registry.insert(Kind::Buffer, 1, 0, 0);
             let wins: usize = std::thread::scope(|s| {
                 let handles: Vec<_> = (0..4)
                     .map(|_| s.spawn(|| usize::from(registry.remove(id).is_some())))
