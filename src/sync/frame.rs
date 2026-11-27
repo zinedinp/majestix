@@ -116,6 +116,17 @@ impl Frames {
         self.slots.len() as u32
     }
 
+    /// Every slot of the ring, in order: what a ring's per-slot sets are
+    /// made for before its first frame.
+    pub fn slots(&self) -> impl ExactSizeIterator<Item = Slot> + use<> {
+        let (device, count) = (self.shared.id, self.count());
+        (0..count).map(move |index| Slot {
+            device,
+            index,
+            count,
+        })
+    }
+
     #[must_use]
     pub fn device_id(&self) -> u32 {
         self.shared.id

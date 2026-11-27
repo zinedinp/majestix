@@ -58,10 +58,17 @@ fn ring_round_trip() {
                 memory: MemoryUse::Device,
             })
             .unwrap();
+        let slots: Vec<_> = frames.slots().collect();
+        assert_eq!(slots.len(), 2);
         let mut checked = 0;
         for _ in 0..8 {
             let frame = frames.begin().unwrap();
             let number = frame.number();
+            assert!(slots.contains(&frame.slot()), "a slot `slots` left out");
+            assert_eq!(
+                upload.offset(frame.slot()),
+                upload.offset(slots[frame.slot().index() as usize])
+            );
             if number > 2 {
                 assert_eq!(readback.get(&frame), values(number - 2), "frame {number}");
                 checked += 1;
