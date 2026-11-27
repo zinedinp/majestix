@@ -225,6 +225,8 @@ impl Presenter {
             }
             let chain = self.chain.as_ref().expect("made above");
             let semaphore = self.acquire[slot];
+            // The semaphore is shown in `Acquired`: not named meanwhile.
+            let external = crate::device::lock(&self.device.shared.external);
             // SAFETY: a live swapchain and semaphore of this device; the
             // semaphore has no signal pending (its last acquire was waited
             // by its frame, whose fence `Frames::begin` waited).
@@ -236,6 +238,7 @@ impl Presenter {
                     vk::Fence::null(),
                 )
             };
+            drop(external);
             match acquired {
                 Ok((index, suboptimal)) => {
                     if suboptimal {
@@ -293,8 +296,10 @@ impl Presenter {
             .swapchains(&swapchains)
             .image_indices(&indices);
         let presented = queue.with_raw(|q| {
+            let _external = crate::device::lock(&self.device.shared.external);
             // SAFETY: a live swapchain, an image acquired from it, the
-            // semaphore its frame signals; the queue is locked.
+            // semaphore its frame signals (not named meanwhile); the queue
+            // is locked.
             unsafe { self.fns.queue_present(q, &info) }
         });
         let result = match presented {

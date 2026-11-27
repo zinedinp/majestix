@@ -4,14 +4,6 @@ What Melon's renderer needs before it can move onto `majestix-vk`, read
 against its Vulkan calls (about 900 `unsafe` blocks, two renderers on a
 Vulkan 1.0 floor). Most important first.
 
-Done so far: sub-allocation with the budget, the near-limit warning and
-staging memory; mapped rings, single-slot buffers and byte writes;
-swapchains (`Presenter`); descriptor sets written once and stale with
-their handles; graphics and compute pipelines; draws with a count buffer,
-queries, image copies and blits (Worker Beta); the `Commands` core, inline
-buffers, `device/` split, a shared `Pass` core. Tested on both routes
-under validation, a Win32 swapchain included.
-
 ## Next
 
 - **A pilot port in Melon** (`renderer/blur.rs`: a pass, a pipeline, a
@@ -22,6 +14,13 @@ under validation, a Win32 swapchain included.
   where its free list says, while the GPU reads other ranges of the same
   block. `Mapped` hands out a frame's whole range only; an arena that
   hands out ranges freed for a finished epoch would cover it.
+
+## numerobis
+
+- **Timeline semaphores**, routed by the plan like the barriers: `Frames`
+  waits on fences, submits signal binary semaphores only.
+- **The copy bounds** (`format::copy_end`) are data plus logic too and
+  could move beside `format::block` once a second host needs them.
 
 ## Descriptor sets
 
@@ -54,3 +53,23 @@ under validation, a Win32 swapchain included.
 - **Budget per heap.** `available_vram` looks at the largest device-local
   heap only; the BAR heap has a budget of its own.
 - **Defragmentation.** Blocks are freed when empty, never compacted.
+
+## Later
+
+Melon calls none of these today (checked against `Melon-Client/crates`).
+
+- **Queries beyond timestamps**: `begin_query` / `end_query` (occlusion,
+  pipeline statistics) and their results, typed.
+- **Queue family transfers.** Barriers always pass
+  `QUEUE_FAMILY_IGNORED`: no async compute or dedicated transfer queue
+  without release and acquire pairs.
+- **Recording on several threads**: secondary command buffers, or several
+  primaries per frame from per-thread pools.
+- **Bindless**: descriptor indexing (update-after-bind, partially bound)
+  needs sets whose slots change one at a time, freed per epoch; or buffer
+  device addresses.
+- **Mesh shader draws** (`vkCmdDrawMeshTasksEXT`), routed by the plan.
+- **Queue labels** (`vkQueueBeginDebugUtilsLabelEXT`) beside the command
+  buffer ones.
+- **CI** with lavapipe or SwiftShader for the GPU tests, and a benchmark
+  of the liveness check's cost per command.

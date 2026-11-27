@@ -56,7 +56,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "majestix-vk"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ash",
  "numerobis",
@@ -65,9 +65,9 @@ dependencies = [
 
 [[package]]
 name = "miraculix"
-version = "0.7.0"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a28fdcb2c7225cadf33441b386134b800497a9ab01c602ab9d2a101c0cd236e6"
+checksum = "5c1d98a06a6adbe52803ec9e96ef24c966be29a681f685013228ee1439dd537d"
 dependencies = [
  "libc",
  "raw-cpuid",
@@ -76,9 +76,9 @@ dependencies = [
 
 [[package]]
 name = "numerobis"
-version = "0.5.6"
+version = "0.5.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b2057d8ca06a390dd2231bd3ea0b45e60457f4d2fc5d0c2da5f08f79f357ceaf"
+checksum = "fe1723c636ac7569f4842c883b1402473fe20962eb81523dbf51ca0f3e8e2977"
 dependencies = [
  "keinbonus",
  "libc",

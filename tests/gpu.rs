@@ -224,6 +224,85 @@ fn pass_clears() {
     });
 }
 
+/// Names and labels: nested, one left open in a pass and one at the end
+/// (both closed by the layer), under validation; and a no-op without the
+/// extension.
+#[test]
+fn names_and_labels() {
+    both(|gpu| {
+        let device = gpu.device();
+        let queue = gpu.queue();
+        if gpu.debug_utils() {
+            // SAFETY: the instance has VK_EXT_debug_utils.
+            unsafe { device.enable_debug_utils() };
+        }
+        assert_eq!(device.debug_utils(), gpu.debug_utils());
+        let format = vk::Format::R8G8B8A8_UNORM;
+        let image = device
+            .create_image(&ImageDesc::d2(
+                format,
+                16,
+                16,
+                vk::ImageUsageFlags::COLOR_ATTACHMENT,
+            ))
+            .unwrap();
+        let view = device.create_image_view(&ViewDesc::d2(image)).unwrap();
+        device.name(&image, "names_and_labels: image").unwrap();
+        device.name(&view, "a view  cut at the NUL").unwrap();
+        let pass = Pass::new(device, &[Attachment::cleared(format)], None).unwrap();
+        let target = Target::new(&pass, &[view], None).unwrap();
+        let mut frames = Frames::new(device, queue, 2).unwrap();
+        let frame = frames.begin().unwrap();
+        let mut rec = frame.record().unwrap();
+        rec.begin_label("frame", [0.2, 0.4, 0.8, 1.0]);
+        rec.insert_label("before the pass", [0.0; 4]);
+        rec.barrier(&Barriers {
+            images: &[ImageBarrier::whole(
+                image,
+                Scope::NONE,
+                Scope::new(
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                ),
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::ATTACHMENT_OPTIMAL,
+            )],
+            ..Barriers::default()
+        });
+        let clear = vk::ClearValue {
+            color: vk::ClearColorValue { float32: [0.0; 4] },
+        };
+        {
+            let mut pass = rec.begin_pass(&target, &[clear]);
+            pass.begin_label("pass", [0.0; 4]);
+            pass.begin_label("left open", [0.0; 4]);
+            pass.end_label();
+            // "pass" ends with the pass; "frame" opened before it can't.
+            let outer = catch_unwind(AssertUnwindSafe(|| {
+                pass.end_label();
+                pass.end_label();
+            }));
+            assert!(outer.is_err(), "ended a label opened before the pass");
+        }
+        rec.begin_label("left open at the end", [0.0; 4]);
+        let recorded = rec.finish().unwrap();
+        frame.submit(queue, [recorded], &[], &[]).unwrap();
+        let stale = catch_unwind(AssertUnwindSafe(|| {
+            device.retire(image);
+            device.name(&image, "stale")
+        }));
+        assert!(
+            stale.is_err() || !device.debug_utils(),
+            "named a retired image"
+        );
+        drop(frames);
+        drop(target);
+        drop(pass);
+        device.retire(view);
+        device.wait_idle().unwrap();
+    });
+}
+
 /// A retired handle panics in a command instead of reaching the driver,
 /// and the device records fine afterwards.
 #[test]

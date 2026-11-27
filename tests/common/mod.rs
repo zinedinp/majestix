@@ -52,6 +52,11 @@ impl Gpu {
     pub fn queue(&self) -> &Queue {
         self.queue.as_ref().unwrap()
     }
+
+    /// Whether the instance has `VK_EXT_debug_utils`.
+    pub fn debug_utils(&self) -> bool {
+        self.messenger.is_some()
+    }
 }
 
 impl Drop for Gpu {

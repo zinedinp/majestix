@@ -28,6 +28,7 @@ impl<'a> Recording<'a> {
     ) -> InPass<'r, 'a> {
         self.outside();
         let end = target.begin(self.shared, self.raw, clears);
+        self.pass_labels = self.labels;
         self.pass = Some(if end {
             PassEnd::Rendering
         } else {

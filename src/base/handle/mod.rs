@@ -97,6 +97,14 @@ pub trait Handle: Copy + sealed::Sealed {
     const NAME: &'static str;
     #[doc(hidden)]
     fn id(&self) -> Id;
+    /// The object type and raw handle, for `VK_EXT_debug_utils`.
+    #[doc(hidden)]
+    fn object(&self) -> (vk::ObjectType, u64);
+}
+
+/// `raw`'s object type and value.
+fn object_of<T: vk::Handle>(raw: T) -> (vk::ObjectType, u64) {
+    (T::TYPE, raw.as_raw())
 }
 
 /// A handle with nothing but its raw handle to check against: what
@@ -127,6 +135,9 @@ macro_rules! simple {
             const NAME: &'static str = stringify!($name);
             fn id(&self) -> Id {
                 self.id
+            }
+            fn object(&self) -> (vk::ObjectType, u64) {
+                object_of(self.raw)
             }
         }
 
@@ -176,6 +187,9 @@ macro_rules! handle {
             const NAME: &'static str = stringify!($name);
             fn id(&self) -> Id {
                 self.id
+            }
+            fn object(&self) -> (ash::vk::ObjectType, u64) {
+                $crate::base::handle::object_of(self.raw)
             }
         }
     };

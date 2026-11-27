@@ -165,9 +165,12 @@ impl Allocator {
         let over = host_first
             || (matches!(usage, Usage::Device | Usage::DeviceMapped)
                 && self.past_budget(instance, physical, req.size));
-        let mut types = self.memory.types_for(req.memory_type_bits, usage, over);
-        types.retain(|&t| self.memory.types[t as usize].has(required));
-        if types.is_empty() {
+        let types = self.memory.types_for(req.memory_type_bits, usage, over);
+        let mut types = types
+            .into_iter()
+            .filter(|&t| self.memory.types[t as usize].has(required))
+            .peekable();
+        if types.peek().is_none() {
             return Err(Error::NoMemoryType);
         }
         let mut last = Error::Vulkan(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);

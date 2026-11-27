@@ -13,6 +13,7 @@
 //! - `compute.rs`: compute pipelines and dispatches.
 //! - `draw.rs`: passes and what is recorded in them.
 //! - `query.rs`: timestamps and query resets.
+//! - `debug.rs`: debug labels.
 //! - `check.rs`: the range checks they share.
 
 use std::cell::Cell;
@@ -43,6 +44,10 @@ pub struct Commands<'a> {
     /// [`Device::run_now`](crate::Device::run_now).
     frame: Option<(&'a Cell<bool>, Slot)>,
     pass: Option<PassEnd>,
+    /// Debug labels open, and how many of them were open when the pass
+    /// began.
+    labels: u32,
+    pass_labels: u32,
 }
 
 /// A command buffer being recorded, outside a pass.
@@ -72,6 +77,7 @@ pub struct InPass<'r, 'a> {
 mod barrier;
 mod check;
 mod compute;
+mod debug;
 mod draw;
 mod query;
 mod transfer;
@@ -236,6 +242,9 @@ impl Commands<'_> {
     }
 
     pub(crate) fn end_pass(&mut self) {
+        if self.pass.is_some() {
+            self.close_labels(self.pass_labels);
+        }
         let s = self.shared;
         // SAFETY: the pass this buffer opened, through the route it was
         // opened with.
@@ -294,6 +303,8 @@ impl<'a> Recording<'a> {
             epoch,
             frame,
             pass: None,
+            labels: 0,
+            pass_labels: 0,
         })
     }
 
@@ -304,6 +315,7 @@ impl<'a> Recording<'a> {
     /// Out of memory while recording (Vulkan reports it here).
     pub fn finish(mut self) -> crate::Result<Recorded> {
         self.end_pass();
+        self.close_labels(0);
         // SAFETY: our buffer, recording, outside a pass.
         unsafe { self.shared.raw.end_command_buffer(self.raw)? };
         Ok(Recorded {

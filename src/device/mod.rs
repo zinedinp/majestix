@@ -4,6 +4,7 @@
 //! - `immediate.rs`: recording outside the frames, uploads.
 //! - `route.rs`: how a command the plan granted is reached.
 //! - `deps.rs`: which handles go stale with which.
+//! - `debug.rs`: names for handles (`VK_EXT_debug_utils`).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
@@ -20,6 +21,7 @@ use crate::error::{Error, Result};
 use crate::memory::{Allocator, Warning};
 
 mod create;
+pub(crate) mod debug;
 mod deps;
 mod immediate;
 mod route;
@@ -75,6 +77,12 @@ pub(crate) struct Shared {
     pub rendering: Option<Rendering>,
     pub draw_count: Option<DrawCount>,
     swapchain: OnceLock<Arc<ash::khr::swapchain::Device>>,
+    /// `VK_EXT_debug_utils`, once the host turns it on.
+    pub debug: OnceLock<ash::ext::debug_utils::Device>,
+    /// Held across the host calls externally synchronized on a handle
+    /// the layer has handed out: naming one, and acquire and present on
+    /// the semaphores [`Acquired`](crate::Acquired) shows.
+    pub external: Mutex<()>,
     pub allocator: Allocator,
     pub limits: Limits,
     pub registry: Registry,
@@ -199,6 +207,8 @@ impl Device {
                 rendering,
                 draw_count,
                 swapchain: OnceLock::new(),
+                debug: OnceLock::new(),
+                external: Mutex::new(()),
                 allocator,
                 limits: Limits {
                     uniform_align: l.min_uniform_buffer_offset_alignment,

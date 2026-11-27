@@ -11,6 +11,7 @@
 //! become the colour or depth layout the image's aspect asks for.
 
 use ash::vk;
+use numerobis::vulkan::barrier as lower;
 
 use crate::base::handle::{Buffer, Image};
 
@@ -102,92 +103,26 @@ pub struct Barriers<'a> {
     pub images: &'a [ImageBarrier],
 }
 
-/// The stages 1.0 and its extensions name in `VkPipelineStageFlags`
-/// (bits 0 to 25, the same values in `VkPipelineStageFlags2`).
-const LEGACY_STAGES: u64 = 0x03FF_FFFF;
-/// The accesses 1.0 and its extensions name in `VkAccessFlags` (bits 0 to
-/// 27).
-const LEGACY_ACCESS: u64 = 0x0FFF_FFFF;
-
-/// `stages` as `VkPipelineStageFlags`. `src`: the first scope, where an
-/// empty mask means `TOP_OF_PIPE` (the second's means `BOTTOM_OF_PIPE`),
-/// as 1.0 doesn't allow empty masks.
+/// `stages` as `VkPipelineStageFlags`, by numerobis's table. `src`: the
+/// first scope, where an empty mask means `TOP_OF_PIPE` (the second's
+/// means `BOTTOM_OF_PIPE`), as 1.0 doesn't allow empty masks.
 #[must_use]
 pub fn legacy_stages(stages: vk::PipelineStageFlags2, src: bool) -> vk::PipelineStageFlags {
-    use vk::PipelineStageFlags as S1;
-    use vk::PipelineStageFlags2 as S2;
-    let bits = stages.as_raw();
-    let mut out = S1::from_raw((bits & LEGACY_STAGES) as u32);
-    let mut rest = S2::from_raw(bits & !LEGACY_STAGES);
-    let mut map = |from: S2, to: S1| {
-        if rest.intersects(from) {
-            out |= to;
-            rest &= !from;
-        }
-    };
-    map(S2::COPY | S2::RESOLVE | S2::BLIT | S2::CLEAR, S1::TRANSFER);
-    map(
-        S2::INDEX_INPUT | S2::VERTEX_ATTRIBUTE_INPUT,
-        S1::VERTEX_INPUT,
-    );
-    map(
-        S2::PRE_RASTERIZATION_SHADERS,
-        S1::VERTEX_SHADER
-            | S1::TESSELLATION_CONTROL_SHADER
-            | S1::TESSELLATION_EVALUATION_SHADER
-            | S1::GEOMETRY_SHADER,
-    );
-    if !rest.is_empty() {
-        out |= S1::ALL_COMMANDS;
-    }
-    if out.is_empty() {
-        out = if src {
-            S1::TOP_OF_PIPE
-        } else {
-            S1::BOTTOM_OF_PIPE
-        };
-    }
-    out
+    vk::PipelineStageFlags::from_raw(lower::stages(stages.as_raw(), src))
 }
 
-/// `access` as `VkAccessFlags`.
+/// `access` as `VkAccessFlags`, by numerobis's table.
 #[must_use]
 pub fn legacy_access(access: vk::AccessFlags2) -> vk::AccessFlags {
-    use vk::AccessFlags as A1;
-    use vk::AccessFlags2 as A2;
-    let bits = access.as_raw();
-    let mut out = A1::from_raw((bits & LEGACY_ACCESS) as u32);
-    let mut rest = A2::from_raw(bits & !LEGACY_ACCESS);
-    let mut map = |from: A2, to: A1| {
-        if rest.intersects(from) {
-            out |= to;
-            rest &= !from;
-        }
-    };
-    map(
-        A2::SHADER_SAMPLED_READ | A2::SHADER_STORAGE_READ,
-        A1::SHADER_READ,
-    );
-    map(A2::SHADER_STORAGE_WRITE, A1::SHADER_WRITE);
-    if !rest.is_empty() {
-        out |= A1::MEMORY_READ | A1::MEMORY_WRITE;
-    }
-    out
+    vk::AccessFlags::from_raw(lower::accesses(access.as_raw()))
 }
 
 /// `layout` without the layouts `synchronization2` added, for an image of
 /// `aspect`.
 #[must_use]
 pub fn legacy_layout(layout: vk::ImageLayout, aspect: vk::ImageAspectFlags) -> vk::ImageLayout {
-    use vk::ImageLayout as L;
-    let depth = aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL);
-    match (layout, depth) {
-        (L::ATTACHMENT_OPTIMAL, false) => L::COLOR_ATTACHMENT_OPTIMAL,
-        (L::ATTACHMENT_OPTIMAL, true) => L::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-        (L::READ_ONLY_OPTIMAL, false) => L::SHADER_READ_ONLY_OPTIMAL,
-        (L::READ_ONLY_OPTIMAL, true) => L::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
-        _ => layout,
-    }
+    let raw = lower::layout(layout.as_raw().cast_unsigned(), aspect.as_raw());
+    vk::ImageLayout::from_raw(raw.cast_signed())
 }
 
 #[cfg(test)]
@@ -217,15 +152,95 @@ mod tests {
     fn legacy_masks_match_ash() {
         // The highest legacy bits are inside the masks.
         assert_ne!(
-            S2::ACCELERATION_STRUCTURE_BUILD_KHR.as_raw() & LEGACY_STAGES,
+            S2::ACCELERATION_STRUCTURE_BUILD_KHR.as_raw() & lower::stage::LEGACY,
             0
         );
-        assert_eq!(S2::VIDEO_DECODE_KHR.as_raw() & LEGACY_STAGES, 0);
+        assert_eq!(S2::VIDEO_DECODE_KHR.as_raw() & lower::stage::LEGACY, 0);
         assert_ne!(
-            A2::TRANSFORM_FEEDBACK_COUNTER_WRITE_EXT.as_raw() & LEGACY_ACCESS,
+            A2::TRANSFORM_FEEDBACK_COUNTER_WRITE_EXT.as_raw() & lower::access::LEGACY,
             0
         );
-        assert_eq!(A2::SHADER_SAMPLED_READ.as_raw() & LEGACY_ACCESS, 0);
+        assert_eq!(A2::SHADER_SAMPLED_READ.as_raw() & lower::access::LEGACY, 0);
+    }
+
+    #[test]
+    fn numerobis_bits_are_ash_bits() {
+        use lower::{access, access2, layout, stage, stage2};
+        use vk::ImageLayout as L;
+        let stages2 = [
+            (stage2::COPY, S2::COPY),
+            (stage2::RESOLVE, S2::RESOLVE),
+            (stage2::BLIT, S2::BLIT),
+            (stage2::CLEAR, S2::CLEAR),
+            (stage2::INDEX_INPUT, S2::INDEX_INPUT),
+            (stage2::VERTEX_ATTRIBUTE_INPUT, S2::VERTEX_ATTRIBUTE_INPUT),
+            (
+                stage2::PRE_RASTERIZATION_SHADERS,
+                S2::PRE_RASTERIZATION_SHADERS,
+            ),
+        ];
+        for (ours, ash) in stages2 {
+            assert_eq!(ours, ash.as_raw());
+        }
+        let stages = [
+            (stage::TOP_OF_PIPE, S1::TOP_OF_PIPE),
+            (stage::VERTEX_INPUT, S1::VERTEX_INPUT),
+            (stage::VERTEX_SHADER, S1::VERTEX_SHADER),
+            (
+                stage::TESSELLATION_CONTROL_SHADER,
+                S1::TESSELLATION_CONTROL_SHADER,
+            ),
+            (
+                stage::TESSELLATION_EVALUATION_SHADER,
+                S1::TESSELLATION_EVALUATION_SHADER,
+            ),
+            (stage::GEOMETRY_SHADER, S1::GEOMETRY_SHADER),
+            (stage::TRANSFER, S1::TRANSFER),
+            (stage::BOTTOM_OF_PIPE, S1::BOTTOM_OF_PIPE),
+            (stage::ALL_COMMANDS, S1::ALL_COMMANDS),
+        ];
+        for (ours, ash) in stages {
+            assert_eq!(ours, ash.as_raw());
+        }
+        assert_eq!(
+            access2::SHADER_SAMPLED_READ,
+            A2::SHADER_SAMPLED_READ.as_raw()
+        );
+        assert_eq!(
+            access2::SHADER_STORAGE_READ,
+            A2::SHADER_STORAGE_READ.as_raw()
+        );
+        assert_eq!(
+            access2::SHADER_STORAGE_WRITE,
+            A2::SHADER_STORAGE_WRITE.as_raw()
+        );
+        assert_eq!(access::SHADER_READ, A1::SHADER_READ.as_raw());
+        assert_eq!(access::SHADER_WRITE, A1::SHADER_WRITE.as_raw());
+        assert_eq!(access::MEMORY_READ, A1::MEMORY_READ.as_raw());
+        assert_eq!(access::MEMORY_WRITE, A1::MEMORY_WRITE.as_raw());
+        let layouts = [
+            (
+                layout::COLOR_ATTACHMENT_OPTIMAL,
+                L::COLOR_ATTACHMENT_OPTIMAL,
+            ),
+            (
+                layout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                L::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            ),
+            (
+                layout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                L::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+            ),
+            (
+                layout::SHADER_READ_ONLY_OPTIMAL,
+                L::SHADER_READ_ONLY_OPTIMAL,
+            ),
+            (layout::READ_ONLY_OPTIMAL, L::READ_ONLY_OPTIMAL),
+            (layout::ATTACHMENT_OPTIMAL, L::ATTACHMENT_OPTIMAL),
+        ];
+        for (ours, ash) in layouts {
+            assert_eq!(ours, ash.as_raw().cast_unsigned());
+        }
     }
 
     #[test]

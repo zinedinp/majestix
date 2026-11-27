@@ -43,6 +43,9 @@
 //!   keeps one code path per feature, on a Vulkan 1.0 floor.
 //! - **Swapchains** ([`Presenter`]) acquire, present and recreate by
 //!   numerobis's policy.
+//! - **Debug names and labels** ([`Device::name`],
+//!   [`Commands::begin_label`]) through `VK_EXT_debug_utils`, no-ops
+//!   until [`Device::enable_debug_utils`].
 //!
 //! What stays the host's job: image layouts and barriers between passes
 //! (correctness, not memory safety), what shaders read, and the calls the
