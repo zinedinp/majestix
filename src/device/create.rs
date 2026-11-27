@@ -5,8 +5,8 @@ use numerobis::vulkan::alloc::Tiling;
 
 use super::{Device, Shared, lock};
 use crate::base::handle::{
-    Buffer, DescriptorSetLayout, Handle, Image, ImageView, Kind, Pipeline, PipelineLayout,
-    QueryPool, Sampler, Semaphore, ShaderModule, Simple, Swapchain,
+    Buffer, DescriptorSetLayout, Handle, Image, ImageView, Kind, Pipeline, PipelineCache,
+    PipelineLayout, QueryPool, Sampler, Semaphore, ShaderModule, Simple, Swapchain,
 };
 use crate::base::registry::Dead;
 use crate::error::Result;
@@ -501,6 +501,48 @@ impl Device {
             );
         }
         Ok(images)
+    }
+
+    /// A pipeline cache seeded with `data`, what
+    /// [`pipeline_cache_data`](Self::pipeline_cache_data) gave in an earlier
+    /// run. It starts empty when `data` is empty, cut short, or from another
+    /// device or driver, so a stale file costs nothing but the compiles.
+    ///
+    /// # Errors
+    ///
+    /// Out of memory.
+    pub fn create_pipeline_cache(&self, data: &[u8]) -> Result<PipelineCache> {
+        let s = &*self.shared;
+        let seed = if s.cache_id.matches(data) { data } else { &[] };
+        let info = vk::PipelineCacheCreateInfo::default().initial_data(seed);
+        // SAFETY: `seed` is empty or carries this device's own header.
+        let raw = match unsafe { s.raw.create_pipeline_cache(&info, None) } {
+            Ok(raw) => raw,
+            // A driver that refuses its own data gets to start over.
+            // SAFETY: an empty create info.
+            Err(_) if !seed.is_empty() => unsafe {
+                s.raw
+                    .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)?
+            },
+            Err(e) => return Err(e.into()),
+        };
+        Ok(self.register(raw))
+    }
+
+    /// What `cache` holds, to seed
+    /// [`create_pipeline_cache`](Self::create_pipeline_cache) next run.
+    ///
+    /// # Errors
+    ///
+    /// Out of memory.
+    ///
+    /// # Panics
+    ///
+    /// When `cache` is stale.
+    pub fn pipeline_cache_data(&self, cache: PipelineCache) -> Result<Vec<u8>> {
+        self.shared.check(&cache);
+        // SAFETY: a live cache of this device; reading it needs no lock.
+        Ok(unsafe { self.shared.raw.get_pipeline_cache_data(cache.raw)? })
     }
 
     fn register<H: Simple>(&self, raw: H::Raw) -> H {

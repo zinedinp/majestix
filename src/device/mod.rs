@@ -41,6 +41,32 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The device a pipeline cache was made for, as its header names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CacheId {
+    pub vendor: u32,
+    pub device: u32,
+    pub uuid: [u8; vk::UUID_SIZE],
+}
+
+impl CacheId {
+    /// Whether `data` starts with a version-one header naming this device
+    /// (fields least significant byte first, whatever the host's order).
+    pub fn matches(&self, data: &[u8]) -> bool {
+        let word = |at: usize| {
+            data.get(at..at + 4)
+                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        };
+        let size = word(0).map_or(0, |s| s as usize);
+        size >= 32
+            && data.len() >= size
+            && word(4) == u32::try_from(vk::PipelineCacheHeaderVersion::ONE.as_raw()).ok()
+            && word(8) == Some(self.vendor)
+            && word(12) == Some(self.device)
+            && data.get(16..32) == Some(&self.uuid[..])
+    }
+}
+
 /// The limits the layer checks against or aligns to.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Limits {
@@ -85,6 +111,8 @@ pub(crate) struct Shared {
     pub external: Mutex<()>,
     pub allocator: Allocator,
     pub limits: Limits,
+    /// What a pipeline cache's header has to name to be this device's.
+    pub cache_id: CacheId,
     pub registry: Registry,
     retired: Mutex<Retired>,
     deps: Mutex<Deps>,
@@ -218,6 +246,11 @@ impl Device {
                     uniform_range: l.max_uniform_buffer_range,
                     storage_range: l.max_storage_buffer_range,
                     timestamp_period: l.timestamp_period,
+                },
+                cache_id: CacheId {
+                    vendor: properties.vendor_id,
+                    device: properties.device_id,
+                    uuid: properties.pipeline_cache_uuid,
                 },
                 registry: Registry::new(id),
                 retired: Mutex::new(Retired::default()),
@@ -616,5 +649,52 @@ impl Drop for Shared {
             self.allocator.drain(&raw);
             self.raw.destroy_device(None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CacheId;
+
+    const ID: CacheId = CacheId {
+        vendor: 0x1002,
+        device: 0x744c,
+        uuid: [7; 16],
+    };
+
+    fn header(size: u32, version: u32, vendor: u32, device: u32) -> Vec<u8> {
+        let mut h = Vec::new();
+        for w in [size, version, vendor, device] {
+            h.extend_from_slice(&w.to_le_bytes());
+        }
+        h.extend_from_slice(&[7; 16]);
+        h
+    }
+
+    #[test]
+    fn cache_header() {
+        assert!(ID.matches(&header(32, 1, 0x1002, 0x744c)));
+        let mut more = header(32, 1, 0x1002, 0x744c);
+        more.extend_from_slice(&[0; 64]);
+        assert!(ID.matches(&more), "data after the header");
+        assert!(!ID.matches(&[]));
+        assert!(
+            !ID.matches(&header(32, 1, 0x1002, 0x744c)[..31]),
+            "cut short"
+        );
+        assert!(
+            !ID.matches(&header(48, 1, 0x1002, 0x744c)),
+            "size past the data"
+        );
+        assert!(!ID.matches(&header(16, 1, 0x1002, 0x744c)), "size under 32");
+        assert!(
+            !ID.matches(&header(32, 2, 0x1002, 0x744c)),
+            "unknown version"
+        );
+        assert!(!ID.matches(&header(32, 1, 0x10de, 0x744c)), "other vendor");
+        assert!(!ID.matches(&header(32, 1, 0x1002, 0x7480)), "other device");
+        let mut uuid = header(32, 1, 0x1002, 0x744c);
+        uuid[31] = 0;
+        assert!(!ID.matches(&uuid), "other driver build");
     }
 }

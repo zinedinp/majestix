@@ -616,3 +616,55 @@ fn uploads_and_byte_writes() {
         device.wait_idle().unwrap();
     });
 }
+
+/// A pipeline cache filled by a compute pipeline, saved and seeded again;
+/// data with another device's header seeds nothing.
+#[test]
+fn pipeline_cache_round_trip() {
+    both(|gpu| {
+        let device = gpu.device();
+        let fill = shader(device, include_bytes!("shaders/fill.comp.spv"));
+        let set_layout = device
+            .create_descriptor_set_layout(&[Binding {
+                binding: 0,
+                ty: vk::DescriptorType::STORAGE_BUFFER,
+                count: 1,
+                stages: vk::ShaderStageFlags::COMPUTE,
+            }])
+            .unwrap();
+        let push = vk::PushConstantRange {
+            stage_flags: vk::ShaderStageFlags::COMPUTE,
+            offset: 0,
+            size: 4,
+        };
+        let layout = device
+            .create_pipeline_layout(&[set_layout], &[push])
+            .unwrap();
+
+        let cache = device.create_pipeline_cache(&[]).unwrap();
+        let pipeline = device
+            .create_compute_pipeline(layout, Shader::main(fill), Some(cache))
+            .unwrap();
+        let data = device.pipeline_cache_data(cache).unwrap();
+        assert!(data.len() >= 32, "no header in {} bytes", data.len());
+        device.retire(cache);
+
+        let seeded = device.create_pipeline_cache(&data).unwrap();
+        let again = device
+            .create_compute_pipeline(layout, Shader::main(fill), Some(seeded))
+            .unwrap();
+        assert!(device.pipeline_cache_data(seeded).unwrap().len() >= 32);
+
+        let mut foreign = data.clone();
+        foreign[8] ^= 0xff;
+        let fresh = device.create_pipeline_cache(&foreign).unwrap();
+        let short = device.create_pipeline_cache(&data[..20]).unwrap();
+        for c in [seeded, fresh, short] {
+            device.retire(c);
+        }
+        device.retire(pipeline);
+        device.retire(again);
+        device.retire(fill);
+        device.wait_idle().unwrap();
+    });
+}

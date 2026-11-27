@@ -197,6 +197,7 @@ mod tests {
             (stage::GEOMETRY_SHADER, S1::GEOMETRY_SHADER),
             (stage::TRANSFER, S1::TRANSFER),
             (stage::BOTTOM_OF_PIPE, S1::BOTTOM_OF_PIPE),
+            (stage::ALL_GRAPHICS, S1::ALL_GRAPHICS),
             (stage::ALL_COMMANDS, S1::ALL_COMMANDS),
         ];
         for (ours, ash) in stages {
@@ -247,9 +248,11 @@ mod tests {
     fn new_stages_widen() {
         assert_eq!(legacy_stages(S2::COPY | S2::BLIT, true), S1::TRANSFER);
         assert_eq!(legacy_stages(S2::INDEX_INPUT, false), S1::VERTEX_INPUT);
-        assert!(
-            legacy_stages(S2::PRE_RASTERIZATION_SHADERS, true)
-                .contains(S1::VERTEX_SHADER | S1::GEOMETRY_SHADER)
+        // Not the shader stages it stands for: a 1.0 barrier may name
+        // geometry and tessellation only with their features on.
+        assert_eq!(
+            legacy_stages(S2::PRE_RASTERIZATION_SHADERS, true),
+            S1::ALL_GRAPHICS
         );
         assert_eq!(legacy_stages(S2::VIDEO_DECODE_KHR, true), S1::ALL_COMMANDS);
     }

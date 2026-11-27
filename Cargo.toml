@@ -1,6 +1,6 @@
 [package]
 name = "majestix-vk"
-version = "0.1.2"
+version = "0.2.0"
 authors = ["Zinedin Polic"]
 edition = "2024"
 rust-version = "1.100.0"
@@ -12,7 +12,7 @@ repository = "https://github.com/zinedinp/majestix-vk"
 [dependencies]
 ash = "0.38.0"
 # The waterfall (`Plan`), `Pod`, memory types per use.
-numerobis = { version = "0.5.7", default-features = false, features = ["vulkan"] }
+numerobis = { version = "0.6.0", default-features = false, features = ["vulkan"] }
 
 # The project's standard: clippy::pedantic, with the exceptions reasoned
 # where they are (`#[allow(..., reason = "...")]`).
