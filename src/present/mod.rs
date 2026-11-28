@@ -46,6 +46,9 @@ pub struct PresentConfig {
     /// Usage of the images besides `COLOR_ATTACHMENT` (`TRANSFER_SRC` for
     /// screenshots and the menu blur), taken where the surface allows it.
     pub usage: vk::ImageUsageFlags,
+    /// Local dimming for [`Output::DisplayNative`] (AMD `FreeSync` 2),
+    /// where the display has it.
+    pub local_dimming: bool,
 }
 
 impl Default for PresentConfig {
@@ -55,6 +58,7 @@ impl Default for PresentConfig {
             requested: None,
             outputs: vec![Output::Sdr(policy::Encoding::Srgb)],
             usage: vk::ImageUsageFlags::empty(),
+            local_dimming: true,
         }
     }
 }
@@ -103,6 +107,9 @@ pub struct Presenter {
     hdr_fns: Option<ash::ext::hdr_metadata::Device>,
     /// The metadata each new swapchain is given.
     hdr: Option<Hdr10>,
+    /// `vkGetPhysicalDeviceSurfaceCapabilities2KHR`, when the plan has
+    /// [`Capability::DisplayNativeHdr`] (which needs it).
+    native_caps: Option<ash::khr::get_surface_capabilities2::Instance>,
     chain: Option<Chain>,
     /// Per frame slot.
     acquire: Vec<Semaphore>,
@@ -151,6 +158,10 @@ impl Presenter {
                 .has(Capability::HdrMetadata)
                 .then(|| ash::ext::hdr_metadata::Device::new(&s.instance, &s.raw)),
             hdr: None,
+            native_caps: s
+                .plan
+                .has(Capability::DisplayNativeHdr)
+                .then(|| ash::khr::get_surface_capabilities2::Instance::new(entry, &s.instance)),
             chain: None,
             outstanding: vec![false; acquire.len()],
             acquire,
@@ -203,6 +214,28 @@ impl Presenter {
     #[must_use]
     pub fn hdr_metadata_supported(&self) -> bool {
         self.hdr_fns.is_some()
+    }
+
+    /// Whether the display dims locally in [`Output::DisplayNative`]
+    /// (`VkDisplayNativeHdrSurfaceCapabilitiesAMD`); `None` without
+    /// [`Capability::DisplayNativeHdr`].
+    #[must_use]
+    pub fn local_dimming_supported(&self) -> Option<bool> {
+        let fns = self.native_caps.as_ref()?;
+        let mut native = vk::DisplayNativeHdrSurfaceCapabilitiesAMD::default();
+        let mut caps = vk::SurfaceCapabilities2KHR::default().push_next(&mut native);
+        let info = vk::PhysicalDeviceSurfaceInfo2KHR::default().surface(self.surface);
+        // SAFETY: a live surface of the instance, which has the extension
+        // (the capability's dependency).
+        unsafe {
+            fns.get_physical_device_surface_capabilities2(
+                self.device.shared.physical,
+                &info,
+                &mut caps,
+            )
+        }
+        .ok()?;
+        Some(native.local_dimming_support == vk::TRUE)
     }
 
     /// The HDR metadata (`vkSetHdrMetadataEXT`) for the swapchain now and
@@ -431,7 +464,12 @@ impl Presenter {
         // semaphores, and nothing says when it is done but an idle device.
         self.device.wait_idle()?;
         let old = self.chain.take();
-        let info = vk::SwapchainCreateInfoKHR::default()
+        // FreeSync 2's local dimming, only where the display has it.
+        let mut native = vk::SwapchainDisplayNativeHdrCreateInfoAMD::default().local_dimming_enable(
+            self.config.local_dimming && self.local_dimming_supported() == Some(true),
+        );
+        let native_hdr = output == Output::DisplayNative && self.native_caps.is_some();
+        let mut info = vk::SwapchainCreateInfoKHR::default()
             .surface(self.surface)
             .min_image_count(count)
             .image_format(raw_format)
@@ -454,6 +492,9 @@ impl Presenter {
                 old.as_ref()
                     .map_or(vk::SwapchainKHR::null(), |c| c.handle.raw),
             );
+        if native_hdr {
+            info = info.push_next(&mut native);
+        }
         // SAFETY: a live surface; the old swapchain is live and retired below.
         let created = unsafe { self.fns.create_swapchain(&info, None) };
         if let Some(old) = old {
