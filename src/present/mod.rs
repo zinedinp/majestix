@@ -12,7 +12,9 @@
 use std::sync::Arc;
 
 use ash::vk::{self, Handle as _};
+use numerobis::keinbonus::hdr::formats::Hdr10;
 use numerobis::vulkan::Capability;
+use numerobis::vulkan::color_space::HdrMetadata;
 use numerobis::vulkan::swapchain::{
     self as policy, Extent, Output, Pacing, PresentMode, SurfaceCapabilities, SurfaceFormat,
 };
@@ -95,6 +97,10 @@ pub struct Presenter {
     surface: vk::SurfaceKHR,
     config: PresentConfig,
     latest_ready: bool,
+    /// `VK_EXT_hdr_metadata`, when the plan has it.
+    hdr_fns: Option<ash::ext::hdr_metadata::Device>,
+    /// The metadata each new swapchain is given.
+    hdr: Option<Hdr10>,
     chain: Option<Chain>,
     /// Per frame slot.
     acquire: Vec<Semaphore>,
@@ -138,6 +144,11 @@ impl Presenter {
             surface,
             config,
             latest_ready: s.plan.has(Capability::FifoLatestReady),
+            hdr_fns: s
+                .plan
+                .has(Capability::HdrMetadata)
+                .then(|| ash::ext::hdr_metadata::Device::new(&s.instance, &s.raw)),
+            hdr: None,
             chain: None,
             outstanding: vec![false; acquire.len()],
             acquire,
@@ -183,6 +194,43 @@ impl Presenter {
     /// Asks for a new swapchain at the next acquire (a setting changed).
     pub fn invalidate(&mut self) {
         self.stale = true;
+    }
+
+    /// Whether the device can give swapchains HDR metadata
+    /// ([`Capability::HdrMetadata`]).
+    #[must_use]
+    pub fn hdr_metadata_supported(&self) -> bool {
+        self.hdr_fns.is_some()
+    }
+
+    /// The HDR metadata (`vkSetHdrMetadataEXT`) for the swapchain now and
+    /// every one made after it; `None` gives the next ones none. Returns
+    /// whether it reached a swapchain: not without the capability or
+    /// before the first acquire.
+    pub fn set_hdr_metadata(&mut self, metadata: Option<Hdr10>) -> bool {
+        self.hdr = metadata;
+        self.send_hdr()
+    }
+
+    /// Hands [`Self::hdr`] to the current swapchain.
+    fn send_hdr(&self) -> bool {
+        let (Some(fns), Some(hdr), Some(chain)) = (&self.hdr_fns, &self.hdr, &self.chain) else {
+            return false;
+        };
+        let m = HdrMetadata::from(hdr);
+        let xy = |c: numerobis::vulkan::color_space::XyColor| vk::XYColorEXT { x: c.x, y: c.y };
+        let metadata = vk::HdrMetadataEXT::default()
+            .display_primary_red(xy(m.display_primary_red))
+            .display_primary_green(xy(m.display_primary_green))
+            .display_primary_blue(xy(m.display_primary_blue))
+            .white_point(xy(m.white_point))
+            .max_luminance(m.max_luminance)
+            .min_luminance(m.min_luminance)
+            .max_content_light_level(m.max_content_light_level)
+            .max_frame_average_light_level(m.max_frame_average_light_level);
+        // SAFETY: a live swapchain of this device, which has the extension.
+        unsafe { fns.set_hdr_metadata(&[chain.handle.raw], &[metadata]) };
+        true
     }
 
     /// Changes the config; the next acquire makes a swapchain with it.
@@ -437,6 +485,7 @@ impl Presenter {
             usage,
         });
         self.stale = false;
+        self.send_hdr();
         Ok(true)
     }
 

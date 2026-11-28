@@ -9,7 +9,10 @@ mod common;
 use std::ptr;
 
 use common::{ERRORS, LEGACY, MODERN, gpu_with};
+use majestix_vk::numerobis::vulkan::Capability as Cap;
 use majestix_vk::ash::{self, vk};
+use majestix_vk::numerobis::keinbonus::cicp::ColourPrimaries;
+use majestix_vk::numerobis::keinbonus::hdr::formats::{ContentLight, Hdr10, MasteringDisplay};
 use majestix_vk::numerobis::vulkan::swapchain::Extent;
 use majestix_vk::present::surface_capabilities;
 use majestix_vk::sync::barrier::{ImageBarrier, Scope};
@@ -55,7 +58,10 @@ fn window() -> (HWND, isize) {
 
 #[test]
 fn present_and_recreate() {
-    for wanted in [MODERN, LEGACY] {
+    // Both routes, each asking for HDR metadata too (taken where offered).
+    let modern: Vec<Cap> = MODERN.iter().copied().chain([Cap::HdrMetadata]).collect();
+    let legacy: Vec<Cap> = LEGACY.iter().copied().chain([Cap::HdrMetadata]).collect();
+    for wanted in [&modern[..], &legacy[..]] {
         let Some(gpu) = gpu_with(wanted, true) else {
             eprintln!("no Vulkan device: skipped");
             return;
@@ -93,6 +99,16 @@ fn present_and_recreate() {
         // device has VK_KHR_swapchain.
         let mut presenter =
             unsafe { Presenter::new(device, &gpu.entry, surface, &frames, config) }.unwrap();
+        // Before the first swapchain: kept for it, sent once it exists.
+        let hdr10 = Hdr10 {
+            mastering: MasteringDisplay {
+                primaries: ColourPrimaries::Bt2020.chromaticities().unwrap(),
+                max_luminance: 1000.0,
+                min_luminance: 0.005,
+            },
+            content: ContentLight { max_cll: 1000, max_fall: 400 },
+        };
+        assert!(!presenter.set_hdr_metadata(Some(hdr10)));
         let window = Extent::new(256, 256);
         let mut shown = 0;
         let mut first_images = Vec::new();
@@ -105,6 +121,13 @@ fn present_and_recreate() {
             let Some(acquired) = presenter.acquire(&frame, window).unwrap() else {
                 continue;
             };
+            if n == 3 {
+                eprintln!("hdr metadata: {}", presenter.hdr_metadata_supported());
+                assert_eq!(
+                    presenter.set_hdr_metadata(Some(hdr10)),
+                    presenter.hdr_metadata_supported()
+                );
+            }
             assert!(
                 presenter
                     .usage()
