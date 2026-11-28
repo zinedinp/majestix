@@ -25,9 +25,9 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "keinbonus"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "efaf10688d3524d8290ccf95c3a48f28092efedea8555a2adc189045ff743584"
+checksum = "14d9c4f93c29cae21cae0c83ecb2de52dab60c5af6a740f39f4f62bb891c2b9c"
 dependencies = [
  "libm",
 ]
@@ -76,9 +76,9 @@ dependencies = [
 
 [[package]]
 name = "numerobis"
-version = "0.6.0"
+version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ad50d965202f27554c399799b74155452291a5d0328417f106004389eb3b37c1"
+checksum = "e7f18fff5165ff5b7c7504dd154a16ec39f7a9df8324542c506080791bdc7153"
 dependencies = [
  "keinbonus",
  "libc",
