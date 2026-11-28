@@ -9,6 +9,8 @@
 //! before a recreate, as a present has no fence to say when the
 //! presentation engine is done with its semaphore.
 
+pub mod display;
+
 use std::sync::Arc;
 
 use ash::vk::{self, Handle as _};

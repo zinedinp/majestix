@@ -1,6 +1,6 @@
 [package]
 name = "majestix-vk"
-version = "0.2.2"
+version = "0.2.3"
 authors = ["Zinedin Polic"]
 edition = "2024"
 rust-version = "1.100.0"
@@ -13,6 +13,23 @@ repository = "https://github.com/zinedinp/majestix-vk"
 ash = "0.38.0"
 # The waterfall (`Plan`), `Pod`, memory types per use.
 numerobis = { version = "0.6.1", default-features = false, features = ["vulkan"] }
+# Colour: the HDR metadata's types and the display's EDID (`present::display`).
+keinbonus = { version = "0.1.1", default-features = false, features = ["display"] }
+
+# What Windows says about a display's HDR (`present::display`).
+[target.'cfg(windows)'.dependencies]
+numerobis = { version = "0.6.1", default-features = false, features = ["vulkan", "directx"] }
+windows = { version = "0.62.2", default-features = false, features = [
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+] }
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Devices_Display",
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Registry",
+] }
 
 # The project's standard: clippy::pedantic, with the exceptions reasoned
 # where they are (`#[allow(..., reason = "...")]`).

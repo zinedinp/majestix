@@ -1,0 +1,268 @@
+//! What the display, the OS and the compositor say about HDR and colour,
+//! beside the swapchain's HDR metadata: the monitor's EDID, Windows' DXGI
+//! output and advanced colour state, the compositor. A host reads it once
+//! (at start, or when asked to look again), not per frame. Vulkan's side
+//! (the surface's formats) is the presenter's.
+
+use keinbonus::hdr::formats::MasteringDisplay;
+use keinbonus::hdr::formats::edid::Edid;
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(windows)]
+mod windows;
+
+/// Everything known about the window's display.
+#[derive(Debug, Clone, Default)]
+pub struct DisplayInfo {
+    /// The monitor's name (the OS's friendly name, else the EDID's).
+    pub name: Option<String>,
+    /// DXGI's description of the output (Windows).
+    pub output: Option<Output>,
+    /// Windows' advanced colour state.
+    pub os: Option<OsColor>,
+    pub compositor: Compositor,
+    /// The monitor's EDID, its colour parts.
+    pub edid: Option<Edid>,
+}
+
+/// `IDXGIOutput6::GetDesc1`, decoded.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Output {
+    /// The OS composes the output in HDR (PQ, BT.2020).
+    pub hdr: bool,
+    pub bits_per_color: u32,
+    /// Primaries, peak and black.
+    pub mastering: MasteringDisplay,
+    /// cd/m² the whole screen can hold.
+    pub max_full_frame: f64,
+}
+
+/// `DisplayConfigGetDeviceInfo`'s advanced colour info and SDR white level.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct OsColor {
+    pub advanced: AdvancedColor,
+    /// Bits per channel of the link to the display.
+    pub bits_per_channel: u32,
+    /// The "SDR content brightness" slider, cd/m².
+    pub sdr_white: Option<f64>,
+}
+
+/// `DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO`'s bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct AdvancedColor(pub u32);
+
+impl AdvancedColor {
+    /// The display can show advanced colour (HDR or wide gamut).
+    #[must_use]
+    pub const fn supported(self) -> bool {
+        self.0 & 1 != 0
+    }
+
+    /// The OS shows it so now (Windows' "Use HDR").
+    #[must_use]
+    pub const fn enabled(self) -> bool {
+        self.0 & 2 != 0
+    }
+
+    /// Wide colour gamut forced on (an SDR wide-gamut panel).
+    #[must_use]
+    pub const fn wide_color_enforced(self) -> bool {
+        self.0 & 4 != 0
+    }
+
+    /// Advanced colour turned off by policy.
+    #[must_use]
+    pub const fn force_disabled(self) -> bool {
+        self.0 & 8 != 0
+    }
+}
+
+/// Who composes the window onto the screen.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Compositor {
+    /// Windows' Desktop Window Manager.
+    Dwm,
+    /// A Wayland compositor, by `XDG_CURRENT_DESKTOP` when set.
+    Wayland(Option<String>),
+    /// An X11 session (a compositing manager or none).
+    X11(Option<String>),
+    /// macOS's `WindowServer`.
+    Quartz,
+    #[default]
+    Unknown,
+}
+
+impl Compositor {
+    #[must_use]
+    pub fn label(&self) -> String {
+        match self {
+            Self::Dwm => "DWM".to_owned(),
+            Self::Wayland(name) => name.as_deref().map_or("Wayland".to_owned(), |n| format!("Wayland ({n})")),
+            Self::X11(name) => name.as_deref().map_or("X11".to_owned(), |n| format!("X11 ({n})")),
+            Self::Quartz => "Quartz".to_owned(),
+            Self::Unknown => "unknown".to_owned(),
+        }
+    }
+}
+
+/// Which monitor to ask about, as the windowing library names it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MonitorId {
+    /// `HMONITOR` (Windows).
+    pub hmonitor: Option<isize>,
+    /// The OS's name for it: the GDI device name on Windows
+    /// (`\\.\DISPLAY1`), the connector on Linux (`DP-1`).
+    pub name: Option<String>,
+}
+
+/// Reads what the platform says about `monitor`.
+#[must_use]
+pub fn query(monitor: &MonitorId) -> DisplayInfo {
+    let mut info = DisplayInfo {
+        compositor: compositor(),
+        ..DisplayInfo::default()
+    };
+    #[cfg(windows)]
+    windows::query(monitor, &mut info);
+    #[cfg(target_os = "linux")]
+    linux::query(monitor.name.as_deref(), &mut info);
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let _ = monitor;
+    if info.name.is_none() {
+        info.name = info.edid.as_ref().and_then(|e| e.name.clone());
+    }
+    info
+}
+
+fn compositor() -> Compositor {
+    if cfg!(windows) {
+        return Compositor::Dwm;
+    }
+    if cfg!(target_os = "macos") {
+        return Compositor::Quartz;
+    }
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").ok().filter(|d| !d.is_empty());
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        Compositor::Wayland(desktop)
+    } else if std::env::var_os("DISPLAY").is_some() {
+        Compositor::X11(desktop)
+    } else {
+        Compositor::Unknown
+    }
+}
+
+impl DisplayInfo {
+    /// The display's peak, cd/m²: DXGI's, else the EDID's desired content max.
+    #[must_use]
+    pub fn peak(&self) -> Option<f64> {
+        self.output
+            .map(|o| o.mastering.max_luminance)
+            .filter(|&p| p > 0.0)
+            .or_else(|| self.edid.as_ref()?.hdr?.max_luminance)
+    }
+
+    /// Where the OS puts SDR white in HDR, cd/m².
+    #[must_use]
+    pub fn sdr_white(&self) -> Option<f64> {
+        self.os?.sdr_white
+    }
+
+    /// Whether the OS shows the display in HDR now; `None` where it can't be told.
+    #[must_use]
+    pub fn hdr_on(&self) -> Option<bool> {
+        self.output.map(|o| o.hdr).or_else(|| self.os.map(|o| o.advanced.enabled()))
+    }
+
+    /// The VESA `DisplayHDR` tier the peak would reach, a hint only (the
+    /// certification tests far more than the peak).
+    #[must_use]
+    pub fn display_hdr_hint(&self) -> Option<u32> {
+        let peak = self.peak()?;
+        [1400, 1000, 600, 500, 400]
+            .into_iter()
+            .find(|&tier| peak >= f64::from(tier))
+    }
+
+    /// One line per fact, for the log and the HDR screen.
+    #[must_use]
+    pub fn lines(&self) -> Vec<String> {
+        let mut lines = vec![format!(
+            "display: {} via {}",
+            self.name.as_deref().unwrap_or("unknown"),
+            self.compositor.label()
+        )];
+        if let Some(o) = self.output {
+            lines.push(format!(
+                "dxgi: hdr {}, {} bits, peak {:.0} cd/m2 ({:.0} full frame), black {:.4}",
+                o.hdr, o.bits_per_color, o.mastering.max_luminance, o.max_full_frame, o.mastering.min_luminance
+            ));
+        }
+        if let Some(os) = self.os {
+            lines.push(format!(
+                "os: advanced colour supported {}, on {}, wide gamut forced {}, {} bits, sdr white {}",
+                os.advanced.supported(),
+                os.advanced.enabled(),
+                os.advanced.wide_color_enforced(),
+                os.bits_per_channel,
+                os.sdr_white.map_or("unknown".to_owned(), |w| format!("{w:.0} cd/m2"))
+            ));
+        }
+        if let Some(e) = &self.edid {
+            let hdr = e.hdr.map_or("no HDR block".to_owned(), |h| {
+                format!(
+                    "pq {} hlg {}, max {} frame average {} min {}",
+                    h.eotfs.pq(),
+                    h.eotfs.hlg(),
+                    nits(h.max_luminance),
+                    nits(h.max_frame_average),
+                    nits(h.min_luminance)
+                )
+            });
+            lines.push(format!(
+                "edid: {}{:04X}, {} bits, {hdr}, bt2020 {}, dci-p3 {}, hdr10+ {}, dolby vision {}",
+                String::from_utf8_lossy(&e.manufacturer),
+                e.product,
+                e.bits_per_color.map_or("?".to_owned(), |b| b.to_string()),
+                e.colorimetry.bt2020_rgb,
+                e.colorimetry.dci_p3,
+                e.hdr10_plus,
+                e.dolby_vision
+            ));
+        }
+        lines
+    }
+}
+
+fn nits(v: Option<f64>) -> String {
+    v.map_or("?".to_owned(), |v| format!("{v:.1}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_peak_falls_back_to_the_edid_and_names_a_tier() {
+        let mut info = DisplayInfo::default();
+        assert_eq!((info.peak(), info.display_hdr_hint()), (None, None));
+        info.edid = Some(Edid {
+            hdr: Some(keinbonus::hdr::formats::edid::HdrStatic {
+                max_luminance: Some(650.0),
+                ..Default::default()
+            }),
+            ..Edid::default()
+        });
+        assert_eq!((info.peak(), info.display_hdr_hint()), (Some(650.0), Some(600)));
+        info.output = Some(Output {
+            hdr: true,
+            bits_per_color: 10,
+            mastering: MasteringDisplay { max_luminance: 1499.0, ..Default::default() },
+            max_full_frame: 800.0,
+        });
+        assert_eq!((info.peak(), info.display_hdr_hint(), info.hdr_on()), (Some(1499.0), Some(1400), Some(true)));
+        let os = AdvancedColor(0b0011);
+        assert!(os.supported() && os.enabled() && !os.wide_color_enforced() && !os.force_disabled());
+        assert!(info.lines().iter().any(|l| l.starts_with("dxgi: hdr true")));
+    }
+}
