@@ -15,11 +15,14 @@ use crate::device::Device;
 use crate::error::{Error, Result};
 use crate::render::pass::{Pass, PipelineTarget};
 
-/// A shader stage: its module and entry point.
+/// A shader stage: its module, entry point and specialization constants.
 #[derive(Debug, Clone, Copy)]
 pub struct Shader<'a> {
     pub module: ShaderModule,
     pub entry: &'a CStr,
+    /// `(constant_id, value)`: each a 32-bit constant (`bool`, `int`,
+    /// `uint`, `float` by its bits).
+    pub constants: &'a [(u32, u32)],
 }
 
 impl<'a> Shader<'a> {
@@ -29,12 +32,73 @@ impl<'a> Shader<'a> {
         Shader {
             module,
             entry: c"main",
+            constants: &[],
         }
     }
 
     #[must_use]
     pub fn new(module: ShaderModule, entry: &'a CStr) -> Self {
-        Self { module, entry }
+        Self {
+            module,
+            entry,
+            constants: &[],
+        }
+    }
+
+    /// The stage with `constants` set (`layout(constant_id = n)`).
+    #[must_use]
+    pub fn with_constants(self, constants: &'a [(u32, u32)]) -> Self {
+        Self { constants, ..self }
+    }
+}
+
+/// One stage's create info, specialized by `info`.
+fn stage<'a>(
+    flags: vk::ShaderStageFlags,
+    shader: &Shader<'a>,
+    info: Option<&'a vk::SpecializationInfo<'a>>,
+) -> vk::PipelineShaderStageCreateInfo<'a> {
+    let stage = vk::PipelineShaderStageCreateInfo::default()
+        .stage(flags)
+        .module(shader.module.raw)
+        .name(shader.entry);
+    match info {
+        Some(info) => stage.specialization_info(info),
+        None => stage,
+    }
+}
+
+/// A stage's specialization: its map entries and the values' bytes.
+struct Specialization {
+    entries: Vec<vk::SpecializationMapEntry>,
+    data: Vec<u8>,
+}
+
+impl Specialization {
+    fn of(shader: &Shader<'_>) -> Self {
+        let entries = (0u32..)
+            .zip(shader.constants)
+            .map(|(i, &(id, _))| vk::SpecializationMapEntry {
+                constant_id: id,
+                offset: i * 4,
+                size: 4,
+            })
+            .collect();
+        let data = shader
+            .constants
+            .iter()
+            .flat_map(|&(_, v)| v.to_le_bytes())
+            .collect();
+        Self { entries, data }
+    }
+
+    /// The info to chain, if there are constants.
+    fn info(&self) -> Option<vk::SpecializationInfo<'_>> {
+        (!self.entries.is_empty()).then(|| {
+            vk::SpecializationInfo::default()
+                .map_entries(&self.entries)
+                .data(&self.data)
+        })
     }
 }
 
@@ -170,19 +234,23 @@ impl Device {
             desc.depth.is_none() || pass.depth().is_some(),
             "a depth test in a pass without depth"
         );
-        let mut stages = vec![
-            vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::VERTEX)
-                .module(desc.vertex.module.raw)
-                .name(desc.vertex.entry),
-        ];
+        let vertex_constants = Specialization::of(&desc.vertex);
+        let fragment_constants = desc.fragment.as_ref().map(Specialization::of);
+        let (vertex_info, fragment_info) = (
+            vertex_constants.info(),
+            fragment_constants.as_ref().and_then(Specialization::info),
+        );
+        let mut stages = vec![stage(
+            vk::ShaderStageFlags::VERTEX,
+            &desc.vertex,
+            vertex_info.as_ref(),
+        )];
         if let Some(f) = &desc.fragment {
-            stages.push(
-                vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::FRAGMENT)
-                    .module(f.module.raw)
-                    .name(f.entry),
-            );
+            stages.push(stage(
+                vk::ShaderStageFlags::FRAGMENT,
+                f,
+                fragment_info.as_ref(),
+            ));
         }
         let vertex = vk::PipelineVertexInputStateCreateInfo::default()
             .vertex_binding_descriptions(desc.bindings)
@@ -280,10 +348,15 @@ impl Device {
         if let Some(c) = &cache {
             s.check(c);
         }
-        let stage = vk::PipelineShaderStageCreateInfo::default()
+        let constants = Specialization::of(&shader);
+        let constants_info = constants.info();
+        let mut stage = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::COMPUTE)
             .module(shader.module.raw)
             .name(shader.entry);
+        if let Some(info) = &constants_info {
+            stage = stage.specialization_info(info);
+        }
         let info = vk::ComputePipelineCreateInfo::default()
             .stage(stage)
             .layout(layout.raw);

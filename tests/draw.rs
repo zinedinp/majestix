@@ -774,3 +774,75 @@ fn mips_halve_down_to_one_texel() {
         device.wait_idle().unwrap();
     });
 }
+
+/// A specialization constant set at pipeline creation replaces the
+/// shader's default.
+#[test]
+fn specialization_constants() {
+    both(|gpu| {
+        let device = gpu.device();
+        let queue = gpu.queue();
+        let module = shader(device, include_bytes!("shaders/constant.comp.spv"));
+        let set_layout = device
+            .create_descriptor_set_layout(&[Binding {
+                binding: 0,
+                ty: vk::DescriptorType::STORAGE_BUFFER,
+                count: 1,
+                stages: vk::ShaderStageFlags::COMPUTE,
+            }])
+            .unwrap();
+        let layout = device.create_pipeline_layout(&[set_layout], &[]).unwrap();
+        let constants = [(3, 40)];
+        let pipeline = device
+            .create_compute_pipeline(layout, Shader::main(module).with_constants(&constants), None)
+            .unwrap();
+        let mut frames = Frames::new(device, queue, 2).unwrap();
+        let out = Mapped::<u32>::new(
+            device,
+            &frames,
+            64,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            MemoryUse::Readback,
+        )
+        .unwrap();
+        let range = out.bytes();
+        in_frame(
+            gpu,
+            |rec, slot| {
+                let set = device
+                    .create_descriptor_set(
+                        set_layout,
+                        &[Write::new(
+                            0,
+                            Descriptor::Buffer {
+                                buffer: out.buffer(),
+                                offset: out.offset(slot),
+                                range,
+                            },
+                        )],
+                    )
+                    .unwrap();
+                rec.bind_compute_pipeline(pipeline);
+                rec.bind_descriptor_sets(vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
+                rec.dispatch(1, 1, 1);
+                rec.barrier(&Barriers {
+                    memory: &[MemoryBarrier {
+                        src: Scope::new(
+                            vk::PipelineStageFlags2::COMPUTE_SHADER,
+                            vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                        ),
+                        dst: HOST_READ,
+                    }],
+                    ..Barriers::default()
+                });
+            },
+            |frame| {
+                let want: Vec<u32> = (40..104).collect();
+                assert_eq!(out.get(frame), want, "the constant, not the default 1");
+            },
+            &mut frames,
+        );
+        drop(out);
+        device.wait_idle().unwrap();
+    });
+}

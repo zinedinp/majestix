@@ -1,0 +1,8 @@
+#version 450
+// Writes its invocation index plus a specialization constant.
+layout(local_size_x = 64) in;
+layout(constant_id = 3) const uint ADD = 1u;
+layout(set = 0, binding = 0) buffer Out { uint values[]; } o;
+void main() {
+    o.values[gl_GlobalInvocationID.x] = gl_GlobalInvocationID.x + ADD;
+}
