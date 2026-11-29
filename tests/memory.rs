@@ -41,6 +41,7 @@ fn textures_share_blocks() {
                 size: BLOCK_CAP,
                 usage: vk::BufferUsageFlags::STORAGE_BUFFER,
                 memory: MemoryUse::Device,
+                priority: majestix_vk::memory::Priority::Normal,
             })
             .unwrap();
         assert_eq!(
@@ -113,6 +114,7 @@ fn retire_while_recording() {
             size: 4096,
             usage: vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER,
             memory: MemoryUse::Device,
+            priority: majestix_vk::memory::Priority::Normal,
         };
         thread::scope(|s| {
             for _ in 0..2 {

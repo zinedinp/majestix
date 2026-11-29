@@ -12,7 +12,7 @@ use numerobis::vulkan::memory::flags;
 use crate::base::handle::{Buffer, Kind};
 use crate::device::{Device, Limits};
 use crate::error::Result;
-use crate::memory::MemoryUse;
+use crate::memory::{MemoryUse, Priority};
 use crate::sync::frame::{Frame, Frames, Slot};
 
 /// A buffer of `len` `T`s per frame slot it serves, in persistently
@@ -139,10 +139,17 @@ impl<T: Pod> Mapped<T> {
         let ranges = if only.is_some() { 1 } else { u64::from(count) };
         let size = stride * ranges;
         usize::try_from(size).expect("larger than the address space");
+        // Staging is copied from once; the rest is read every frame.
+        let priority = if memory == MemoryUse::Staging {
+            Priority::Low
+        } else {
+            Priority::Normal
+        };
         let (raw, at) = s.buffer(
             size,
             usage,
             memory,
+            priority,
             flags::HOST_VISIBLE | flags::HOST_COHERENT,
             align_of::<T>() as u64,
         )?;

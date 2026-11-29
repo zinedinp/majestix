@@ -215,6 +215,7 @@ fn render(
             size: 16,
             usage: vk::BufferUsageFlags::UNIFORM_BUFFER,
             memory: MemoryUse::Device,
+            priority: majestix_vk::memory::Priority::Normal,
         },
         &[[1.0f32, 0.9, 0.8, 1.0]],
     )?;

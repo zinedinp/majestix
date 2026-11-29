@@ -35,7 +35,7 @@ impl<'a> Recording<'a> {
             PassEnd::RenderPass
         });
         InPass {
-            cmds: &mut self.0,
+            rec: self,
             extent: target.extent(),
             colors: target.color_count(),
             depth: target.depth_aspect(),
@@ -51,7 +51,7 @@ impl InPass<'_, '_> {
     ///
     /// When `pipeline` is stale or not a graphics pipeline.
     pub fn bind_pipeline(&mut self, pipeline: Pipeline) {
-        let rec = &mut *self.cmds;
+        let rec = &mut self.rec.0;
         rec.shared.check(&pipeline);
         assert_eq!(
             pipeline.bind_point,
@@ -74,7 +74,7 @@ impl InPass<'_, '_> {
     /// When a buffer is stale or lacks `VERTEX_BUFFER`, or an offset is
     /// past its end.
     pub fn bind_vertex_buffers(&mut self, first: u32, buffers: &[(Buffer, u64)]) {
-        let rec = &mut *self.cmds;
+        let rec = &mut self.rec.0;
         for &(b, offset) in buffers {
             rec.shared.check(&b);
             b.require(vk::BufferUsageFlags::VERTEX_BUFFER, "vertices from");
@@ -101,7 +101,7 @@ impl InPass<'_, '_> {
     /// When `buffer` is stale or lacks `INDEX_BUFFER`, or `offset` is past
     /// its end or not aligned to the index size.
     pub fn bind_index_buffer(&mut self, buffer: Buffer, offset: u64, ty: vk::IndexType) {
-        let rec = &mut *self.cmds;
+        let rec = &mut self.rec.0;
         rec.shared.check(&buffer);
         let size = if ty == vk::IndexType::UINT32 {
             4
@@ -159,7 +159,7 @@ impl InPass<'_, '_> {
                 "clear rect {r:?} runs past the target"
             );
         }
-        let rec = &mut *self.cmds;
+        let rec = &mut self.rec.0;
         // SAFETY: the target's attachments, rects inside it.
         unsafe {
             rec.shared
@@ -170,7 +170,7 @@ impl InPass<'_, '_> {
 
     /// `vkCmdDraw`.
     pub fn draw(&mut self, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) {
-        let rec = &mut *self.cmds;
+        let rec = &mut self.rec.0;
         // SAFETY: plain data.
         unsafe {
             rec.shared
@@ -188,7 +188,7 @@ impl InPass<'_, '_> {
         vertex_offset: i32,
         first_instance: u32,
     ) {
-        let rec = &mut *self.cmds;
+        let rec = &mut self.rec.0;
         // SAFETY: plain data.
         unsafe {
             rec.shared.raw.cmd_draw_indexed(
@@ -210,7 +210,7 @@ impl InPass<'_, '_> {
     /// When `buffer` is stale or lacks `INDIRECT_BUFFER`, or the commands
     /// run past it or are unaligned.
     pub fn draw_indirect(&mut self, buffer: Buffer, offset: u64, count: u32, stride: u32) {
-        let rec = &mut *self.cmds;
+        let rec = &mut self.rec.0;
         check_indirect(rec.shared, buffer, offset, count, stride, 16);
         // SAFETY: a live buffer, the commands inside it.
         unsafe {
@@ -227,7 +227,7 @@ impl InPass<'_, '_> {
     ///
     /// As [`draw_indirect`](Self::draw_indirect).
     pub fn draw_indexed_indirect(&mut self, buffer: Buffer, offset: u64, count: u32, stride: u32) {
-        let rec = &mut *self.cmds;
+        let rec = &mut self.rec.0;
         check_indirect(rec.shared, buffer, offset, count, stride, 20);
         // SAFETY: a live buffer, the commands inside it.
         unsafe {
@@ -257,7 +257,7 @@ impl InPass<'_, '_> {
         max_count: u32,
         stride: u32,
     ) {
-        let rec = &mut *self.cmds;
+        let rec = &mut self.rec.0;
         check_indirect(rec.shared, buffer, offset, max_count, stride, 20);
         check_indirect(rec.shared, counts, count_offset, 1, 4, 4);
         let route = rec

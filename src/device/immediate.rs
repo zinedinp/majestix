@@ -103,6 +103,7 @@ impl Device {
             size,
             vk::BufferUsageFlags::TRANSFER_SRC,
             MemoryUse::Staging,
+            crate::memory::Priority::Low,
             numerobis::vulkan::memory::flags::HOST_VISIBLE
                 | numerobis::vulkan::memory::flags::HOST_COHERENT,
             1,
@@ -234,6 +235,85 @@ impl Device {
                         vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                         layout,
                     )],
+                    ..Barriers::default()
+                });
+            })
+        })
+    }
+
+    /// [`upload_image`](Self::upload_image) for many images in one
+    /// submission and one staging buffer: a burst of new textures. Each
+    /// upload's regions take their `buffer_offset` into its own bytes.
+    ///
+    /// # Errors
+    ///
+    /// Out of memory, or the device is lost.
+    ///
+    /// # Panics
+    ///
+    /// As [`upload_image`](Self::upload_image).
+    pub fn upload_images(
+        &self,
+        queue: &Queue,
+        uploads: &[(Image, &[u8], &[vk::BufferImageCopy])],
+        layout: vk::ImageLayout,
+    ) -> Result<()> {
+        if uploads.is_empty() {
+            return Ok(());
+        }
+        let mut bytes = Vec::with_capacity(uploads.iter().map(|u| u.1.len()).sum());
+        let mut regions = Vec::with_capacity(uploads.len());
+        for &(image, data, rs) in uploads {
+            self.shared.check(&image);
+            // A copy from a buffer starts at a multiple of the texel size.
+            bytes.resize(bytes.len().next_multiple_of(16), 0);
+            let base = bytes.len() as u64;
+            bytes.extend_from_slice(data);
+            regions.push(
+                rs.iter()
+                    .map(|r| vk::BufferImageCopy {
+                        buffer_offset: base + r.buffer_offset,
+                        ..*r
+                    })
+                    .collect::<Vec<_>>(),
+            );
+        }
+        let write = Scope::new(
+            vk::PipelineStageFlags2::ALL_TRANSFER,
+            vk::AccessFlags2::TRANSFER_WRITE,
+        );
+        let barriers = |src, dst, old, new| -> Vec<ImageBarrier> {
+            uploads
+                .iter()
+                .map(|&(image, ..)| ImageBarrier::whole(image, src, dst, old, new))
+                .collect()
+        };
+        self.staged(&bytes, |staging| {
+            self.run_now(queue, |rec| {
+                rec.barrier(&Barriers {
+                    images: &barriers(
+                        Scope::NONE,
+                        write,
+                        vk::ImageLayout::UNDEFINED,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    ),
+                    ..Barriers::default()
+                });
+                for (&(image, ..), regions) in uploads.iter().zip(&regions) {
+                    rec.copy_buffer_to_image(
+                        staging,
+                        image,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        regions,
+                    );
+                }
+                rec.barrier(&Barriers {
+                    images: &barriers(
+                        write,
+                        UPLOADED.dst,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        layout,
+                    ),
                     ..Barriers::default()
                 });
             })

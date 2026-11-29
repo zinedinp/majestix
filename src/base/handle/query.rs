@@ -12,6 +12,8 @@ pub struct QueryPool {
     pub(crate) id: Id,
     pub(crate) ty: vk::QueryType,
     pub(crate) count: u32,
+    /// Results per query: the statistics counted, else 1.
+    pub(crate) values: u32,
 }
 
 handle!(QueryPool);
@@ -25,6 +27,17 @@ impl QueryPool {
     #[must_use]
     pub fn count(&self) -> u32 {
         self.count
+    }
+
+    #[must_use]
+    pub fn ty(&self) -> vk::QueryType {
+        self.ty
+    }
+
+    /// Results per query: one per statistic counted, else 1.
+    #[must_use]
+    pub fn values(&self) -> u32 {
+        self.values
     }
 
     /// `count` queries from `first` lie in the pool.

@@ -39,11 +39,7 @@ impl Retired {
     /// boundary may file out of order); this stops at the first one too
     /// new, so such a handle goes a frame later, never earlier.
     pub fn take(&mut self, completed: u64) -> Vec<Dead> {
-        let limit = self
-            .pins
-            .iter()
-            .map(|&p| p.saturating_sub(1))
-            .fold(completed, u64::min);
+        let limit = self.limit(completed);
         let mut dead = Vec::new();
         while let Some(&(epoch, d)) = self.queue.front() {
             if epoch > limit {
@@ -53,6 +49,15 @@ impl Retired {
             self.queue.pop_front();
         }
         dead
+    }
+
+    /// The newest epoch whose retired handles may go: `completed`, held
+    /// back before every pin.
+    pub fn limit(&self, completed: u64) -> u64 {
+        self.pins
+            .iter()
+            .map(|&p| p.saturating_sub(1))
+            .fold(completed, u64::min)
     }
 
     /// Everything, for a device that waited idle and goes.

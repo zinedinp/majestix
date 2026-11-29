@@ -338,8 +338,8 @@ impl Device {
         })
     }
 
-    /// A set of `layout` from the newest pool, or a new pool when it is
-    /// full.
+    /// A set of `layout` from a pool with room (the newest first, then
+    /// older ones whose sets were freed), or from a new pool.
     fn allocate_set(
         &self,
         layout: DescriptorSetLayout,
@@ -347,32 +347,75 @@ impl Device {
         let s = &*self.shared;
         let mut pools = lock(&s.descriptor_pools);
         let layouts = [layout.raw];
-        for fresh in [false, true] {
-            if fresh || pools.is_empty() {
-                let sizes = TYPES.map(|ty| vk::DescriptorPoolSize {
-                    ty,
-                    descriptor_count: SETS * PER_SET,
-                });
-                let info = vk::DescriptorPoolCreateInfo::default()
-                    .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
-                    .max_sets(SETS)
-                    .pool_sizes(&sizes);
-                // SAFETY: a valid create info.
-                pools.push(unsafe { s.raw.create_descriptor_pool(&info, None)? });
-            }
-            let pool = *pools.last().expect("pushed above");
+        let try_pool = |pool: &mut PoolState| {
             let info = vk::DescriptorSetAllocateInfo::default()
-                .descriptor_pool(pool)
+                .descriptor_pool(pool.raw)
                 .set_layouts(&layouts);
             // SAFETY: our pool, locked; a live layout.
             match unsafe { s.raw.allocate_descriptor_sets(&info) } {
-                Ok(sets) => return Ok((sets[0], pool)),
-                Err(vk::Result::ERROR_OUT_OF_POOL_MEMORY | vk::Result::ERROR_FRAGMENTED_POOL)
-                    if !fresh => {}
-                Err(e) => return Err(Error::Vulkan(e)),
+                Ok(sets) => {
+                    pool.live += 1;
+                    Ok(Some(sets[0]))
+                }
+                Err(vk::Result::ERROR_OUT_OF_POOL_MEMORY | vk::Result::ERROR_FRAGMENTED_POOL) => {
+                    Ok(None)
+                }
+                Err(e) => Err(Error::Vulkan(e)),
+            }
+        };
+        for pool in pools.iter_mut().rev().filter(|p| p.live < SETS) {
+            if let Some(set) = try_pool(pool)? {
+                return Ok((set, pool.raw));
             }
         }
-        Err(Error::Vulkan(vk::Result::ERROR_OUT_OF_POOL_MEMORY))
+        let sizes = TYPES.map(|ty| vk::DescriptorPoolSize {
+            ty,
+            descriptor_count: SETS * PER_SET,
+        });
+        let info = vk::DescriptorPoolCreateInfo::default()
+            .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
+            .max_sets(SETS)
+            .pool_sizes(&sizes);
+        // SAFETY: a valid create info.
+        let raw = unsafe { s.raw.create_descriptor_pool(&info, None)? };
+        pools.push(PoolState { raw, live: 0 });
+        let pool = pools.last_mut().expect("pushed above");
+        match try_pool(pool)? {
+            Some(set) => Ok((set, raw)),
+            None => Err(Error::Vulkan(vk::Result::ERROR_OUT_OF_POOL_MEMORY)),
+        }
+    }
+}
+
+/// A pool sets are allocated from and the sets of it still live.
+pub(crate) struct PoolState {
+    pub raw: vk::DescriptorPool,
+    pub live: u32,
+}
+
+/// Frees `set` of `pool`; a pool left without sets is destroyed, but for
+/// the newest, which takes the next ones.
+///
+/// # Safety
+///
+/// `set` is of `pool`, retired, and its epoch has finished; `pools` is the
+/// device's, locked.
+pub(crate) unsafe fn free_set(
+    device: &ash::Device,
+    pools: &mut Vec<PoolState>,
+    pool: vk::DescriptorPool,
+    set: vk::DescriptorSet,
+) {
+    // SAFETY: the caller's promise; the pool is locked.
+    let _ = unsafe { device.free_descriptor_sets(pool, &[set]) };
+    let Some(at) = pools.iter().position(|p| p.raw == pool) else {
+        return;
+    };
+    pools[at].live = pools[at].live.saturating_sub(1);
+    if pools[at].live == 0 && at + 1 < pools.len() {
+        let gone = pools.remove(at);
+        // SAFETY: none of its sets is left.
+        unsafe { device.destroy_descriptor_pool(gone.raw, None) };
     }
 }
 

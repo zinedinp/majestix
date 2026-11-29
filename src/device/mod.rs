@@ -120,10 +120,13 @@ pub(crate) struct Shared {
     /// The bindings of the set layouts the layer made.
     pub layouts: Mutex<HashMap<Id, Arc<[Binding]>>>,
     /// The pools descriptor sets come from, newest last.
-    pub descriptor_pools: Mutex<Vec<vk::DescriptorPool>>,
+    pub descriptor_pools: Mutex<Vec<crate::render::descriptor::PoolState>>,
     /// The epoch (frame) being recorded, or the next one between frames.
     /// Starts at 1.
     pub epoch: AtomicU64,
+    /// Every epoch up to this one has finished on the GPU (0 before the
+    /// first): what the last collect could free.
+    pub completed: AtomicU64,
     /// The frame ring's slot count, 0 while there is none.
     pub frames: AtomicU32,
     /// For [`Pass`](crate::Pass) and [`Target`](crate::Target) matching.
@@ -259,6 +262,7 @@ impl Device {
                 layouts: Mutex::new(HashMap::new()),
                 descriptor_pools: Mutex::new(Vec::new()),
                 epoch: AtomicU64::new(1),
+                completed: AtomicU64::new(0),
                 frames: AtomicU32::new(0),
                 next_pass: AtomicU64::new(1),
                 queues: slots,
@@ -308,6 +312,22 @@ impl Device {
     #[must_use]
     pub fn memory_blocks(&self) -> (usize, usize) {
         self.shared.allocator.blocks()
+    }
+
+    /// The heaps with what the process may allocate and has allocated
+    /// in each (`VK_EXT_memory_budget`, read again when a second old;
+    /// `None` without it), for an F3 line or a log.
+    #[must_use]
+    pub fn heaps(&self) -> Vec<numerobis::vulkan::memory::Heap> {
+        let s = &*self.shared;
+        s.allocator.heaps(&s.instance, s.physical)
+    }
+
+    /// The descriptor pools live: they grow by one when the others are
+    /// full, and go once their sets are freed (but for the newest).
+    #[must_use]
+    pub fn descriptor_pools(&self) -> usize {
+        lock(&self.shared.descriptor_pools).len()
     }
 
     /// Where [`Warning`]s go (to stderr until this is called): nearing
@@ -384,6 +404,30 @@ impl Device {
     /// it depends on, or of another device): nothing happens then.
     pub fn retire<H: Handle>(&self, handle: H) -> bool {
         self.shared.retire_id(handle.id())
+    }
+
+    /// The epoch being recorded (the frame number), or the next one
+    /// between frames: what a [`retire`](Self::retire) now is filed under.
+    #[must_use]
+    pub fn epoch(&self) -> u64 {
+        self.shared.epoch.load(SeqCst)
+    }
+
+    /// Every epoch up to this one has finished on the GPU. Moves on when a
+    /// frame begins and at [`wait_idle`](Self::wait_idle).
+    #[must_use]
+    pub fn completed(&self) -> u64 {
+        self.shared.completed.load(SeqCst)
+    }
+
+    /// Whether the GPU is done with what was in use at `epoch`: what the
+    /// host filed under it (a range it freed, a list of its own) may be
+    /// reused. Without a frame ring only [`run_now`](Self::run_now)
+    /// records, which waits, so only a recording still running holds an
+    /// epoch back.
+    #[must_use]
+    pub fn finished(&self, epoch: u64) -> bool {
+        self.shared.finished(epoch)
     }
 
     /// `vkDeviceWaitIdle`, then destroys what was retired before the frame
@@ -526,10 +570,25 @@ impl Shared {
 
     /// Destroys what every epoch up to `completed` has finished with.
     pub fn collect(&self, completed: u64) {
-        let dead = lock(&self.retired).take(completed);
+        let (dead, limit) = {
+            let mut retired = lock(&self.retired);
+            (retired.take(completed), retired.limit(completed))
+        };
+        // Past the epoch being recorded is nothing finished.
+        let limit = limit.min(self.epoch.load(SeqCst).saturating_sub(1));
+        self.completed.fetch_max(limit, SeqCst);
         for d in dead {
             // SAFETY: retired, and its epoch has completed.
             unsafe { self.destroy(d) };
+        }
+    }
+
+    /// See [`Device::finished`].
+    pub fn finished(&self, epoch: u64) -> bool {
+        if self.frames.load(SeqCst) == 0 {
+            lock(&self.retired).limit(u64::MAX) >= epoch
+        } else {
+            epoch <= self.completed.load(SeqCst)
         }
     }
 
@@ -567,9 +626,13 @@ impl Shared {
                 Kind::DescriptorSet => {
                     // The pool is externally synchronized: freed under the
                     // lock that allocates from it.
-                    let _pools = lock(&self.descriptor_pools);
-                    let set = [vk::DescriptorSet::from_raw(raw)];
-                    let _ = d.free_descriptor_sets(vk::DescriptorPool::from_raw(dead.owner), &set);
+                    let mut pools = lock(&self.descriptor_pools);
+                    crate::render::descriptor::free_set(
+                        d,
+                        &mut pools,
+                        vk::DescriptorPool::from_raw(dead.owner),
+                        vk::DescriptorSet::from_raw(raw),
+                    );
                     return;
                 }
                 Kind::RenderPass => d.destroy_render_pass(vk::RenderPass::from_raw(raw), None),
@@ -643,7 +706,7 @@ impl Drop for Shared {
                 .unwrap_or_else(PoisonError::into_inner)
                 .drain(..)
             {
-                self.raw.destroy_descriptor_pool(pool, None);
+                self.raw.destroy_descriptor_pool(pool.raw, None);
             }
             let raw = self.raw.clone();
             self.allocator.drain(&raw);

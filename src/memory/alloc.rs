@@ -2,16 +2,16 @@
 //! `alloc` logic; see the [module](super) docs.
 
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use ash::vk;
 use numerobis::vulkan::alloc::{self, AllocationCount, Tiling, Usage};
-use numerobis::vulkan::memory::{BudgetCache, flags};
-use numerobis::vulkan::{ApiVersion, Memory};
+use numerobis::vulkan::memory::{BudgetCache, Heap, flags};
+use numerobis::vulkan::{ApiVersion, Capability, Memory};
 
-use super::{BLOCK_CAP, MemoryUse, Warning};
+use super::{BLOCK_CAP, MemoryUse, Priority, Warning};
 use crate::error::{Error, Result};
 
 type Hook = Box<dyn Fn(Warning) + Send + Sync>;
@@ -39,8 +39,33 @@ pub(crate) struct Allocation {
     pub offset: u64,
     /// The range's mapping, for host-visible types.
     pub mapped: Option<NonNull<u8>>,
-    /// The type and block, for [`Allocator::free`].
+    /// The type is also host coherent: writes through `mapped` need no
+    /// flush.
+    pub coherent: bool,
+    /// The pool and block, for [`Allocator::free`].
     pub key: u64,
+}
+
+/// The resource a dedicated allocation is made for
+/// (`VkMemoryDedicatedAllocateInfo`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Owner {
+    Buffer(vk::Buffer),
+    Image(vk::Image),
+}
+
+/// What [`Allocator::allocate`] is asked for.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Request {
+    pub req: vk::MemoryRequirements,
+    pub wanted: MemoryUse,
+    pub tiling: Tiling,
+    /// Memory property flags the type must have.
+    pub required: u32,
+    pub priority: Priority,
+    /// `VkMemoryDedicatedRequirements`: (prefers, requires).
+    pub dedicated: (bool, bool),
+    pub owner: Owner,
 }
 
 // SAFETY: the mapping is a plain address; who writes through it is the
@@ -51,11 +76,18 @@ unsafe impl Sync for Allocation {}
 
 pub(crate) struct Allocator {
     memory: Memory,
+    /// One per memory type and [`Priority`]: blocks of one priority each.
     pools: Vec<Mutex<TypePool>>,
     pub count: AllocationCount,
     granularity: u64,
     budget: Option<Mutex<BudgetCache>>,
-    over_budget: AtomicBool,
+    /// Bit `h`: heap `h` was past its budget at the last look.
+    over_budget: AtomicU32,
+    /// `VK_EXT_memory_priority` was granted.
+    priorities: bool,
+    /// `VkMemoryDedicatedAllocateInfo` and the `*2` requirement queries
+    /// (core 1.1).
+    pub dedicated_info: bool,
     hook: Mutex<Option<Hook>>,
 }
 
@@ -88,12 +120,16 @@ impl Allocator {
             })
             .map(Mutex::new);
         Self {
-            pools: (0..memory.types.len()).map(|_| Mutex::default()).collect(),
+            pools: (0..memory.types.len() * Priority::COUNT)
+                .map(|_| Mutex::default())
+                .collect(),
             memory,
             count,
             granularity: granularity.max(1),
             budget,
-            over_budget: AtomicBool::new(false),
+            over_budget: AtomicU32::new(0),
+            priorities: plan.has(Capability::MemoryPriority),
+            dedicated_info: plan.api >= ApiVersion::V1_1,
             hook: Mutex::new(None),
         }
     }
@@ -113,19 +149,22 @@ impl Allocator {
         }
     }
 
-    /// Whether VRAM has less than `size` left of its budget, read again
-    /// when the last read is a second old.
-    fn past_budget(
+    /// The heaps with their budget and usage, read again when the last
+    /// read is a second old; without `VK_EXT_memory_budget` as the device
+    /// reported them, with neither.
+    pub fn heaps(&self, instance: &ash::Instance, physical: vk::PhysicalDevice) -> Vec<Heap> {
+        self.with_budget(instance, physical, |m| m.heaps.clone())
+            .unwrap_or_else(|| self.memory.heaps.clone())
+    }
+
+    fn with_budget<R>(
         &self,
         instance: &ash::Instance,
         physical: vk::PhysicalDevice,
-        size: u64,
-    ) -> bool {
-        let Some(budget) = &self.budget else {
-            return false;
-        };
-        let mut cache = lock(budget);
-        let available = cache
+        f: impl FnOnce(&Memory) -> R,
+    ) -> Option<R> {
+        let mut cache = lock(self.budget.as_ref()?);
+        cache
             .get(|properties2| {
                 // SAFETY: a `VkPhysicalDeviceMemoryProperties2` chain of the
                 // cache, on a 1.1 instance and device.
@@ -134,48 +173,71 @@ impl Allocator {
                         .get_physical_device_memory_properties2(physical, &mut *properties2.cast());
                 }
             })
-            .and_then(Memory::available_vram);
+            .map(f)
+    }
+
+    /// Whether `heap` has less than `size` left of its budget.
+    fn past_budget(
+        &self,
+        instance: &ash::Instance,
+        physical: vk::PhysicalDevice,
+        heap: usize,
+        size: u64,
+    ) -> bool {
+        let available = self
+            .with_budget(instance, physical, |m| {
+                let h = m.heaps.get(heap)?;
+                Some(h.budget?.saturating_sub(h.usage?))
+            })
+            .flatten();
         let over = available.is_some_and(|left| left < size);
-        if over != self.over_budget.swap(over, Relaxed) && over {
-            drop(cache);
+        let bit = 1_u32 << (heap % 32);
+        let before = if over {
+            self.over_budget.fetch_or(bit, Relaxed)
+        } else {
+            self.over_budget.fetch_and(!bit, Relaxed)
+        };
+        if over && before & bit == 0 {
             self.warn(Warning::OverBudget {
+                heap: u32::try_from(heap).unwrap_or(u32::MAX),
                 available: available.unwrap_or(0),
             });
         }
         over
     }
 
-    /// A range for `req`, in the first memory type of `wanted`'s waterfall
-    /// that has `required` and room.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the device's three handles and the request"
-    )]
+    /// A range for `request`, in the first memory type of its waterfall
+    /// that has the required flags and room. VRAM goes host first when the
+    /// heap of the type it would take is past its budget.
     pub fn allocate(
         &self,
         device: &ash::Device,
         instance: &ash::Instance,
         physical: vk::PhysicalDevice,
-        req: vk::MemoryRequirements,
-        wanted: MemoryUse,
-        tiling: Tiling,
-        required: u32,
+        request: &Request,
     ) -> Result<Allocation> {
-        let (usage, host_first) = wanted.usage();
+        let bits = request.req.memory_type_bits;
+        let has = |t: u32| self.memory.types[t as usize].has(request.required);
+        let (usage, host_first) = request.wanted.usage();
         let over = host_first
             || (matches!(usage, Usage::Device | Usage::DeviceMapped)
-                && self.past_budget(instance, physical, req.size));
-        let types = self.memory.types_for(req.memory_type_bits, usage, over);
-        let mut types = types
-            .into_iter()
-            .filter(|&t| self.memory.types[t as usize].has(required))
-            .peekable();
+                && self
+                    .memory
+                    .types_for(bits, usage, false)
+                    .into_iter()
+                    .find(|&t| has(t))
+                    .is_some_and(|t| {
+                        let heap = self.memory.types[t as usize].heap;
+                        self.past_budget(instance, physical, heap, request.req.size)
+                    }));
+        let types = self.memory.types_for(bits, usage, over);
+        let mut types = types.into_iter().filter(|&t| has(t)).peekable();
         if types.peek().is_none() {
             return Err(Error::NoMemoryType);
         }
         let mut last = Error::Vulkan(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
         for ty in types {
-            match self.allocate_in(device, ty, req, tiling) {
+            match self.allocate_in(device, ty, request) {
                 Ok(a) => return Ok(a),
                 Err(
                     e @ Error::Vulkan(
@@ -191,24 +253,26 @@ impl Allocator {
         Err(last)
     }
 
-    fn allocate_in(
-        &self,
-        device: &ash::Device,
-        ty: u32,
-        req: vk::MemoryRequirements,
-        tiling: Tiling,
-    ) -> Result<Allocation> {
+    fn allocate_in(&self, device: &ash::Device, ty: u32, request: &Request) -> Result<Allocation> {
+        let req = request.req;
+        let tiling = request.tiling;
         let heap = self.memory.heaps[self.memory.types[ty as usize].heap].size;
         let block_size = alloc::block_size(heap, BLOCK_CAP);
-        let dedicated = alloc::dedicated(req.size, block_size, false);
-        let mut pool = lock(&self.pools[ty as usize]);
+        let (prefers, requires) = request.dedicated;
+        // A preference is better ignored near the allocation limit.
+        let near_limit = u64::from(self.count.live()) * 4 >= u64::from(self.count.limit()) * 3;
+        let dedicated = requires || alloc::dedicated(req.size, block_size, prefers && !near_limit);
+        let pool_index = pool_of(ty, request.priority);
+        let coherent =
+            self.memory.types[ty as usize].has(flags::HOST_VISIBLE | flags::HOST_COHERENT);
+        let mut pool = lock(&self.pools[pool_index]);
         if !dedicated {
             for (index, block) in pool.blocks.iter_mut().enumerate() {
                 let Some(b) = block.as_mut().filter(|b| !b.dedicated) else {
                     continue;
                 };
                 if let Some(offset) = b.ranges.alloc(req.size, req.alignment.max(1), tiling) {
-                    return Ok(range(ty, index, b, offset));
+                    return Ok(range(pool_index, index, b, offset, coherent));
                 }
             }
         }
@@ -217,7 +281,11 @@ impl Allocator {
         } else {
             block_size.max(req.size)
         };
-        let state = self.new_block(device, ty, size, dedicated)?;
+        // What the driver asked a block of its own for names its resource;
+        // one that is only large doesn't.
+        let owner = (dedicated && (prefers || requires) && self.dedicated_info)
+            .then_some(request.owner);
+        let state = self.new_block(device, ty, size, dedicated, request.priority, owner)?;
         let index = if let Some(i) = pool.free.pop() {
             i as usize
         } else {
@@ -229,7 +297,7 @@ impl Allocator {
             .ranges
             .alloc(req.size, req.alignment.max(1), tiling)
             .expect("a fresh block holds the resource it was made for");
-        Ok(range(ty, index, block, offset))
+        Ok(range(pool_index, index, block, offset, coherent))
     }
 
     fn new_block(
@@ -238,14 +306,29 @@ impl Allocator {
         ty: u32,
         size: u64,
         dedicated: bool,
+        priority: Priority,
+        owner: Option<Owner>,
     ) -> Result<BlockState> {
         if !self.count.has_room() {
             return Err(Error::AllocationLimit);
         }
-        let info = vk::MemoryAllocateInfo::default()
+        let mut info = vk::MemoryAllocateInfo::default()
             .allocation_size(size)
             .memory_type_index(ty);
-        // SAFETY: a valid size and type of the device.
+        let mut prio = vk::MemoryPriorityAllocateInfoEXT::default().priority(priority.value());
+        if self.priorities {
+            info = info.push_next(&mut prio);
+        }
+        let mut only = match owner {
+            Some(Owner::Buffer(b)) => vk::MemoryDedicatedAllocateInfo::default().buffer(b),
+            Some(Owner::Image(i)) => vk::MemoryDedicatedAllocateInfo::default().image(i),
+            None => vk::MemoryDedicatedAllocateInfo::default(),
+        };
+        if owner.is_some() {
+            info = info.push_next(&mut only);
+        }
+        // SAFETY: a valid size and type of the device; the chain lives
+        // across the call and names a live, unbound resource of it.
         let memory = unsafe { device.allocate_memory(&info, None)? };
         if let Some(live) = self.count.allocated() {
             self.warn(Warning::NearAllocationLimit {
@@ -335,7 +418,7 @@ impl Allocator {
     }
 }
 
-fn range(ty: u32, index: usize, block: &BlockState, offset: u64) -> Allocation {
+fn range(pool: usize, index: usize, block: &BlockState, offset: u64, coherent: bool) -> Allocation {
     Allocation {
         memory: block.memory,
         offset,
@@ -344,13 +427,19 @@ fn range(ty: u32, index: usize, block: &BlockState, offset: u64) -> Allocation {
             // SAFETY: inside the block's mapping.
             unsafe { p.add(at) }
         }),
-        key: key(ty, index),
+        coherent,
+        key: key(pool, index),
     }
 }
 
-/// Type and block index, never 0 (which means "no allocation").
-fn key(ty: u32, index: usize) -> u64 {
-    (u64::from(ty) + 1) << 32 | index as u64
+/// The pool of memory type `ty`'s blocks of `priority`.
+fn pool_of(ty: u32, priority: Priority) -> usize {
+    ty as usize * Priority::COUNT + priority.index()
+}
+
+/// Pool and block index, never 0 (which means "no allocation").
+fn key(pool: usize, index: usize) -> u64 {
+    (pool as u64 + 1) << 32 | index as u64
 }
 
 fn unkey(key: u64) -> (usize, usize) {
@@ -369,6 +458,10 @@ mod tests {
     fn keys_round_trip() {
         assert_eq!(unkey(key(0, 0)), (0, 0));
         assert_eq!(unkey(key(31, 77)), (31, 77));
+        assert_eq!(
+            unkey(key(pool_of(5, Priority::High), 3)),
+            (5 * Priority::COUNT + 2, 3)
+        );
         assert_ne!(key(0, 0), 0);
     }
 }

@@ -65,7 +65,7 @@ pub struct Recorded {
 /// A recording inside a pass (render pass or dynamic rendering, whichever
 /// the plan granted). Dropping it ends the pass.
 pub struct InPass<'r, 'a> {
-    cmds: &'r mut Commands<'a>,
+    rec: &'r mut Recording<'a>,
     /// The target's size, colour attachments, depth aspects and layers,
     /// which clears are checked against.
     extent: vk::Extent2D,
@@ -280,13 +280,26 @@ impl<'a> Deref for InPass<'_, 'a> {
     type Target = Commands<'a>;
 
     fn deref(&self) -> &Commands<'a> {
-        self.cmds
+        &self.rec.0
     }
 }
 
 impl<'a> DerefMut for InPass<'_, 'a> {
     fn deref_mut(&mut self) -> &mut Commands<'a> {
-        self.cmds
+        &mut self.rec.0
+    }
+}
+
+impl<'r, 'a> InPass<'r, 'a> {
+    /// Ends the pass and hands back the recording it began on, for what
+    /// goes between passes (a compute dispatch, a barrier) before the next.
+    #[must_use]
+    pub fn end(self) -> &'r mut Recording<'a> {
+        let mut this = std::mem::ManuallyDrop::new(self);
+        this.rec.0.end_pass();
+        // SAFETY: `this` is never used or dropped again, and the reference
+        // is all it owns.
+        unsafe { std::ptr::read(&raw const this.rec) }
     }
 }
 
@@ -336,6 +349,6 @@ impl Drop for Recording<'_> {
 
 impl Drop for InPass<'_, '_> {
     fn drop(&mut self) {
-        self.cmds.end_pass();
+        self.rec.0.end_pass();
     }
 }

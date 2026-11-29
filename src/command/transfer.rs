@@ -295,4 +295,35 @@ impl Recording<'_> {
                 .cmd_clear_color_image(self.raw, image.raw, layout, &color, ranges);
         };
     }
+
+    /// `vkCmdClearDepthStencilImage`, the image in `layout`.
+    ///
+    /// # Panics
+    ///
+    /// When `image` is stale or lacks `TRANSFER_DST`, or a range runs past
+    /// it.
+    pub fn clear_depth_stencil_image(
+        &mut self,
+        image: Image,
+        layout: vk::ImageLayout,
+        value: vk::ClearDepthStencilValue,
+        ranges: &[vk::ImageSubresourceRange],
+    ) {
+        self.outside();
+        let s = self.shared;
+        s.check(&image);
+        image.require(vk::ImageUsageFlags::TRANSFER_DST, "clear");
+        for &r in ranges {
+            assert!(
+                image.resolve(r).is_some(),
+                "clear range {r:?} runs past the image"
+            );
+        }
+        let layout = s.layout(layout, image.aspect());
+        // SAFETY: a live image, ranges inside it.
+        unsafe {
+            s.raw
+                .cmd_clear_depth_stencil_image(self.raw, image.raw, layout, &value, ranges);
+        };
+    }
 }

@@ -21,8 +21,14 @@ counting:
 - **Command buffers as typestate.** A `Recording` takes copies, barriers
   and dispatches, `begin_pass` gives an `InPass` that takes draws. Ranges
   are checked against the buffer or image they lie in.
-- **Memory in shared blocks** per memory type, host-visible ones mapped;
+- **Memory in shared blocks** per memory type and priority
+  (`VK_EXT_memory_priority`), host-visible ones mapped, a block of its own
+  where the driver asks for one; past a heap's budget, host memory first.
   `Mapped` hands out the `&mut [T]` of the frame being recorded only.
+- **Arenas and staging.** An `Arena` hands out ranges of one long-lived
+  buffer, written once (straight into resizable-BAR or unified memory,
+  else copied from a `Staging` buffer that grows and shrinks per frame
+  slot), and reuses a freed range once the frames that read it are done.
 - **Descriptor sets written once**, checked against their layout, bound
   with their dynamic offsets checked.
 - **One code path per feature on a Vulkan 1.0 floor.** The device comes

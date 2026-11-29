@@ -89,7 +89,7 @@ pub use base::handle::{
 pub use command::{Commands, InPass, Recorded, Recording};
 pub use device::{Binding, BufferDesc, Device, ImageDesc, Queue, ViewDesc};
 pub use error::{Error, Result};
-pub use memory::{BLOCK_CAP, Mapped, MemoryUse, Warning};
+pub use memory::{Arena, BLOCK_CAP, Mapped, MemoryUse, Priority, Range, Staging, Warning};
 pub use present::{Acquired, PresentConfig, Presenter};
 pub use render::{
     Attachment, DepthBias, DepthTest, Descriptor, Graphics, Pass, PipelineTarget, Shader, Target,

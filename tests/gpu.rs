@@ -56,6 +56,7 @@ fn ring_round_trip() {
                 size: 256,
                 usage: both_ways,
                 memory: MemoryUse::Device,
+                priority: majestix_vk::memory::Priority::Normal,
             })
             .unwrap();
         let slots: Vec<_> = frames.slots().collect();
@@ -79,6 +80,7 @@ fn ring_round_trip() {
                     size: 256,
                     usage: both_ways,
                     memory: MemoryUse::Device,
+                    priority: majestix_vk::memory::Priority::Normal,
                 })
                 .unwrap();
             let mut rec = frame.record().unwrap();
@@ -321,6 +323,7 @@ fn stale_handle_panics() {
             size: 64,
             usage: vk::BufferUsageFlags::TRANSFER_DST,
             memory: MemoryUse::Device,
+            priority: majestix_vk::memory::Priority::Normal,
         };
         let stale = device.create_buffer(&desc).unwrap();
         device.retire(stale);
@@ -359,6 +362,7 @@ fn wait_idle_destroys() {
                         size: 1024,
                         usage: vk::BufferUsageFlags::TRANSFER_DST,
                         memory: MemoryUse::Device,
+                        priority: majestix_vk::memory::Priority::Normal,
                     })
                     .unwrap()
             })
@@ -392,6 +396,7 @@ fn wait_idle_destroys() {
                 size: 64,
                 usage: vk::BufferUsageFlags::TRANSFER_DST,
                 memory: MemoryUse::Device,
+                priority: majestix_vk::memory::Priority::Normal,
             })
             .unwrap();
         // Left to the device's drop.

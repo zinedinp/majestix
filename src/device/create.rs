@@ -10,7 +10,7 @@ use crate::base::handle::{
 };
 use crate::base::registry::Dead;
 use crate::error::Result;
-use crate::memory::{Allocation, MemoryUse};
+use crate::memory::{Allocation, MemoryUse, Owner, Priority, Request};
 
 /// What [`Device::create_buffer`] makes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,6 +18,20 @@ pub struct BufferDesc {
     pub size: u64,
     pub usage: vk::BufferUsageFlags,
     pub memory: MemoryUse,
+    pub priority: Priority,
+}
+
+impl BufferDesc {
+    /// A buffer of [`Priority::Normal`].
+    #[must_use]
+    pub fn new(size: u64, usage: vk::BufferUsageFlags, memory: MemoryUse) -> Self {
+        Self {
+            size,
+            usage,
+            memory,
+            priority: Priority::Normal,
+        }
+    }
 }
 
 /// What [`Device::create_image`] makes: 2D (3D with `depth > 1`), optimal
@@ -33,10 +47,11 @@ pub struct ImageDesc {
     /// `CUBE_COMPATIBLE` and the like.
     pub flags: vk::ImageCreateFlags,
     pub memory: MemoryUse,
+    pub priority: Priority,
 }
 
 impl ImageDesc {
-    /// One mip, one layer, one sample, in VRAM.
+    /// One mip, one layer, one sample, in VRAM, of [`Priority::Normal`].
     #[must_use]
     pub fn d2(format: vk::Format, width: u32, height: u32, usage: vk::ImageUsageFlags) -> Self {
         Self {
@@ -52,6 +67,7 @@ impl ImageDesc {
             usage,
             flags: vk::ImageCreateFlags::empty(),
             memory: MemoryUse::Device,
+            priority: Priority::Normal,
         }
     }
 }
@@ -100,9 +116,9 @@ impl Device {
     ///
     /// With `size` 0.
     pub fn create_buffer(&self, desc: &BufferDesc) -> Result<Buffer> {
-        let (raw, at) = self
-            .shared
-            .buffer(desc.size, desc.usage, desc.memory, 0, 1)?;
+        let (raw, at) =
+            self.shared
+                .buffer(desc.size, desc.usage, desc.memory, desc.priority, 0, 1)?;
         let id = self
             .shared
             .registry
@@ -150,9 +166,17 @@ impl Device {
         let s = &*self.shared;
         // SAFETY: a valid create info without pointers.
         let raw = unsafe { s.raw.create_image(&info, None)? };
-        // SAFETY: `raw` was just created on this device.
-        let req = unsafe { s.raw.get_image_memory_requirements(raw) };
-        let at = match s.allocate(req, desc.memory, Tiling::Optimal, 0) {
+        let (req, dedicated) = s.image_requirements(raw);
+        let request = Request {
+            req,
+            wanted: desc.memory,
+            tiling: Tiling::Optimal,
+            required: 0,
+            priority: desc.priority,
+            dedicated,
+            owner: Owner::Image(raw),
+        };
+        let at = match s.allocate(&request) {
             Ok(m) => m,
             Err(e) => {
                 // SAFETY: unused, unbound.
@@ -263,7 +287,8 @@ impl Device {
     }
 
     /// A pool of `count` queries of `ty` (timestamps, occlusion; pipeline
-    /// statistics take flags, which only [`raw`](Self::raw) gives).
+    /// statistics come from
+    /// [`create_statistics_pool`](Self::create_statistics_pool)).
     ///
     /// # Errors
     ///
@@ -286,11 +311,56 @@ impl Device {
             .shared
             .registry
             .insert(Kind::QueryPool, raw.as_raw(), 0, 0);
-        Ok(QueryPool { raw, id, ty, count })
+        Ok(QueryPool {
+            raw,
+            id,
+            ty,
+            count,
+            values: 1,
+        })
     }
 
-    /// The 64-bit results of `count` queries from `first`; `None` while one
-    /// of them isn't available yet (its frame hasn't finished).
+    /// A pool of `count` pipeline statistics queries, each counting
+    /// `statistics` (the `pipelineStatisticsQuery` feature).
+    ///
+    /// # Errors
+    ///
+    /// Out of memory.
+    ///
+    /// # Panics
+    ///
+    /// With `count` 0 or no statistics.
+    pub fn create_statistics_pool(
+        &self,
+        statistics: vk::QueryPipelineStatisticFlags,
+        count: u32,
+    ) -> Result<QueryPool> {
+        assert!(
+            count > 0 && !statistics.is_empty(),
+            "an empty statistics pool"
+        );
+        let info = vk::QueryPoolCreateInfo::default()
+            .query_type(vk::QueryType::PIPELINE_STATISTICS)
+            .query_count(count)
+            .pipeline_statistics(statistics);
+        // SAFETY: a valid create info without pointers.
+        let raw = unsafe { self.shared.raw.create_query_pool(&info, None)? };
+        let id = self
+            .shared
+            .registry
+            .insert(Kind::QueryPool, raw.as_raw(), 0, 0);
+        Ok(QueryPool {
+            raw,
+            id,
+            ty: vk::QueryType::PIPELINE_STATISTICS,
+            count,
+            values: statistics.as_raw().count_ones(),
+        })
+    }
+
+    /// The 64-bit results of `count` queries from `first`, [`values`](QueryPool::values)
+    /// per query in a row; `None` while one of them isn't available yet
+    /// (its frame hasn't finished).
     ///
     /// # Errors
     ///
@@ -311,17 +381,29 @@ impl Device {
             "queries {first}+{count} past the pool's {}",
             pool.count
         );
-        let mut out = vec![0_u64; count as usize];
-        let flags = vk::QueryResultFlags::TYPE_64;
-        // SAFETY: a live pool, queries inside it, one u64 each in `out`.
-        match unsafe {
-            self.shared
-                .raw
-                .get_query_pool_results(pool.raw, first, &mut out, flags)
-        } {
-            Ok(()) => Ok(Some(out)),
-            Err(vk::Result::NOT_READY) => Ok(None),
-            Err(e) => Err(e.into()),
+        let values = pool.values as usize;
+        let mut out = vec![0_u64; count as usize * values];
+        let stride = 8 * values as u64;
+        let raw = &self.shared.raw;
+        // SAFETY: a live pool, queries inside it, `values` u64s each in
+        // `out`, which is `count * stride` bytes. ash's wrapper takes the
+        // stride from the slice's element, so the entry point is called.
+        let result = unsafe {
+            (raw.fp_v1_0().get_query_pool_results)(
+                raw.handle(),
+                pool.raw,
+                first,
+                count,
+                std::mem::size_of_val(out.as_slice()),
+                out.as_mut_ptr().cast(),
+                stride,
+                vk::QueryResultFlags::TYPE_64,
+            )
+        };
+        match result {
+            vk::Result::SUCCESS => Ok(Some(out)),
+            vk::Result::NOT_READY => Ok(None),
+            e => Err(e.into()),
         }
     }
 
@@ -552,23 +634,55 @@ impl Device {
 }
 
 impl Shared {
-    /// A range for `req`, in the first memory type for `wanted` with
-    /// `required` and room.
-    pub fn allocate(
-        &self,
-        req: vk::MemoryRequirements,
-        wanted: MemoryUse,
-        tiling: Tiling,
-        required: u32,
-    ) -> Result<Allocation> {
-        self.allocator.allocate(
-            &self.raw,
-            &self.instance,
-            self.physical,
+    /// A range for `request`, in the first memory type of its waterfall
+    /// with the required flags and room.
+    pub fn allocate(&self, request: &Request) -> Result<Allocation> {
+        self.allocator
+            .allocate(&self.raw, &self.instance, self.physical, request)
+    }
+
+    /// An image's requirements and the driver's (prefers, requires) for an
+    /// allocation of its own; (false, false) before 1.1.
+    fn image_requirements(&self, raw: vk::Image) -> (vk::MemoryRequirements, (bool, bool)) {
+        if !self.allocator.dedicated_info {
+            // SAFETY: `raw` is a live image of this device.
+            return (unsafe { self.raw.get_image_memory_requirements(raw) }, (false, false));
+        }
+        let mut dedicated = vk::MemoryDedicatedRequirements::default();
+        let mut req = vk::MemoryRequirements2::default().push_next(&mut dedicated);
+        let info = vk::ImageMemoryRequirementsInfo2::default().image(raw);
+        // SAFETY: a live image of this device, a 1.1 device; the chain
+        // lives across the call.
+        unsafe { self.raw.get_image_memory_requirements2(&info, &mut req) };
+        let req = req.memory_requirements;
+        (
             req,
-            wanted,
-            tiling,
-            required,
+            (
+                dedicated.prefers_dedicated_allocation != 0,
+                dedicated.requires_dedicated_allocation != 0,
+            ),
+        )
+    }
+
+    /// As [`image_requirements`](Self::image_requirements), for a buffer.
+    fn buffer_requirements(&self, raw: vk::Buffer) -> (vk::MemoryRequirements, (bool, bool)) {
+        if !self.allocator.dedicated_info {
+            // SAFETY: `raw` is a live buffer of this device.
+            return (unsafe { self.raw.get_buffer_memory_requirements(raw) }, (false, false));
+        }
+        let mut dedicated = vk::MemoryDedicatedRequirements::default();
+        let mut req = vk::MemoryRequirements2::default().push_next(&mut dedicated);
+        let info = vk::BufferMemoryRequirementsInfo2::default().buffer(raw);
+        // SAFETY: a live buffer of this device, a 1.1 device; the chain
+        // lives across the call.
+        unsafe { self.raw.get_buffer_memory_requirements2(&info, &mut req) };
+        let req = req.memory_requirements;
+        (
+            req,
+            (
+                dedicated.prefers_dedicated_allocation != 0,
+                dedicated.requires_dedicated_allocation != 0,
+            ),
         )
     }
 
@@ -578,6 +692,7 @@ impl Shared {
         size: u64,
         usage: vk::BufferUsageFlags,
         memory: MemoryUse,
+        priority: Priority,
         required: u32,
         align: u64,
     ) -> Result<(vk::Buffer, Allocation)> {
@@ -588,11 +703,19 @@ impl Shared {
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         // SAFETY: a valid create info without pointers.
         let raw = unsafe { self.raw.create_buffer(&info, None)? };
-        // SAFETY: `raw` was just created on this device.
-        let mut req = unsafe { self.raw.get_buffer_memory_requirements(raw) };
+        let (mut req, dedicated) = self.buffer_requirements(raw);
         // A mapped range is handed out as `&mut [T]`: aligned for `T` too.
         req.alignment = req.alignment.max(align).max(1);
-        let at = match self.allocate(req, memory, Tiling::Linear, required) {
+        let request = Request {
+            req,
+            wanted: memory,
+            tiling: Tiling::Linear,
+            required,
+            priority,
+            dedicated,
+            owner: Owner::Buffer(raw),
+        };
+        let at = match self.allocate(&request) {
             Ok(m) => m,
             Err(e) => {
                 // SAFETY: unused, unbound.

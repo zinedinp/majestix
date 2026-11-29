@@ -1,0 +1,130 @@
+//! The bytes uploads are copied from: one buffer per frame slot, grown to
+//! what a frame needs and given back after a while of needing little.
+
+use ash::vk;
+
+use crate::base::handle::Buffer;
+use crate::device::Device;
+use crate::error::Result;
+use crate::memory::{Mapped, MemoryUse};
+use crate::sync::frame::{Frame, Frames};
+
+/// Frames in a row needing a quarter of a buffer or less before it goes.
+const TRIM_AFTER: u32 = 240;
+
+/// One staging buffer per frame slot, in [`MemoryUse::Staging`] memory
+/// (host first, so the BAR stays for the per-frame rings).
+///
+/// Each frame [`prepare`](Self::prepare)s room for what it uploads, then
+/// [`push`](Self::push)es the bytes and records copies from where they
+/// landed. A slot's buffer is only reached in frames of that slot, which
+/// [`Frames::begin`] waited for, so a push never meets a copy still
+/// running. A buffer that grows or goes is retired, not destroyed.
+pub struct Staging {
+    device: Device,
+    slots: Vec<Option<Mapped<u8>>>,
+    /// Per slot: frames in a row that needed a quarter of it or less.
+    slack: Vec<u32>,
+    /// Bytes pushed in the frame being prepared.
+    at: usize,
+    /// A buffer this large stays however little of it is used.
+    keep: usize,
+    /// The smallest buffer made.
+    min: usize,
+}
+
+const fn align_up(n: usize, align: usize) -> usize {
+    (n + align - 1) & !(align - 1)
+}
+
+impl Staging {
+    /// No buffers yet; each is at least `min` bytes, and one up to `keep`
+    /// bytes is never trimmed.
+    ///
+    /// # Panics
+    ///
+    /// With frames of another device.
+    #[must_use]
+    pub fn new(device: &Device, frames: &Frames, keep: usize, min: usize) -> Self {
+        assert_eq!(frames.device_id(), device.shared.id, "frames of another device");
+        let count = frames.count() as usize;
+        Self {
+            device: device.clone(),
+            slots: (0..count).map(|_| None).collect(),
+            slack: vec![0; count],
+            at: 0,
+            keep,
+            min: min.max(4),
+        }
+    }
+
+    /// Room for `bytes` in `frame`'s buffer (its pushes start over): grows
+    /// it when short, gives it back after [`TRIM_AFTER`] frames of needing
+    /// little. Before a frame acquires its image, so running out of memory
+    /// skips the frame instead of breaking it halfway.
+    ///
+    /// # Errors
+    ///
+    /// Out of memory.
+    pub fn prepare(&mut self, frame: &Frame<'_>, bytes: usize) -> Result<()> {
+        let slot = frame.slot();
+        let i = slot.index() as usize;
+        self.at = 0;
+        let capacity = self.slots[i].as_ref().map_or(0, Mapped::len);
+        if capacity > self.keep && bytes <= capacity / 4 {
+            self.slack[i] += 1;
+            if self.slack[i] >= TRIM_AFTER {
+                self.slots[i] = None;
+                self.slack[i] = 0;
+            }
+        } else {
+            self.slack[i] = 0;
+        }
+        if bytes > 0 && bytes > self.slots[i].as_ref().map_or(0, Mapped::len) {
+            let len = bytes.next_power_of_two().max(self.min);
+            // The old one, if any, is retired as it drops.
+            self.slots[i] = Some(Mapped::for_slot(
+                &self.device,
+                slot,
+                len,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+                MemoryUse::Staging,
+            )?);
+        }
+        Ok(())
+    }
+
+    /// What is left of `frame`'s buffer after its pushes so far.
+    #[must_use]
+    pub fn remaining(&self, frame: &Frame<'_>) -> usize {
+        let i = frame.slot().index() as usize;
+        self.slots[i].as_ref().map_or(0, |m| m.len().saturating_sub(self.at))
+    }
+
+    /// Writes `bytes` into `frame`'s buffer at the next offset aligned to
+    /// `align` (a power of two): the buffer and offset to copy from.
+    /// `None` when [`prepare`](Self::prepare) left too little room.
+    ///
+    /// # Panics
+    ///
+    /// When `align` is not a power of two.
+    pub fn push(&mut self, frame: &Frame<'_>, bytes: &[u8], align: usize) -> Option<(Buffer, u64)> {
+        assert!(align.is_power_of_two(), "alignment {align}");
+        let slot = frame.slot();
+        let mapped = self.slots[slot.index() as usize].as_mut()?;
+        let at = align_up(self.at, align);
+        let end = at.checked_add(bytes.len())?;
+        if end > mapped.len() {
+            return None;
+        }
+        mapped.get_mut(frame)[at..end].copy_from_slice(bytes);
+        self.at = end;
+        Some((mapped.buffer(), mapped.offset(slot) + at as u64))
+    }
+
+    /// Bytes held in staging buffers now, for an F3 line.
+    #[must_use]
+    pub fn bytes(&self) -> u64 {
+        self.slots.iter().flatten().map(Mapped::bytes).sum()
+    }
+}

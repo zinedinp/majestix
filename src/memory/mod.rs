@@ -19,16 +19,27 @@
 //!   lifetime: every [`Mapped`] range in it is a slice of that mapping.
 //! - Retiring a resource frees its range once its frame has finished, and
 //!   the block with its last range.
-//! - Past the VRAM budget (`VK_EXT_memory_budget`, read again every
+//! - Past a heap's budget (`VK_EXT_memory_budget`, read again every
 //!   second), what may live in host memory goes there first.
+//! - Blocks hold resources of one [`Priority`], told to the driver with
+//!   `VK_EXT_memory_priority`: what pages out first when VRAM runs short.
+//! - A resource the driver wants an allocation of its own for
+//!   (`VkMemoryDedicatedRequirements`, core 1.1) gets one.
+//! - [`Arena`]: ranges of one long-lived buffer, written once, reused once
+//!   the frames that read them are done; [`Staging`]: the bytes copies
+//!   come from, a buffer per frame slot that grows and shrinks.
 
 use numerobis::vulkan::alloc::Usage;
 
 mod alloc;
+pub mod arena;
 pub mod mapped;
+pub mod staging;
 
-pub(crate) use alloc::{Allocation, Allocator};
+pub(crate) use alloc::{Allocation, Allocator, Owner, Request};
+pub use arena::{Arena, Range};
 pub use mapped::Mapped;
+pub use staging::Staging;
 
 /// The largest block: what Melon's renderer settled on.
 pub const BLOCK_CAP: u64 = 64 << 20;
@@ -77,15 +88,49 @@ impl MemoryUse {
     }
 }
 
+/// How much a resource matters when VRAM runs short
+/// (`VK_EXT_memory_priority`; ignored without it). The driver pages out
+/// low priorities first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Priority {
+    /// Staging, spares: fine in host memory.
+    Low,
+    #[default]
+    Normal,
+    /// Render targets and what every frame reads.
+    High,
+}
+
+impl Priority {
+    pub(crate) const COUNT: usize = 3;
+
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Self::Low => 0,
+            Self::Normal => 1,
+            Self::High => 2,
+        }
+    }
+
+    /// `VkMemoryPriorityAllocateInfoEXT::priority`.
+    pub(crate) const fn value(self) -> f32 {
+        match self {
+            Self::Low => 0.25,
+            Self::Normal => 0.5,
+            Self::High => 1.0,
+        }
+    }
+}
+
 /// Something the host wants to log once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Warning {
     /// Three quarters of `maxMemoryAllocationCount` are live.
     NearAllocationLimit { live: u32, limit: u32 },
-    /// VRAM is past its budget: resources that may live in host memory go
-    /// there until it isn't.
-    OverBudget { available: u64 },
+    /// A heap is past its budget: resources that may live in host memory
+    /// go there until it isn't.
+    OverBudget { heap: u32, available: u64 },
 }
 
 impl std::fmt::Display for Warning {
@@ -94,10 +139,10 @@ impl std::fmt::Display for Warning {
             Self::NearAllocationLimit { live, limit } => {
                 write!(f, "{live} of {limit} Vulkan memory allocations live")
             }
-            Self::OverBudget { available } => {
+            Self::OverBudget { heap, available } => {
                 write!(
                     f,
-                    "VRAM past its budget ({} MiB left): new resources go to host memory",
+                    "memory heap {heap} past its budget ({} MiB left): new resources go to host memory",
                     available >> 20
                 )
             }

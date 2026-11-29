@@ -96,6 +96,7 @@ fn triangle_with_descriptors() {
                     size: 16,
                     usage: vk::BufferUsageFlags::UNIFORM_BUFFER,
                     memory: MemoryUse::Device,
+                    priority: majestix_vk::memory::Priority::Normal,
                 },
                 &[[0.5f32, 1.0, 0.25, 1.0]],
             )
@@ -329,6 +330,7 @@ fn compute_and_dynamic_offsets() {
                 size: 1024,
                 usage: vk::BufferUsageFlags::UNIFORM_BUFFER,
                 memory: MemoryUse::Device,
+                priority: majestix_vk::memory::Priority::Normal,
             })
             .unwrap();
         let set = device
