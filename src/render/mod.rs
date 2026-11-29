@@ -5,11 +5,14 @@
 //! - [`pipeline`]: graphics pipelines for a pass, compute pipelines.
 //! - [`descriptor`]: descriptor sets, written once, stale with their
 //!   handles.
+//! - [`spirv`]: shader code, vouched for where it is made.
 
 pub mod descriptor;
 pub mod pass;
 pub mod pipeline;
+pub mod spirv;
 
 pub use descriptor::{Descriptor, Write};
 pub use pass::{Attachment, Pass, PipelineTarget, Target};
 pub use pipeline::{DepthBias, DepthTest, Graphics, Shader};
+pub use spirv::Spirv;

@@ -11,6 +11,7 @@ use crate::base::handle::{
 use crate::base::registry::Dead;
 use crate::error::Result;
 use crate::memory::{Allocation, MemoryUse, Owner, Priority, Request};
+use crate::render::Spirv;
 
 /// What [`Device::create_buffer`] makes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -493,6 +494,16 @@ impl Device {
         // SAFETY: valid SPIR-V (the caller's promise).
         let raw = unsafe { self.shared.raw.create_shader_module(&info, None)? };
         Ok(self.register(raw))
+    }
+
+    /// A shader module from code vouched for where it was made.
+    ///
+    /// # Errors
+    ///
+    /// Out of memory, or an invalid shader the driver reports.
+    pub fn create_shader(&self, spirv: &Spirv) -> Result<ShaderModule> {
+        // SAFETY: valid SPIR-V for the device (`Spirv`'s promise).
+        unsafe { self.create_shader_module(&spirv.words()) }
     }
 
     /// Takes over a handle the host created: from now on only

@@ -10,14 +10,14 @@
 //! the handles get names, the frame labels (RenderDoc shows both).
 
 use std::ffi::CStr;
-use std::io::{Cursor, Write as _};
+use std::io::Write as _;
 
 use majestix_vk::ash::{self, vk};
 use majestix_vk::numerobis::vulkan::{self as nv, ApiVersion, Capability, Offer, Plan, Probe};
 use majestix_vk::sync::barrier::{ImageBarrier, Scope};
 use majestix_vk::{
     Attachment, Barriers, Binding, BufferDesc, Descriptor, Device, Frames, Graphics, ImageDesc,
-    Mapped, MemoryUse, Pass, Shader, Target, ViewDesc, Write,
+    Mapped, MemoryUse, Pass, Shader, Spirv, Target, ViewDesc, Write,
 };
 
 const SIZE: u32 = 128;
@@ -187,14 +187,14 @@ fn render(
         unsafe { device.enable_debug_utils() };
     }
     let queue = device.queue(family, 0)?;
-    let spv = |bytes: &[u8]| ash::util::read_spv(&mut Cursor::new(bytes));
     // SAFETY: glslc's output for Vulkan 1.0 (`examples/shaders`).
     let (vert, frag) = unsafe {
         (
-            device.create_shader_module(&spv(include_bytes!("shaders/gradient.vert.spv"))?)?,
-            device.create_shader_module(&spv(include_bytes!("shaders/gradient.frag.spv"))?)?,
+            Spirv::from_bytes(include_bytes!("shaders/gradient.vert.spv")),
+            Spirv::from_bytes(include_bytes!("shaders/gradient.frag.spv")),
         )
     };
+    let (vert, frag) = (device.create_shader(&vert)?, device.create_shader(&frag)?);
 
     // The fragment shader's tint (set 0) and brightness (push constant).
     let set_layout = device.create_descriptor_set_layout(&[Binding {

@@ -5,21 +5,20 @@
 
 mod common;
 
-use std::io::Cursor;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use common::{Gpu, both};
-use majestix_vk::ash::{self, vk};
+use majestix_vk::ash::vk;
 use majestix_vk::sync::barrier::{ImageBarrier, MemoryBarrier, Scope};
 use majestix_vk::{
     Attachment, Barriers, Binding, BufferDesc, Descriptor, Device, Frames, Graphics, ImageDesc,
-    Mapped, MemoryUse, Pass, Shader, ShaderModule, Target, ViewDesc, Write,
+    Mapped, MemoryUse, Pass, Shader, ShaderModule, Spirv, Target, ViewDesc, Write,
 };
 
 fn shader(device: &Device, spv: &[u8]) -> ShaderModule {
-    let words = ash::util::read_spv(&mut Cursor::new(spv)).unwrap();
-    // SAFETY: glslc's output for Vulkan 1.0.
-    unsafe { device.create_shader_module(&words) }.unwrap()
+    // SAFETY: glslc's output for Vulkan 1.0 (`tests/shaders`).
+    let spirv = unsafe { Spirv::from_bytes(spv) };
+    device.create_shader(&spirv).unwrap()
 }
 
 const TRANSFER_READ: Scope = Scope::new(

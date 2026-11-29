@@ -289,6 +289,13 @@ impl Device {
         self.shared.physical
     }
 
+    /// What the device does with `format` (`vkGetPhysicalDeviceFormatProperties`).
+    pub fn format_properties(&self, format: vk::Format) -> vk::FormatProperties {
+        let s = &*self.shared;
+        // SAFETY: the instance's own physical device (`adopt`'s promise).
+        unsafe { s.instance.get_physical_device_format_properties(s.physical, format) }
+    }
+
     /// The plan the device was created from.
     #[must_use]
     pub fn plan(&self) -> &Plan {

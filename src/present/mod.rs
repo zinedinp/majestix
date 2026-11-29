@@ -210,6 +210,20 @@ impl Presenter {
         Ok(surface_capabilities(&caps))
     }
 
+    /// The formats and colour spaces the surface offers now.
+    ///
+    /// # Errors
+    ///
+    /// The surface is lost.
+    pub fn surface_formats(&self) -> Result<Vec<vk::SurfaceFormatKHR>> {
+        let s = &*self.device.shared;
+        // SAFETY: a live surface of the instance (`new`'s promise).
+        Ok(unsafe {
+            self.surface_fns
+                .get_physical_device_surface_formats(s.physical, self.surface)?
+        })
+    }
+
     /// The swapchain's extent, format, output and mode, if there is one.
     #[must_use]
     pub fn current(&self) -> Option<(vk::Extent2D, vk::Format, Output, PresentMode)> {

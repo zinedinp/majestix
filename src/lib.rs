@@ -92,7 +92,7 @@ pub use error::{Error, Result};
 pub use memory::{Arena, BLOCK_CAP, Mapped, MemoryUse, Priority, Range, Staging, Warning};
 pub use present::{Acquired, PresentConfig, Presenter};
 pub use render::{
-    Attachment, DepthBias, DepthTest, Descriptor, Graphics, Pass, PipelineTarget, Shader, Target,
-    Write,
+    Attachment, DepthBias, DepthTest, Descriptor, Graphics, Pass, PipelineTarget, Shader, Spirv,
+    Target, Write,
 };
 pub use sync::{Barriers, BufferBarrier, Frame, Frames, ImageBarrier, MemoryBarrier, Scope, Slot};
