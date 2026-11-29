@@ -1,6 +1,5 @@
-//! Linux: the monitor's EDID from the DRM connector in sysfs. The
-//! compositor's own colour management (`wp_color_management_v1`) is still
-//! to do; Vulkan's surface formats tell whether it takes HDR.
+//! Linux: the monitor's EDID from the DRM connector in sysfs. What a
+//! Wayland compositor shows the output as is `wayland`'s.
 
 use keinbonus::hdr::formats::edid::Edid;
 

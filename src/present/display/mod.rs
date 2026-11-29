@@ -7,8 +7,13 @@
 use keinbonus::hdr::formats::MasteringDisplay;
 use keinbonus::hdr::formats::edid::Edid;
 
+pub use compositor::{CompositorColor, Transfer};
+
+pub mod compositor;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+mod wayland;
 #[cfg(windows)]
 mod windows;
 
@@ -22,6 +27,9 @@ pub struct DisplayInfo {
     /// Windows' advanced colour state.
     pub os: Option<OsColor>,
     pub compositor: Compositor,
+    /// The compositor's description of the output (Wayland's
+    /// `wp_color_management_v1`).
+    pub compositor_color: Option<CompositorColor>,
     /// The monitor's EDID, its colour parts.
     pub edid: Option<Edid>,
 }
@@ -126,7 +134,12 @@ pub fn query(monitor: &MonitorId) -> DisplayInfo {
     #[cfg(windows)]
     windows::query(monitor, &mut info);
     #[cfg(target_os = "linux")]
-    linux::query(monitor.name.as_deref(), &mut info);
+    {
+        linux::query(monitor.name.as_deref(), &mut info);
+        if matches!(info.compositor, Compositor::Wayland(_)) {
+            info.compositor_color = wayland::query(monitor.name.as_deref());
+        }
+    }
     #[cfg(not(any(windows, target_os = "linux")))]
     let _ = monitor;
     if info.name.is_none() {
@@ -153,25 +166,41 @@ fn compositor() -> Compositor {
 }
 
 impl DisplayInfo {
-    /// The display's peak, cd/m²: DXGI's, else the EDID's desired content max.
+    /// The display's peak, cd/m²: DXGI's, else the compositor's target,
+    /// else the EDID's desired content max.
     #[must_use]
     pub fn peak(&self) -> Option<f64> {
+        let positive = |p: &f64| *p > 0.0;
         self.output
             .map(|o| o.mastering.max_luminance)
-            .filter(|&p| p > 0.0)
+            .filter(positive)
+            .or_else(|| self.compositor_hdr()?.target.map(|t| t.max_luminance).filter(positive))
             .or_else(|| self.edid.as_ref()?.hdr?.max_luminance)
     }
 
-    /// Where the OS puts SDR white in HDR, cd/m².
+    /// Where the OS or compositor puts SDR white in HDR, cd/m².
     #[must_use]
     pub fn sdr_white(&self) -> Option<f64> {
-        self.os?.sdr_white
+        self.os
+            .and_then(|o| o.sdr_white)
+            .or_else(|| self.compositor_hdr()?.reference_white.filter(|&w| w > 0.0))
     }
 
     /// Whether the OS shows the display in HDR now; `None` where it can't be told.
     #[must_use]
     pub fn hdr_on(&self) -> Option<bool> {
-        self.output.map(|o| o.hdr).or_else(|| self.os.map(|o| o.advanced.enabled()))
+        self.output
+            .map(|o| o.hdr)
+            .or_else(|| self.os.map(|o| o.advanced.enabled()))
+            .or_else(|| Some(self.compositor_color.as_ref()?.transfer?.is_hdr()))
+    }
+
+    /// The compositor's description while it shows the output in HDR (an
+    /// SDR output's target is its SDR range, no peak to map to).
+    fn compositor_hdr(&self) -> Option<&CompositorColor> {
+        self.compositor_color
+            .as_ref()
+            .filter(|c| c.transfer.is_some_and(Transfer::is_hdr))
     }
 
     /// The VESA `DisplayHDR` tier the peak would reach, a hint only (the
@@ -207,6 +236,9 @@ impl DisplayInfo {
                 os.bits_per_channel,
                 os.sdr_white.map_or("unknown".to_owned(), |w| format!("{w:.0} cd/m2"))
             ));
+        }
+        if let Some(c) = &self.compositor_color {
+            lines.push(c.line());
         }
         if let Some(e) = &self.edid {
             let hdr = e.hdr.map_or("no HDR block".to_owned(), |h| {
@@ -264,5 +296,25 @@ mod tests {
         let os = AdvancedColor(0b0011);
         assert!(os.supported() && os.enabled() && !os.wide_color_enforced() && !os.force_disabled());
         assert!(info.lines().iter().any(|l| l.starts_with("dxgi: hdr true")));
+    }
+
+    #[test]
+    fn a_wayland_compositor_in_hdr_gives_peak_and_white() {
+        let mut collect = compositor::Collect::default();
+        collect.color.transfer = Some(Transfer::Pq);
+        collect.color.primaries = compositor::named_primaries(6);
+        collect.luminances(50, 10_000, 203);
+        collect.target_luminance(2, 800);
+        let mut info = DisplayInfo {
+            compositor: Compositor::Wayland(Some("KDE".to_owned())),
+            compositor_color: Some(collect.finish()),
+            ..DisplayInfo::default()
+        };
+        assert_eq!((info.peak(), info.sdr_white(), info.hdr_on()), (Some(800.0), Some(203.0), Some(true)));
+        assert!(info.lines().iter().any(|l| l.starts_with("compositor: PQ, white 203")));
+        if let Some(c) = &mut info.compositor_color {
+            c.transfer = Some(Transfer::Gamma22);
+        }
+        assert_eq!((info.peak(), info.sdr_white(), info.hdr_on()), (None, None, Some(false)));
     }
 }
