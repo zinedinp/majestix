@@ -79,6 +79,7 @@ mod check;
 mod compute;
 mod debug;
 mod draw;
+mod mips;
 mod query;
 mod transfer;
 

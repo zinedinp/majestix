@@ -669,3 +669,108 @@ fn pipeline_cache_round_trip() {
         device.wait_idle().unwrap();
     });
 }
+
+/// A mip chain halves each level from the one above: a 4 × 4 image black
+/// on the left, white on the right, is that at 2 × 2 and grey at 1 × 1.
+#[test]
+fn mips_halve_down_to_one_texel() {
+    both(|gpu| {
+        let device = gpu.device();
+        let queue = gpu.queue();
+        let format = vk::Format::R8G8B8A8_UNORM;
+        let needs = vk::FormatFeatureFlags::BLIT_SRC
+            | vk::FormatFeatureFlags::BLIT_DST
+            | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
+        assert!(
+            device
+                .format_properties(format)
+                .optimal_tiling_features
+                .contains(needs),
+            "RGBA8 blits linearly on every device"
+        );
+        let image = device
+            .create_image(&ImageDesc {
+                mips: 3,
+                ..ImageDesc::d2(
+                    format,
+                    4,
+                    4,
+                    vk::ImageUsageFlags::SAMPLED
+                        | vk::ImageUsageFlags::TRANSFER_DST
+                        | vk::ImageUsageFlags::TRANSFER_SRC,
+                )
+            })
+            .unwrap();
+        let pixels: Vec<u8> = (0..16)
+            .flat_map(|i| if i % 4 < 2 { [0, 0, 0, 255] } else { [255; 4] })
+            .collect();
+        let first = vk::BufferImageCopy {
+            buffer_offset: 0,
+            buffer_row_length: 0,
+            buffer_image_height: 0,
+            image_subresource: layers(vk::ImageAspectFlags::COLOR),
+            image_offset: vk::Offset3D::default(),
+            image_extent: image.extent(),
+        };
+        let readable = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+        device
+            .upload_image(queue, image, &pixels, &[first], readable)
+            .unwrap();
+        let mut frames = Frames::new(device, queue, 2).unwrap();
+        // Mip 1 (2 × 2), then mip 2 (1 × 1).
+        let readback = Mapped::<u8>::new(
+            device,
+            &frames,
+            20,
+            vk::BufferUsageFlags::TRANSFER_DST,
+            MemoryUse::Readback,
+        )
+        .unwrap();
+        let (buffer, offset_of) = (readback.buffer(), |slot| readback.offset(slot));
+        let sampled = Scope::new(
+            vk::PipelineStageFlags2::FRAGMENT_SHADER,
+            vk::AccessFlags2::SHADER_SAMPLED_READ,
+        );
+        in_frame(
+            gpu,
+            |rec, slot| {
+                let source = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
+                rec.generate_mips(image, (readable, sampled), (source, TRANSFER_READ));
+                for (level, at, side) in [(1, 0, 2), (2, 16, 1)] {
+                    rec.copy_image_to_buffer(
+                        image,
+                        source,
+                        buffer,
+                        &[vk::BufferImageCopy {
+                            buffer_offset: offset_of(slot) + at,
+                            image_subresource: vk::ImageSubresourceLayers {
+                                mip_level: level,
+                                ..layers(vk::ImageAspectFlags::COLOR)
+                            },
+                            image_extent: vk::Extent3D {
+                                width: side,
+                                height: side,
+                                depth: 1,
+                            },
+                            ..first
+                        }],
+                    );
+                }
+            },
+            |frame| {
+                let got = readback.get(frame);
+                let red: Vec<u8> = got.chunks(4).map(|t| t[0]).collect();
+                assert_eq!(red[..4], [0, 255, 0, 255], "mip 1: the halves");
+                assert!(
+                    (127..=128).contains(&red[4]),
+                    "mip 2: their average, {}",
+                    red[4]
+                );
+            },
+            &mut frames,
+        );
+        drop(readback);
+        device.retire(image);
+        device.wait_idle().unwrap();
+    });
+}

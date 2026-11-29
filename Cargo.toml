@@ -1,6 +1,6 @@
 [package]
 name = "majestix-vk"
-version = "0.4.2"
+version = "0.4.3"
 authors = ["Zinedin Polic"]
 edition = "2024"
 rust-version = "1.100.0"
