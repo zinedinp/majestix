@@ -4,17 +4,25 @@
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ash::vk;
+use numerobis::pci::bar::{Placement, UploadPath};
+use numerobis::ram::Ram;
 use numerobis::vulkan::alloc::{self, AllocationCount, Tiling, Usage};
 use numerobis::vulkan::memory::{BudgetCache, Heap, flags};
-use numerobis::vulkan::{ApiVersion, Capability, Memory};
+use numerobis::vulkan::{ApiVersion, Capability, DeviceInfo, Memory, Plan};
 
 use super::{BLOCK_CAP, MemoryUse, Priority, Warning};
 use crate::error::{Error, Result};
 
 type Hook = Box<dyn Fn(Warning) + Send + Sync>;
+
+/// How old a read of the free system RAM may be.
+const RAM_MAX_AGE: Duration = Duration::from_secs(1);
+
+/// The last read of the RAM and when it was made.
+type LastRead = Option<(Instant, Option<Ram>)>;
 
 /// One `vkAllocateMemory`.
 struct BlockState {
@@ -81,6 +89,13 @@ pub(crate) struct Allocator {
     pub count: AllocationCount,
     granularity: u64,
     budget: Option<Mutex<BudgetCache>>,
+    /// How uploads reach the device's memory. With
+    /// [`ZeroCopy`](UploadPath::ZeroCopy) buffers the GPU uses are mapped
+    /// too, so they are written without a staging copy.
+    pub path: UploadPath,
+    /// Shared system RAM without `VK_EXT_memory_budget`: the RAM free at
+    /// the last read, which stands in for the budget.
+    ram: Option<Mutex<LastRead>>,
     /// Bit `h`: heap `h` was past its budget at the last look.
     over_budget: AtomicU32,
     /// `VK_EXT_memory_priority` was granted.
@@ -96,6 +111,25 @@ pub(crate) struct Allocator {
 unsafe impl Send for Allocator {}
 // SAFETY: as above.
 unsafe impl Sync for Allocator {}
+
+/// How uploads reach the memory of `plan`'s device: zero-copy where it
+/// shares system RAM (numerobis's scan places it on the `SoC` or in the CPU
+/// package, the driver calls it integrated, or one memory serves both);
+/// otherwise as the memory types let the CPU map VRAM.
+fn upload_path(memory: &Memory, plan: &Plan) -> UploadPath {
+    let device = plan.device_info();
+    let placed = device
+        .and_then(DeviceInfo::bar)
+        .and_then(|gpu| gpu.placement)
+        .is_some_and(Placement::shares_system_ram);
+    if placed || device.is_some_and(DeviceInfo::is_integrated) || memory.is_unified() {
+        UploadPath::ZeroCopy
+    } else if memory.full_cpu_access() {
+        UploadPath::DirectVram
+    } else {
+        UploadPath::Staging
+    }
+}
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -119,7 +153,10 @@ impl Allocator {
                     .is_some_and(|m| m.heaps.iter().any(|h| h.budget.is_some()))
             })
             .map(Mutex::new);
+        let path = upload_path(&memory, plan);
         Self {
+            ram: (path == UploadPath::ZeroCopy && budget.is_none()).then(|| Mutex::new(None)),
+            path,
             pools: (0..memory.types.len() * Priority::COUNT)
                 .map(|_| Mutex::default())
                 .collect(),
@@ -189,7 +226,8 @@ impl Allocator {
                 let h = m.heaps.get(heap)?;
                 Some(h.budget?.saturating_sub(h.usage?))
             })
-            .flatten();
+            .flatten()
+            .or_else(|| self.free_ram());
         let over = available.is_some_and(|left| left < size);
         let bit = 1_u32 << (heap % 32);
         let before = if over {
@@ -206,9 +244,20 @@ impl Allocator {
         over
     }
 
+    /// The system RAM free now, for shared memory without a budget; read
+    /// again once the last read is [`RAM_MAX_AGE`] old.
+    fn free_ram(&self) -> Option<u64> {
+        let mut last = lock(self.ram.as_ref()?);
+        if last.is_none_or(|(at, _)| at.elapsed() > RAM_MAX_AGE) {
+            *last = Some((Instant::now(), numerobis::ram::read()));
+        }
+        last.and_then(|(_, ram)| ram).map(|ram| ram.available)
+    }
+
     /// A range for `request`, in the first memory type of its waterfall
     /// that has the required flags and room. VRAM goes host first when the
-    /// heap of the type it would take is past its budget.
+    /// heap of the type it would take is past its budget. Where the GPU shares
+    /// system RAM a buffer for the GPU takes a mapped type.
     pub fn allocate(
         &self,
         device: &ash::Device,
@@ -218,7 +267,11 @@ impl Allocator {
     ) -> Result<Allocation> {
         let bits = request.req.memory_type_bits;
         let has = |t: u32| self.memory.types[t as usize].has(request.required);
-        let (usage, host_first) = request.wanted.usage();
+        let (mut usage, host_first) = request.wanted.usage();
+        let zero_copy = self.path == UploadPath::ZeroCopy;
+        if zero_copy && usage == Usage::Device && matches!(request.owner, Owner::Buffer(_)) {
+            usage = Usage::DeviceMapped;
+        }
         let over = host_first
             || (matches!(usage, Usage::Device | Usage::DeviceMapped)
                 && self
@@ -463,5 +516,54 @@ mod tests {
             (5 * Priority::COUNT + 2, 3)
         );
         assert_ne!(key(0, 0), 0);
+    }
+
+    #[test]
+    fn the_upload_path_follows_where_the_memory_is() {
+        use numerobis::vulkan::memory::MemoryType;
+        use numerobis::vulkan::{ApiVersion as V, Offer, Probe};
+        const DL: u32 = flags::DEVICE_LOCAL;
+        const HV: u32 = flags::HOST_VISIBLE | flags::HOST_COHERENT;
+
+        let memory = |heaps: &[(u64, bool)], types: &[(u32, usize)]| Memory {
+            heaps: heaps
+                .iter()
+                .map(|&(size, device_local)| Heap {
+                    size,
+                    device_local,
+                    budget: None,
+                    usage: None,
+                })
+                .collect(),
+            types: types
+                .iter()
+                .map(|&(flags, heap)| MemoryType { flags, heap })
+                .collect(),
+        };
+        let plan = Probe::new(Offer::new(V::V1_3, V::V1_3, []), &[]).plan();
+        let path = |m: &Memory| upload_path(m, &plan);
+        // Adreno X1: device-only, mapped, lazy and protected types on one RAM.
+        let adreno = memory(
+            &[(16 << 30, true), (4 << 30, true)],
+            &[
+                (DL, 0),
+                (DL | HV, 0),
+                (DL | HV | flags::HOST_CACHED, 0),
+                (DL | flags::LAZILY_ALLOCATED, 0),
+                (DL | flags::PROTECTED, 1),
+            ],
+        );
+        assert_eq!(path(&adreno), UploadPath::ZeroCopy);
+        // A card with resizable BAR, and one with the 256 MiB window.
+        let rebar = memory(
+            &[(12 << 30, true), (32 << 30, false)],
+            &[(DL, 0), (HV, 1), (DL | HV, 0)],
+        );
+        assert_eq!(path(&rebar), UploadPath::DirectVram);
+        let small = memory(
+            &[(12 << 30, true), (32 << 30, false), (256 << 20, true)],
+            &[(DL, 0), (HV, 1), (DL | HV, 2)],
+        );
+        assert_eq!(path(&small), UploadPath::Staging);
     }
 }

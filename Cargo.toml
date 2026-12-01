@@ -1,6 +1,6 @@
 [package]
 name = "majestix-vk"
-version = "0.4.4"
+version = "0.4.5"
 authors = ["Zinedin Polic"]
 edition = "2024"
 rust-version = "1.100.0"
@@ -12,14 +12,14 @@ repository = "https://github.com/zinedinp/majestix-vk"
 [dependencies]
 ash = "0.38.0"
 # The waterfall (`Plan`), `Pod`, memory types per use.
-numerobis = { version = "^0.7.0", default-features = false, features = ["vulkan"] }
+numerobis = { version = "^0.8.0", default-features = false, features = ["vulkan"] }
 # Colour: the HDR metadata's types and the display's EDID (`present::display`).
 keinbonus = { version = "^0.1.3", default-features = false, features = ["display"] }
 
 # What Windows says about a display's HDR (`present::display`), and the
 # DXGI swapchain HDR10+ goes through (`present::dxgi`).
 [target.'cfg(windows)'.dependencies]
-numerobis = { version = "^0.7.0", default-features = false, features = ["vulkan", "directx"] }
+numerobis = { version = "^0.8.0", default-features = false, features = ["vulkan", "directx"] }
 windows = { version = "0.62.2", default-features = false, features = [
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D12",

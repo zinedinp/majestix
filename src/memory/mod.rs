@@ -48,7 +48,8 @@ pub const BLOCK_CAP: u64 = 64 << 20;
 /// [`Staging`](Self::Staging).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MemoryUse {
-    /// [`Usage::Device`]: VRAM the CPU doesn't map.
+    /// [`Usage::Device`]: VRAM the CPU doesn't map; on unified memory a
+    /// buffer's is mapped all the same.
     Device,
     /// [`Usage::DeviceMapped`]: VRAM the CPU maps (resizable BAR).
     DeviceMapped,

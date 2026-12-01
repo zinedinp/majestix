@@ -94,7 +94,7 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "majestix-vk"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "ash",
  "keinbonus",
@@ -124,9 +124,9 @@ dependencies = [
 
 [[package]]
 name = "numerobis"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "318d5fe28b77dc7d6f7ba59171b0b3b71a5f5a336c1d2462f80342950ab8966f"
+checksum = "a518d69b9154e118aaa6425ad434e05263e261f415a9bb6ae1b65d9f8406d63b"
 dependencies = [
  "keinbonus",
  "libc",

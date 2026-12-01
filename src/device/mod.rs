@@ -308,6 +308,14 @@ impl Device {
         self.shared.allocator.memory()
     }
 
+    /// How uploads reach the device's memory, decided once: zero-copy on a
+    /// GPU that shares system RAM, straight into VRAM the CPU maps whole,
+    /// or through a staging copy.
+    #[must_use]
+    pub fn upload_path(&self) -> numerobis::pci::bar::UploadPath {
+        self.shared.allocator.path
+    }
+
     /// The live `vkAllocateMemory` count against the device's limit.
     #[must_use]
     pub fn allocations(&self) -> &AllocationCount {

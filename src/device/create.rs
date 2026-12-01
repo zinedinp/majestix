@@ -117,6 +117,11 @@ impl Device {
     ///
     /// With `size` 0.
     pub fn create_buffer(&self, desc: &BufferDesc) -> Result<Buffer> {
+        self.create_buffer_at(desc).map(|(buffer, _)| buffer)
+    }
+
+    /// [`create_buffer`](Self::create_buffer), with the range it got.
+    pub(crate) fn create_buffer_at(&self, desc: &BufferDesc) -> Result<(Buffer, Allocation)> {
         let (raw, at) =
             self.shared
                 .buffer(desc.size, desc.usage, desc.memory, desc.priority, 0, 1)?;
@@ -124,12 +129,13 @@ impl Device {
             .shared
             .registry
             .insert(Kind::Buffer, raw.as_raw(), at.key, at.offset);
-        Ok(Buffer {
+        let buffer = Buffer {
             raw,
             id,
             size: desc.size,
             usage: desc.usage,
-        })
+        };
+        Ok((buffer, at))
     }
 
     /// An image, in a range of a shared memory block (one of its own when

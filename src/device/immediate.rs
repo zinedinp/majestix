@@ -155,11 +155,22 @@ impl Device {
             bytes.len(),
             desc.size
         );
-        let buffer = self.create_buffer(&BufferDesc {
+        let (buffer, at) = self.create_buffer_at(&BufferDesc {
             usage: desc.usage | vk::BufferUsageFlags::TRANSFER_DST,
             ..*desc
         })?;
         if bytes.is_empty() {
+            return Ok(buffer);
+        }
+        // Mapped and coherent (unified memory, resizable BAR): written in
+        // place, visible to what is submitted after.
+        if let Some(base) = at.mapped.filter(|_| at.coherent) {
+            // SAFETY: a fresh range of `desc.size >= bytes.len()` bytes that
+            // nothing else reaches.
+            unsafe {
+                base.as_ptr()
+                    .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+            }
             return Ok(buffer);
         }
         let copied = self.staged(bytes, |staging| {
