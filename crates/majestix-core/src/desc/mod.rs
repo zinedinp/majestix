@@ -1,0 +1,30 @@
+//! API-neutral descriptions: what a renderer asks for, in terms every
+//! backend can lower (Vulkan, GL and GLES, D3D11, D3D12). Values are named
+//! as Vulkan names them, so `majestix-vk` converts one to one.
+//!
+//! - [`format`]: texel and attribute formats.
+//! - [`state`]: assembly, culling, depth, blending, vertex input, samplers.
+//! - [`resource`]: buffer and texture usage, memory, copies, viewports.
+//! - [`binding`]: set layouts, and their flat slots for GL and D3D11.
+//! - [`access`]: barriers as usage transitions.
+//! - [`pass`]: attachment load and store.
+
+pub mod access;
+pub mod binding;
+pub mod format;
+pub mod pass;
+pub mod resource;
+pub mod state;
+
+pub use access::{Access, Transition};
+pub use binding::{BindingKind, FlatSlot, LayoutEntry, SlotClass, flatten};
+pub use format::{Class, Format};
+pub use pass::{Load, Store};
+pub use resource::{
+    BufferCopy, BufferUsage, Extent, Memory, Rect, Region, TextureUsage, Viewport,
+};
+pub use state::{
+    AddressMode, Blend, BlendComponent, BlendOp, ColorMask, ColorTarget, Compare, Cull,
+    DepthBias, DepthTest, Factor, Filter, FrontFace, IndexType, Rate, SamplerDesc, Topology,
+    VertexAttribute, VertexBinding,
+};

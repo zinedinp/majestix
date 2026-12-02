@@ -1,0 +1,459 @@
+//! The device: one GL context, what it offers (a numerobis
+//! [`Plan`](numerobis::gl::Plan) with this layer's quirks), the handles it
+//! made, and the frame epochs.
+//!
+//! - [`policy`]: the quirk table and the architecture from the PCI scan.
+//! - `extra`: the entry points glow doesn't wrap.
+
+mod extra;
+pub mod policy;
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::ffi::{CStr, c_void};
+use std::num::NonZeroU32;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use glow::HasContext;
+use majestix_core::{Id, Registry};
+use numerobis::gl::{Api, Capability, GlVersion, Identity, Limits, Offer, Plan, VersionInfo};
+
+use crate::handle::{Buffer, Kind, Pipeline, Sampler, Texture};
+use crate::render::pipeline::PipelineData;
+use crate::render::target::Target;
+use crate::{Error, Result};
+pub(crate) use extra::Extra;
+
+/// How bad a debug message is, as `KHR_debug` grades it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Severity {
+    High,
+    Medium,
+    Low,
+    Notification,
+}
+
+/// A handle the device can retire.
+pub trait Handle: sealed::Sealed + Copy {
+    fn id(&self) -> Id;
+}
+
+mod sealed {
+    pub trait Sealed {}
+}
+
+macro_rules! handle {
+    ($($t:ty),*) => {$(
+        impl sealed::Sealed for $t {}
+        impl Handle for $t {
+            fn id(&self) -> Id {
+                self.id
+            }
+        }
+    )*};
+}
+handle!(Buffer, Texture, Sampler, Pipeline, Target);
+
+static NEXT_DEVICE: AtomicU32 = AtomicU32::new(1);
+
+/// What the clones of a device share.
+struct Shared {
+    gl: glow::Context,
+    plan: Plan,
+    extra: Extra,
+    registry: Registry<Kind>,
+    /// The frame being recorded.
+    epoch: Cell<u64>,
+    /// The newest frame the GPU has finished.
+    completed: Cell<u64>,
+    pipelines: RefCell<HashMap<u32, Rc<PipelineData>>>,
+    zero_to_one: bool,
+}
+
+/// One GL context and everything made in it; clones share it.
+///
+/// The context must stay current on the thread that made the device for
+/// as long as a clone lives; the device is neither `Send` nor `Sync`.
+#[derive(Clone)]
+pub struct Device {
+    shared: Rc<Shared>,
+}
+
+impl Device {
+    /// The device of the context current on this thread, its functions
+    /// found through `loader` (glutin's `get_proc_address`, SDL's,
+    /// `eglGetProcAddress`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] below GL 3.3 or GLES 3.0, or when the
+    /// version string can't be read.
+    ///
+    /// # Safety
+    ///
+    /// A GL context is current on this thread, `loader` returns its
+    /// functions, and it stays current here until the device is dropped.
+    pub unsafe fn new(loader: impl FnMut(&CStr) -> *const c_void) -> Result<Self> {
+        // SAFETY: as the caller vouches.
+        unsafe { Self::with_capabilities(loader, Capability::ALL) }
+    }
+
+    /// As [`new`](Self::new), using no capability beyond `only` even where
+    /// the context offers it: to run the floor's paths on a driver that
+    /// has more (`&[]` leaves only the GL 3.3 / GLES 3.0 floor).
+    ///
+    /// # Errors
+    ///
+    /// As [`new`](Self::new).
+    ///
+    /// # Safety
+    ///
+    /// As [`new`](Self::new).
+    pub unsafe fn with_capabilities(
+        mut loader: impl FnMut(&CStr) -> *const c_void,
+        only: &[Capability],
+    ) -> Result<Self> {
+        // SAFETY: the caller made the context current and vouches for the loader.
+        let gl = unsafe { glow::Context::from_loader_function_cstr(&mut loader) };
+        // SAFETY: plain queries on the current context.
+        let (version, vendor, renderer) = unsafe {
+            (
+                gl.get_parameter_string(glow::VERSION),
+                gl.get_parameter_string(glow::VENDOR),
+                gl.get_parameter_string(glow::RENDERER),
+            )
+        };
+        let info = VersionInfo::parse(&version)
+            .ok_or_else(|| Error::Unsupported(format!("version string {version:?}")))?;
+        let floor = match info.version.api {
+            Api::Gl => GlVersion::gl(3, 3),
+            Api::Es => GlVersion::es(3, 0),
+        };
+        if !info.version.at_least(floor) {
+            return Err(Error::Unsupported(format!(
+                "{} is below {floor} ({renderer})",
+                info.version
+            )));
+        }
+        let mut identity = Identity::new(&vendor, &renderer);
+        policy::fill_architecture(&mut identity);
+        let extensions: Vec<String> = gl.supported_extensions().iter().cloned().collect();
+        let limits = limits(&gl, info.version, &extensions);
+        let offer = Offer::new(info, identity, extensions.iter().map(String::as_str))
+            .with_limits(limits);
+        // Sync is the floor's own (GL 3.2, GLES 3.0); an empty list would
+        // mean every capability to the plan.
+        let wanted: Vec<Capability> = std::iter::once(Capability::Sync)
+            .chain(only.iter().copied().filter(|&c| c != Capability::Sync))
+            .collect();
+        let plan = Plan::new(offer, &wanted, &policy::quirks());
+        let extra = Extra::load(&plan, &mut loader);
+        let zero_to_one = if let Some(clip_control) = extra.clip_control {
+            // SAFETY: loaded for this context; valid enums.
+            unsafe { clip_control(glow::LOWER_LEFT, glow::ZERO_TO_ONE) };
+            true
+        } else {
+            false
+        };
+        // SAFETY: state changes on the current context.
+        unsafe {
+            if info.version.api == Api::Gl {
+                gl.enable(glow::TEXTURE_CUBE_MAP_SEAMLESS);
+                gl.enable(glow::FRAMEBUFFER_SRGB);
+            }
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+            gl.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
+        }
+        Ok(Self {
+            shared: Rc::new(Shared {
+                gl,
+                plan,
+                extra,
+                registry: Registry::new(NEXT_DEVICE.fetch_add(1, Ordering::Relaxed)),
+                epoch: Cell::new(1),
+                completed: Cell::new(0),
+                pipelines: RefCell::new(HashMap::new()),
+                zero_to_one,
+            }),
+        })
+    }
+
+    pub(crate) fn gl(&self) -> &glow::Context {
+        &self.shared.gl
+    }
+
+    pub(crate) fn extra(&self) -> &Extra {
+        &self.shared.extra
+    }
+
+    pub(crate) fn pipelines(&self) -> &RefCell<HashMap<u32, Rc<PipelineData>>> {
+        &self.shared.pipelines
+    }
+
+    /// Whether `other` is a clone of this device.
+    #[must_use]
+    pub fn same(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.shared, &other.shared)
+    }
+
+    /// What the context offers and what this layer uses of it.
+    #[must_use]
+    pub fn plan(&self) -> &Plan {
+        &self.shared.plan
+    }
+
+    /// Whether `cap` is granted (offered, and no quirk rules it out).
+    #[must_use]
+    pub fn has(&self, cap: Capability) -> bool {
+        self.shared.plan.has(cap)
+    }
+
+    /// Clip-space depth runs 0 to 1 as in Vulkan (`glClipControl`). When
+    /// not, shaders map it to GL's -1 to 1 themselves (SPIRV-Cross's
+    /// `fixup_clipspace`), at the cost of depth precision.
+    #[must_use]
+    pub fn depth_zero_to_one(&self) -> bool {
+        self.shared.zero_to_one
+    }
+
+    /// The limits read from the context.
+    #[must_use]
+    pub fn limits(&self) -> &Limits {
+        &self.shared.plan.offer.limits
+    }
+
+    /// The glow context, for calls this layer doesn't wrap.
+    ///
+    /// # Safety
+    ///
+    /// Nothing the layer tracks (its objects, bindings it relies on between
+    /// calls) may be deleted or left changed.
+    #[must_use]
+    pub unsafe fn raw(&self) -> &glow::Context {
+        self.gl()
+    }
+
+    /// Routes `KHR_debug` messages to `callback`; nothing without the
+    /// [`Capability::Debug`].
+    ///
+    /// # Panics
+    ///
+    /// Once the device has clones: set it right after [`new`](Self::new).
+    pub fn set_debug_callback(&mut self, callback: impl Fn(Severity, &str) + Send + Sync + 'static) {
+        if !self.has(Capability::Debug) {
+            return;
+        }
+        let shared = Rc::get_mut(&mut self.shared).expect("debug callback set before cloning");
+        // SAFETY: the context is current; the callback is 'static.
+        unsafe {
+            shared.gl.enable(glow::DEBUG_OUTPUT);
+            shared.gl.enable(glow::DEBUG_OUTPUT_SYNCHRONOUS);
+            shared.gl.debug_message_callback(move |_source, _ty, _id, severity, text| {
+                let severity = match severity {
+                    glow::DEBUG_SEVERITY_HIGH => Severity::High,
+                    glow::DEBUG_SEVERITY_MEDIUM => Severity::Medium,
+                    glow::DEBUG_SEVERITY_LOW => Severity::Low,
+                    _ => Severity::Notification,
+                };
+                callback(severity, text);
+            });
+        }
+    }
+
+    /// Names a handle in debuggers and debug messages.
+    pub fn name(&self, handle: impl Into<Named>, name: &str) {
+        if !self.has(Capability::Debug) {
+            return;
+        }
+        let (identifier, raw) = match handle.into() {
+            Named::Buffer(b) => (glow::BUFFER, b.raw.0),
+            Named::Texture(t) => (glow::TEXTURE, t.raw.0),
+            Named::Sampler(s) => (glow::SAMPLER, s.raw.0),
+            Named::Pipeline(p) => (glow::PROGRAM, p.program.0),
+            Named::Target(t) => (glow::FRAMEBUFFER, t.fbo.0),
+        };
+        // SAFETY: `raw` names a live object of that kind.
+        unsafe { self.gl().object_label(identifier, raw.get(), Some(name)) };
+    }
+
+    /// Files a new object and returns its id.
+    pub(crate) fn insert(&self, kind: Kind, raw: NonZeroU32) -> Id {
+        self.shared.registry.insert(kind, u64::from(raw.get()), 0, 0)
+    }
+
+    /// Panics unless `id` is a live handle of this device: retired, or
+    /// from another device, it may name a deleted or reused GL object.
+    pub(crate) fn check(&self, id: Id, what: &str) {
+        assert!(self.shared.registry.is_live(id), "stale or foreign {what} handle");
+    }
+
+    /// Deletes `handle`'s object. GL keeps an object a command in flight
+    /// uses alive by itself, so this happens now; the handle and its copies
+    /// fail every check from here on.
+    ///
+    /// # Panics
+    ///
+    /// When the handle was already retired or is another device's.
+    pub fn retire(&self, handle: impl Handle) {
+        let id = handle.id();
+        let dead = self.shared.registry.remove(id).expect("retired twice or foreign");
+        let name = u32::try_from(dead.raw)
+            .ok()
+            .and_then(NonZeroU32::new)
+            .expect("registry holds GL names");
+        // SAFETY: the registry held this live name of this kind; nothing
+        // else deletes it.
+        unsafe {
+            match dead.kind {
+                Kind::Buffer => self.gl().delete_buffer(glow::NativeBuffer(name)),
+                Kind::Texture => self.gl().delete_texture(glow::NativeTexture(name)),
+                Kind::Sampler => self.gl().delete_sampler(glow::NativeSampler(name)),
+                Kind::Framebuffer => self.gl().delete_framebuffer(glow::NativeFramebuffer(name)),
+                Kind::VertexArray => self.gl().delete_vertex_array(glow::NativeVertexArray(name)),
+                Kind::Program => {
+                    if let Some(data) = self.shared.pipelines.borrow_mut().remove(&id.slot())
+                        && let Some(vao) = data.vao
+                    {
+                        self.gl().delete_vertex_array(vao);
+                    }
+                    self.gl().delete_program(glow::NativeProgram(name));
+                }
+            }
+        }
+    }
+
+    /// The frame being recorded.
+    #[must_use]
+    pub fn epoch(&self) -> u64 {
+        self.shared.epoch.get()
+    }
+
+    /// Whether the GPU has finished every command of frame `epoch`.
+    #[must_use]
+    pub fn finished(&self, epoch: u64) -> bool {
+        epoch <= self.shared.completed.get()
+    }
+
+    pub(crate) fn set_epoch(&self, epoch: u64) {
+        self.shared.epoch.set(epoch);
+    }
+
+    pub(crate) fn complete(&self, epoch: u64) {
+        if epoch > self.shared.completed.get() {
+            self.shared.completed.set(epoch);
+        }
+    }
+
+    /// The data of a live graphics or compute pipeline.
+    pub(crate) fn pipeline(&self, pipeline: Pipeline) -> Rc<PipelineData> {
+        self.check(pipeline.id, "pipeline");
+        Rc::clone(
+            self.shared.pipelines
+                .borrow()
+                .get(&pipeline.id.slot())
+                .expect("live pipelines have data"),
+        )
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        let pipelines = std::mem::take(&mut *self.pipelines.borrow_mut());
+        for data in pipelines.into_values() {
+            if let Some(vao) = data.vao {
+                // SAFETY: the device's own VAO, deleted once.
+                unsafe { self.gl.delete_vertex_array(vao) };
+            }
+        }
+        for dead in self.registry.drain() {
+            let Some(name) = u32::try_from(dead.raw).ok().and_then(NonZeroU32::new) else {
+                continue;
+            };
+            // SAFETY: live names of this device, deleted once each.
+            unsafe {
+                match dead.kind {
+                    Kind::Buffer => self.gl.delete_buffer(glow::NativeBuffer(name)),
+                    Kind::Texture => self.gl.delete_texture(glow::NativeTexture(name)),
+                    Kind::Sampler => self.gl.delete_sampler(glow::NativeSampler(name)),
+                    Kind::Framebuffer => {
+                        self.gl.delete_framebuffer(glow::NativeFramebuffer(name));
+                    }
+                    Kind::VertexArray => {
+                        self.gl.delete_vertex_array(glow::NativeVertexArray(name));
+                    }
+                    Kind::Program => self.gl.delete_program(glow::NativeProgram(name)),
+                }
+            }
+        }
+    }
+}
+
+/// A handle [`Device::name`] can label.
+#[derive(Debug, Clone, Copy)]
+pub enum Named {
+    Buffer(Buffer),
+    Texture(Texture),
+    Sampler(Sampler),
+    Pipeline(Pipeline),
+    Target(Target),
+}
+
+impl From<Buffer> for Named {
+    fn from(h: Buffer) -> Self {
+        Self::Buffer(h)
+    }
+}
+
+impl From<Texture> for Named {
+    fn from(h: Texture) -> Self {
+        Self::Texture(h)
+    }
+}
+
+impl From<Sampler> for Named {
+    fn from(h: Sampler) -> Self {
+        Self::Sampler(h)
+    }
+}
+
+impl From<Pipeline> for Named {
+    fn from(h: Pipeline) -> Self {
+        Self::Pipeline(h)
+    }
+}
+
+impl From<Target> for Named {
+    fn from(h: Target) -> Self {
+        Self::Target(h)
+    }
+}
+
+/// The limits the plan reads, queried only where the context has them.
+fn limits(gl: &glow::Context, version: GlVersion, extensions: &[String]) -> Limits {
+    let has = |ext: &str| extensions.iter().any(|e| e == ext);
+    let at_least = |gl_v: (u8, u8), es_v: (u8, u8)| match version.api {
+        Api::Gl => version.at_least(GlVersion::gl(gl_v.0, gl_v.1)),
+        Api::Es => version.at_least(GlVersion::es(es_v.0, es_v.1)),
+    };
+    let storage = at_least((4, 3), (3, 1)) || has("GL_ARB_shader_storage_buffer_object");
+    let texel_buffers = at_least((3, 1), (3, 2))
+        || has("GL_EXT_texture_buffer")
+        || has("GL_OES_texture_buffer");
+    // SAFETY: each query is valid where its condition holds.
+    let get = |pname: u32| -> u32 {
+        let v = unsafe { gl.get_parameter_i32(pname) };
+        u32::try_from(v).unwrap_or(0)
+    };
+    Limits {
+        vertex_storage_blocks: if storage { get(glow::MAX_VERTEX_SHADER_STORAGE_BLOCKS) } else { 0 },
+        texture_buffer_texels: if texel_buffers { get(glow::MAX_TEXTURE_BUFFER_SIZE) } else { 0 },
+        texture_size: get(glow::MAX_TEXTURE_SIZE),
+        uniform_offset_alignment: get(glow::UNIFORM_BUFFER_OFFSET_ALIGNMENT),
+        storage_offset_alignment: if storage {
+            get(glow::SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT)
+        } else {
+            0
+        },
+    }
+}

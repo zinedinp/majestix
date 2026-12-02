@@ -1,0 +1,23 @@
+//! What a pass does with its attachments when it begins and ends.
+
+/// What an attachment holds when the pass begins.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Load {
+    /// What it held before.
+    Keep,
+    /// Cleared to this colour.
+    ClearColor([f32; 4]),
+    /// Cleared to this depth (and stencil 0).
+    ClearDepth(f32),
+    /// Anything: the pass writes every texel.
+    DontCare,
+}
+
+/// What happens to an attachment when the pass ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Store {
+    #[default]
+    Keep,
+    /// Not needed after the pass (depth of the last pass).
+    DontCare,
+}

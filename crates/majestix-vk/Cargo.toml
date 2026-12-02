@@ -1,0 +1,56 @@
+[package]
+name = "majestix-vk"
+version = "0.5.0"
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "A safe Vulkan call layer over ash: handles that cannot outlive the GPU's use of them, frames, typestate command buffers"
+license.workspace = true
+categories = ["graphics", "rendering::graphics-api"]
+repository.workspace = true
+
+[dependencies]
+# The handle registry, retire queue and SPIR-V shared with the other backends.
+majestix-core.workspace = true
+ash.workspace = true
+# The waterfall (`Plan`), `Pod`, memory types per use.
+numerobis = { workspace = true, features = ["vulkan"] }
+# Colour: the HDR metadata's types and the display's EDID (`present::display`).
+keinbonus = { workspace = true, features = ["display"] }
+
+# What Windows says about a display's HDR (`present::display`), and the
+# DXGI swapchain HDR10+ goes through (`present::dxgi`).
+[target.'cfg(windows)'.dependencies]
+numerobis = { workspace = true, features = ["vulkan", "directx"] }
+windows = { version = "0.62.2", default-features = false, features = [
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_Threading",
+] }
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Devices_Display",
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Registry",
+] }
+
+# What a Wayland compositor shows an output as (`present::display`).
+[target.'cfg(target_os = "linux")'.dependencies]
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
+
+# The swapchain test opens a Win32 window.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_LibraryLoader",
+] }
+
+[lints]
+workspace = true

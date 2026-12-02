@@ -1,0 +1,16 @@
+//! What draws are made of.
+//!
+//! - [`program`]: GLSL linked; sets and bindings by naming convention.
+//! - [`pipeline`]: programs with their state and vertex layout.
+//! - [`target`]: framebuffer objects.
+//! - [`bind`]: the resources a set binds.
+
+pub mod bind;
+pub mod pipeline;
+pub mod program;
+pub mod target;
+
+pub use bind::{BindSet, Resource};
+pub use pipeline::{Compute, Graphics};
+pub use program::{PUSH_BLOCK, binding_name};
+pub use target::{Target, View};

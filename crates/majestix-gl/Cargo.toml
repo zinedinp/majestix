@@ -1,0 +1,29 @@
+[package]
+name = "majestix-gl"
+version = "0.1.0"
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "A safe OpenGL 3.3+ and OpenGL ES 3.0+ call layer over glow, with the majestix handle and frame rules"
+license.workspace = true
+categories = ["graphics", "rendering::graphics-api"]
+repository.workspace = true
+
+[dependencies]
+majestix-core.workspace = true
+glow.workspace = true
+numerobis = { workspace = true, features = ["gl"] }
+
+[dev-dependencies]
+glutin = "0.32.3"
+glutin-winit = "0.5.0"
+raw-window-handle = "0.6.2"
+winit = "0.30.13"
+
+# One GL context on the main thread runs every case.
+[[test]]
+name = "gpu"
+harness = false
+
+[lints]
+workspace = true

@@ -1,0 +1,15 @@
+[package]
+name = "majestix-core"
+version = "0.1.0"
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "What the majestix graphics layers share: handle registry, retire queue, arenas, staging policy, API-neutral descriptions"
+license.workspace = true
+categories = ["graphics", "rendering::graphics-api"]
+repository.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

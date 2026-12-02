@@ -1,0 +1,12 @@
+//! Frames in flight and what is written per frame.
+//!
+//! - [`frame`]: fences per slot, frame epochs.
+//! - [`mapped`]: rings the CPU writes every frame.
+//! - `stream`: push constant data per slot.
+
+pub mod frame;
+pub mod mapped;
+pub(crate) mod stream;
+
+pub use frame::{Frame, Frames, Slot};
+pub use mapped::{Mapped, Write};

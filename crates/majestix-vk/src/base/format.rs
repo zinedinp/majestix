@@ -1,0 +1,171 @@
+//! What the copies need to know about a format: its aspects, and the bytes
+//! and texels of one block of an aspect in a buffer.
+
+use ash::vk;
+use numerobis::vulkan::format as nf;
+
+pub use nf::Block;
+
+/// Every aspect of `format`: colour, or its depth and stencil.
+#[must_use]
+pub fn aspect(format: vk::Format) -> vk::ImageAspectFlags {
+    vk::ImageAspectFlags::from_raw(nf::aspect_mask(format.as_raw().cast_unsigned()))
+}
+
+/// One block of `aspect` (a single aspect) of `format` as a buffer holds
+/// it, by numerobis's table. `None` for formats the table doesn't know
+/// (multi-planar, `_422`, the extensions' packed ones), whose copies go
+/// through the raw command buffer.
+#[must_use]
+pub fn block(format: vk::Format, aspect: vk::ImageAspectFlags) -> Option<Block> {
+    nf::block(format.as_raw().cast_unsigned(), aspect.as_raw())
+}
+
+/// The end (one past the last byte) a buffer-image copy touches in the
+/// buffer; `None` for an unknown format or on overflow.
+#[must_use]
+pub fn copy_end(format: vk::Format, region: &vk::BufferImageCopy) -> Option<u64> {
+    let Block {
+        bytes,
+        width: bw,
+        height: bh,
+    } = block(format, region.image_subresource.aspect_mask)?;
+    let bytes = u64::from(bytes);
+    let e = region.image_extent;
+    if e.width == 0 || e.height == 0 || e.depth == 0 || region.image_subresource.layer_count == 0 {
+        return None;
+    }
+    let row_len = if region.buffer_row_length == 0 {
+        e.width
+    } else {
+        region.buffer_row_length
+    };
+    let height = if region.buffer_image_height == 0 {
+        e.height
+    } else {
+        region.buffer_image_height
+    };
+    if row_len < e.width || height < e.height {
+        return None;
+    }
+    let row_pitch = u64::from(row_len.div_ceil(bw)) * bytes;
+    let slice_pitch = u64::from(height.div_ceil(bh)) * row_pitch;
+    let slices = u64::from(e.depth) * u64::from(region.image_subresource.layer_count);
+    let last_row = u64::from(e.height.div_ceil(bh)) - 1;
+    let tail = u64::from(e.width.div_ceil(bw)) * bytes;
+    region
+        .buffer_offset
+        .checked_add((slices - 1).checked_mul(slice_pitch)?)?
+        .checked_add(last_row.checked_mul(row_pitch)?)?
+        .checked_add(tail)
+}
+
+/// The `VkFormat` of a neutral [`Format`](majestix_core::desc::Format).
+#[must_use]
+pub fn from_desc(format: majestix_core::desc::Format) -> vk::Format {
+    vk::Format::from_raw(format.vk_raw())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn region(width: u32, height: u32, row_length: u32, layers: u32) -> vk::BufferImageCopy {
+        vk::BufferImageCopy {
+            buffer_offset: 16,
+            buffer_row_length: row_length,
+            buffer_image_height: 0,
+            image_subresource: vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: layers,
+            },
+            image_offset: vk::Offset3D::default(),
+            image_extent: vk::Extent3D {
+                width,
+                height,
+                depth: 1,
+            },
+        }
+    }
+
+    #[test]
+    fn tight_and_pitched() {
+        let f = vk::Format::R8G8B8A8_UNORM;
+        assert_eq!(copy_end(f, &region(16, 4, 0, 1)), Some(16 + 16 * 4 * 4));
+        // Rows 32 texels apart: three full rows and the last one's 16 texels.
+        assert_eq!(copy_end(f, &region(16, 4, 32, 1)), Some(16 + 3 * 128 + 64));
+        assert_eq!(copy_end(f, &region(16, 4, 0, 2)), Some(16 + 2 * 256));
+        assert_eq!(
+            copy_end(f, &region(16, 4, 8, 1)),
+            None,
+            "row shorter than the extent"
+        );
+    }
+
+    #[test]
+    fn compressed_blocks() {
+        let f = vk::Format::BC1_RGBA_UNORM_BLOCK;
+        // 10x6 texels: 3x2 blocks of 8 bytes.
+        assert_eq!(copy_end(f, &region(10, 6, 0, 1)), Some(16 + 6 * 8));
+        // ASTC 8x5: 10x6 texels are 2x2 blocks of 16 bytes.
+        let f = vk::Format::ASTC_8X5_SRGB_BLOCK;
+        assert_eq!(copy_end(f, &region(10, 6, 0, 1)), Some(16 + 4 * 16));
+        let multi_planar = vk::Format::G8_B8_R8_3PLANE_420_UNORM;
+        assert_eq!(copy_end(multi_planar, &region(16, 4, 0, 1)), None);
+    }
+
+    #[test]
+    fn depth_stencil_by_aspect() {
+        let f = vk::Format::D24_UNORM_S8_UINT;
+        let bytes = |aspect| block(f, aspect).map(|b| (b.bytes, b.width, b.height));
+        assert_eq!(bytes(vk::ImageAspectFlags::DEPTH), Some((4, 1, 1)));
+        assert_eq!(bytes(vk::ImageAspectFlags::STENCIL), Some((1, 1, 1)));
+        assert_eq!(block(f, vk::ImageAspectFlags::COLOR), None);
+        assert_eq!(
+            block(vk::Format::D32_SFLOAT, vk::ImageAspectFlags::STENCIL),
+            None
+        );
+        assert_eq!(
+            aspect(f),
+            vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
+        );
+    }
+
+    #[test]
+    fn neutral_formats_are_their_vk_formats() {
+        use majestix_core::desc::Format as F;
+        let pairs = [
+            (F::R8Unorm, vk::Format::R8_UNORM),
+            (F::Rg8Uint, vk::Format::R8G8_UINT),
+            (F::Rgba8Srgb, vk::Format::R8G8B8A8_SRGB),
+            (F::Bgra8Unorm, vk::Format::B8G8R8A8_UNORM),
+            (F::Bgra8Srgb, vk::Format::B8G8R8A8_SRGB),
+            (F::A2r10g10b10Unorm, vk::Format::A2R10G10B10_UNORM_PACK32),
+            (F::A2b10g10r10Unorm, vk::Format::A2B10G10R10_UNORM_PACK32),
+            (F::R16Uint, vk::Format::R16_UINT),
+            (F::Rg16Sfloat, vk::Format::R16G16_SFLOAT),
+            (F::Rgba16Unorm, vk::Format::R16G16B16A16_UNORM),
+            (F::Rgba16Sfloat, vk::Format::R16G16B16A16_SFLOAT),
+            (F::R32Sfloat, vk::Format::R32_SFLOAT),
+            (F::Rg32Uint, vk::Format::R32G32_UINT),
+            (F::Rgb32Sfloat, vk::Format::R32G32B32_SFLOAT),
+            (F::Rgba32Sfloat, vk::Format::R32G32B32A32_SFLOAT),
+            (F::D16Unorm, vk::Format::D16_UNORM),
+            (F::D32Sfloat, vk::Format::D32_SFLOAT),
+            (F::D24UnormS8Uint, vk::Format::D24_UNORM_S8_UINT),
+            (F::D32SfloatS8Uint, vk::Format::D32_SFLOAT_S8_UINT),
+        ];
+        for (neutral, raw) in pairs {
+            assert_eq!(from_desc(neutral), raw, "{neutral:?}");
+        }
+        // Every neutral format's texel size agrees with numerobis's table.
+        for f in F::ALL {
+            let aspect = aspect(from_desc(f));
+            if aspect == vk::ImageAspectFlags::COLOR {
+                assert_eq!(block(from_desc(f), aspect).map(|b| b.bytes), Some(f.bytes()), "{f:?}");
+            }
+        }
+    }
+}
