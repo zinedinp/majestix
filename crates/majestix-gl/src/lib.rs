@@ -52,7 +52,7 @@ pub use numerobis;
 
 pub use backend::OpenGl;
 pub use command::{Commands, InPass, Recorded, Recording};
-pub use device::{Device, Handle, Named, Severity};
+pub use device::{Device, Handle, Named, Severity, Strings};
 pub use error::{Error, Result};
 pub use handle::{Buffer, Id, Pipeline, Sampler, TexelView, Texture};
 pub use present::{Acquired, Presenter};

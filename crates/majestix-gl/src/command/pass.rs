@@ -166,6 +166,12 @@ pub(crate) fn blit_to_window(device: &crate::Device, texture: Texture, width: u3
             0,
         );
         gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
+        // A raw copy, as into a Vulkan UNORM swapchain: an sRGB-capable
+        // window framebuffer would otherwise encode the bytes once more.
+        let srgb = device.plan().offer.info.version.api == numerobis::gl::Api::Gl;
+        if srgb {
+            gl.disable(glow::FRAMEBUFFER_SRGB);
+        }
         gl.disable(glow::SCISSOR_TEST);
         gl.color_mask(true, true, true, true);
         gl.blit_framebuffer(
@@ -182,5 +188,8 @@ pub(crate) fn blit_to_window(device: &crate::Device, texture: Texture, width: u3
         );
         gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
         gl.delete_framebuffer(fbo);
+        if srgb {
+            gl.enable(glow::FRAMEBUFFER_SRGB);
+        }
     }
 }

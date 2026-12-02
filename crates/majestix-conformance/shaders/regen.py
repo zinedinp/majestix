@@ -1,7 +1,8 @@
-"""Regenerates the shaders the conformance cases load: SPIR-V with glslc
-(Vulkan 1.0), and from it GLSL with SPIRV-Cross, the way a host feeds
-majestix-gl (push constants as the `_push` uniform block, no
-`layout(binding)`; graphics stages as GLSL 330, compute as 430).
+"""Regenerates the shaders the conformance cases load from `src/`: SPIR-V
+with glslc (Vulkan 1.0) into `vulkan/`, and from it GLSL with SPIRV-Cross
+into `opengl/`, the way a host feeds majestix-gl (push constants as the
+`_push` uniform block, no `layout(binding)`; graphics stages as GLSL 330,
+compute as 430).
 
 Run from anywhere with the Vulkan SDK's tools on PATH or under VULKAN_SDK:
     python regen.py
@@ -35,13 +36,13 @@ def main():
     glslc = tool("glslc")
     cross = tool("spirv-cross")
     for src in SOURCES:
-        spv = os.path.join(HERE, "spv", src + ".spv")
+        spv = os.path.join(HERE, "vulkan", src + ".spv")
         # Not optimized: SPIRV-Cross names blocks, samplers and varyings
         # from the names the optimizer would strip.
         subprocess.run([glslc, "--target-env=vulkan1.0",
-                        os.path.join(HERE, src), "-o", spv], check=True)
+                        os.path.join(HERE, "src", src), "-o", spv], check=True)
         version = "430" if src.endswith(".comp") else "330"
-        out = os.path.join(HERE, "gl", src + ".glsl")
+        out = os.path.join(HERE, "opengl", src + ".glsl")
         subprocess.run([cross, spv, "--version", version, "--no-es",
                         "--glsl-emit-push-constant-as-ubo",
                         "--no-420pack-extension", "--output", out], check=True)

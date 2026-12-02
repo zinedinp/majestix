@@ -2,6 +2,7 @@
 //! and texels of one block of an aspect in a buffer.
 
 use ash::vk;
+use majestix_core::desc::Format;
 use numerobis::vulkan::format as nf;
 
 pub use nf::Block;
@@ -60,10 +61,44 @@ pub fn copy_end(format: vk::Format, region: &vk::BufferImageCopy) -> Option<u64>
         .checked_add(tail)
 }
 
-/// The `VkFormat` of a neutral [`Format`](majestix_core::desc::Format).
+/// The `VkFormat` of a neutral [`Format`].
 #[must_use]
-pub fn from_desc(format: majestix_core::desc::Format) -> vk::Format {
-    vk::Format::from_raw(format.vk_raw())
+pub const fn from_desc(format: Format) -> vk::Format {
+    match format {
+        Format::R8Unorm => vk::Format::R8_UNORM,
+        Format::R8Uint => vk::Format::R8_UINT,
+        Format::Rg8Unorm => vk::Format::R8G8_UNORM,
+        Format::Rg8Uint => vk::Format::R8G8_UINT,
+        Format::Rgba8Unorm => vk::Format::R8G8B8A8_UNORM,
+        Format::Rgba8Uint => vk::Format::R8G8B8A8_UINT,
+        Format::Rgba8Srgb => vk::Format::R8G8B8A8_SRGB,
+        Format::Bgra8Unorm => vk::Format::B8G8R8A8_UNORM,
+        Format::Bgra8Srgb => vk::Format::B8G8R8A8_SRGB,
+        Format::A2r10g10b10Unorm => vk::Format::A2R10G10B10_UNORM_PACK32,
+        Format::A2b10g10r10Unorm => vk::Format::A2B10G10R10_UNORM_PACK32,
+        Format::R16Uint => vk::Format::R16_UINT,
+        Format::R16Sfloat => vk::Format::R16_SFLOAT,
+        Format::Rg16Sfloat => vk::Format::R16G16_SFLOAT,
+        Format::Rgba16Unorm => vk::Format::R16G16B16A16_UNORM,
+        Format::Rgba16Sfloat => vk::Format::R16G16B16A16_SFLOAT,
+        Format::R32Uint => vk::Format::R32_UINT,
+        Format::R32Sfloat => vk::Format::R32_SFLOAT,
+        Format::Rg32Uint => vk::Format::R32G32_UINT,
+        Format::Rg32Sfloat => vk::Format::R32G32_SFLOAT,
+        Format::Rgb32Sfloat => vk::Format::R32G32B32_SFLOAT,
+        Format::Rgba32Uint => vk::Format::R32G32B32A32_UINT,
+        Format::Rgba32Sfloat => vk::Format::R32G32B32A32_SFLOAT,
+        Format::D16Unorm => vk::Format::D16_UNORM,
+        Format::D32Sfloat => vk::Format::D32_SFLOAT,
+        Format::D24UnormS8Uint => vk::Format::D24_UNORM_S8_UINT,
+        Format::D32SfloatS8Uint => vk::Format::D32_SFLOAT_S8_UINT,
+    }
+}
+
+/// The neutral [`Format`] of a `VkFormat`, if it is one of them.
+#[must_use]
+pub fn to_desc(format: vk::Format) -> Option<Format> {
+    Format::ALL.into_iter().find(|&f| from_desc(f) == format)
 }
 
 #[cfg(test)]
@@ -136,30 +171,10 @@ mod tests {
     #[test]
     fn neutral_formats_are_their_vk_formats() {
         use majestix_core::desc::Format as F;
-        let pairs = [
-            (F::R8Unorm, vk::Format::R8_UNORM),
-            (F::Rg8Uint, vk::Format::R8G8_UINT),
-            (F::Rgba8Srgb, vk::Format::R8G8B8A8_SRGB),
-            (F::Bgra8Unorm, vk::Format::B8G8R8A8_UNORM),
-            (F::Bgra8Srgb, vk::Format::B8G8R8A8_SRGB),
-            (F::A2r10g10b10Unorm, vk::Format::A2R10G10B10_UNORM_PACK32),
-            (F::A2b10g10r10Unorm, vk::Format::A2B10G10R10_UNORM_PACK32),
-            (F::R16Uint, vk::Format::R16_UINT),
-            (F::Rg16Sfloat, vk::Format::R16G16_SFLOAT),
-            (F::Rgba16Unorm, vk::Format::R16G16B16A16_UNORM),
-            (F::Rgba16Sfloat, vk::Format::R16G16B16A16_SFLOAT),
-            (F::R32Sfloat, vk::Format::R32_SFLOAT),
-            (F::Rg32Uint, vk::Format::R32G32_UINT),
-            (F::Rgb32Sfloat, vk::Format::R32G32B32_SFLOAT),
-            (F::Rgba32Sfloat, vk::Format::R32G32B32A32_SFLOAT),
-            (F::D16Unorm, vk::Format::D16_UNORM),
-            (F::D32Sfloat, vk::Format::D32_SFLOAT),
-            (F::D24UnormS8Uint, vk::Format::D24_UNORM_S8_UINT),
-            (F::D32SfloatS8Uint, vk::Format::D32_SFLOAT_S8_UINT),
-        ];
-        for (neutral, raw) in pairs {
-            assert_eq!(from_desc(neutral), raw, "{neutral:?}");
+        for f in F::ALL {
+            assert_eq!(to_desc(from_desc(f)), Some(f), "{f:?}");
         }
+        assert_eq!(to_desc(vk::Format::UNDEFINED), None);
         // Every neutral format's texel size agrees with numerobis's table.
         for f in F::ALL {
             let aspect = aspect(from_desc(f));

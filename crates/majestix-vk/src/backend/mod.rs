@@ -21,9 +21,9 @@ use ash::vk;
 use majestix_core::backend::{self as b, Backend, Barrier, Features, Slot, View};
 use majestix_core::desc::{
     Access, BufferCopy, BufferDesc, BufferUsage, Extent, Format, IndexType, LayoutEntry,
-    PassDesc, Rect, Region, SamplerDesc, TextureDesc, TextureUsage, Viewport,
+    PassDesc, Rect, Region, SamplerDesc, TextureDesc, TextureUsage, Transition, Viewport,
 };
-use majestix_core::{Id, Spirv};
+use majestix_core::{Id, Small, Spirv};
 use numerobis::elem::Pod;
 use numerobis::vulkan::Capability;
 
@@ -392,27 +392,31 @@ impl<'a> b::Recording<'a, Vulkan> for Recording<'a> {
     }
 
     fn barrier(&mut self, barriers: &[Barrier<Vulkan>]) {
-        let mut memory = Vec::new();
-        let mut buffers = Vec::new();
-        let mut images = Vec::new();
-        for barrier in barriers {
-            let t = barrier.transition();
-            let src = convert::scope(t.before, true);
-            let dst = convert::scope(t.after, false);
-            match *barrier {
-                Barrier::Memory(_) if t.needs_barrier() => memory.push(MemoryBarrier { src, dst }),
-                Barrier::Buffer(buffer, _) if t.needs_barrier() => {
-                    buffers.push(BufferBarrier::whole(buffer, src, dst));
-                }
-                Barrier::Texture(texture, _) => {
-                    let (old, new) = (convert::layout(t.before), convert::layout(t.after));
-                    if old != new || t.needs_barrier() {
-                        images.push(ImageBarrier::whole(texture.image, src, dst, old, new));
-                    }
-                }
-                Barrier::Memory(_) | Barrier::Buffer(..) => {}
+        let scopes = |t: Transition| (convert::scope(t.before, true), convert::scope(t.after, false));
+        let memory: Small<MemoryBarrier, 8> = Small::collect(barriers.iter().filter_map(|b| match *b {
+            Barrier::Memory(t) if t.needs_barrier() => {
+                let (src, dst) = scopes(t);
+                Some(MemoryBarrier { src, dst })
             }
-        }
+            _ => None,
+        }));
+        let buffers: Small<BufferBarrier, 8> = Small::collect(barriers.iter().filter_map(|b| match *b {
+            Barrier::Buffer(buffer, t) if t.needs_barrier() => {
+                let (src, dst) = scopes(t);
+                Some(BufferBarrier::whole(buffer, src, dst))
+            }
+            _ => None,
+        }));
+        let images: Small<ImageBarrier, 8> = Small::collect(barriers.iter().filter_map(|b| match *b {
+            Barrier::Texture(texture, t) => {
+                let (old, new) = (convert::layout(t.before), convert::layout(t.after));
+                (old != new || t.needs_barrier()).then(|| {
+                    let (src, dst) = scopes(t);
+                    ImageBarrier::whole(texture.image, src, dst, old, new)
+                })
+            }
+            _ => None,
+        }));
         if !(memory.is_empty() && buffers.is_empty() && images.is_empty()) {
             Self::barrier(
                 self,
@@ -623,6 +627,10 @@ impl b::Acquired<Vulkan> for Acquired {
 
     fn extent(&self) -> Extent {
         Extent::new(self.extent.width, self.extent.height)
+    }
+
+    fn index(&self) -> u32 {
+        self.index
     }
 }
 

@@ -10,6 +10,9 @@ pub trait Acquired<B: Backend> {
     /// gone.
     fn texture(&self) -> B::Texture;
     fn extent(&self) -> Extent;
+    /// Which of the window's images it is, from 0: what to keep a target
+    /// per image by.
+    fn index(&self) -> u32;
 }
 
 /// What shows frames in a window.

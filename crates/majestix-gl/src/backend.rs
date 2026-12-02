@@ -478,6 +478,10 @@ impl b::Acquired<OpenGl> for Acquired {
     fn extent(&self) -> Extent {
         Self::extent(self)
     }
+
+    fn index(&self) -> u32 {
+        0
+    }
 }
 
 impl b::Presenter<OpenGl> for Presenter {

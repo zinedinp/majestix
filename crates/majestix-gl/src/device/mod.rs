@@ -69,6 +69,15 @@ struct Shared {
     completed: Cell<u64>,
     pipelines: RefCell<HashMap<u32, Rc<PipelineData>>>,
     zero_to_one: bool,
+    strings: Strings,
+}
+
+/// What the driver calls itself: `GL_VENDOR`, `GL_RENDERER`, `GL_VERSION`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Strings {
+    pub vendor: String,
+    pub renderer: String,
+    pub version: String,
 }
 
 /// One GL context and everything made in it; clones share it.
@@ -175,6 +184,11 @@ impl Device {
                 completed: Cell::new(0),
                 pipelines: RefCell::new(HashMap::new()),
                 zero_to_one,
+                strings: Strings {
+                    vendor,
+                    renderer,
+                    version,
+                },
             }),
         })
     }
@@ -189,6 +203,12 @@ impl Device {
 
     pub(crate) fn pipelines(&self) -> &RefCell<HashMap<u32, Rc<PipelineData>>> {
         &self.shared.pipelines
+    }
+
+    /// What the driver calls itself.
+    #[must_use]
+    pub fn strings(&self) -> &Strings {
+        &self.shared.strings
     }
 
     /// Whether `other` is a clone of this device.

@@ -5,7 +5,8 @@
 //! a convention this layer resolves after linking, so it works without
 //! `layout(binding)` (GL 3.3, GLES 3.0):
 //!
-//! - set `S`, binding `B`: a uniform or storage block whose block name is
+//! - set `S`, binding `B` (`majestix_core::translate`, whose `rename` writes
+//!   these names into SPIR-V for SPIRV-Cross): a uniform or storage block whose block name is
 //!   [`binding_name`]`(S, B)` (`_s0_b1`), or a sampler or image uniform of
 //!   that name;
 //! - push constants: a std140 uniform block named [`PUSH_BLOCK`];
@@ -26,18 +27,12 @@ use majestix_core::desc::{Constant, FlatSlot, LayoutEntry, SlotClass, flatten};
 
 use crate::{Error, Result};
 
-/// The uniform block push constants live in.
-pub const PUSH_BLOCK: &str = "_push";
+pub use majestix_core::translate::{PUSH_BLOCK, binding_name};
 
 /// The uniform buffer binding of the push constant block; set bindings
 /// start after it.
 pub(crate) const PUSH_SLOT: u32 = 0;
 
-/// The name a program gives set `set`, binding `binding`.
-#[must_use]
-pub fn binding_name(set: u32, binding: u32) -> String {
-    format!("_s{set}_b{binding}")
-}
 
 /// What linking left: the program, where each binding landed, and the
 /// uniform it sets for base instances.

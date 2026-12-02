@@ -9,23 +9,34 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+# One test binary per backend, each built with its backend only.
+[features]
+default = ["vulkan", "opengl"]
+vulkan = ["dep:majestix-vk"]
+opengl = ["dep:majestix-gl", "dep:glutin", "dep:glutin-winit", "dep:raw-window-handle", "dep:winit"]
+
+# Test-only crate: what the test binaries use, optional per backend.
 [dependencies]
-
-[dev-dependencies]
 majestix-core.workspace = true
-majestix-vk = { path = "../majestix-vk" }
-majestix-gl = { path = "../majestix-gl" }
-numerobis = { workspace = true, features = ["vulkan", "gl"] }
+numerobis = { workspace = true }
+majestix-vk = { path = "../majestix-vk", optional = true }
+majestix-gl = { path = "../majestix-gl", optional = true }
 # The GL context (majestix-gl's test harness, included).
-glutin = "0.32.3"
-glutin-winit = "0.5.0"
-raw-window-handle = "0.6.2"
-winit = "0.30.13"
+glutin = { version = "0.32.3", optional = true }
+glutin-winit = { version = "0.5.0", optional = true }
+raw-window-handle = { version = "0.6.2", optional = true }
+winit = { version = "0.30.13", optional = true }
 
-# One process: Vulkan devices, then the GL contexts on the main thread.
 [[test]]
-name = "backends"
+name = "vulkan"
 harness = false
+required-features = ["vulkan"]
+
+# The GL context lives on the main thread.
+[[test]]
+name = "opengl"
+harness = false
+required-features = ["opengl"]
 
 [lints]
 workspace = true

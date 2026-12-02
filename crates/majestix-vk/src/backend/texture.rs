@@ -75,7 +75,7 @@ impl Texture {
         Self {
             image,
             view,
-            format: Format::from_vk_raw(image.format().as_raw())
+            format: crate::format::to_desc(image.format())
                 .unwrap_or_else(|| panic!("swapchain format {:?}", image.format())),
             dimension: Dimension::D2,
             usage: convert::texture_usage_of(image.usage()),

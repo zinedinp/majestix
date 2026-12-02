@@ -1,21 +1,10 @@
-//! The same cases on every backend, through `majestix-core`'s traits alone:
-//! Vulkan on both routes (dynamic rendering and `synchronization2`, then
-//! render passes and legacy barriers), under the validation layer where it
-//! is installed; GL 4.6, 3.3, and 3.3 with the floor's capabilities only.
-//! Each case checks the pixels (or words) it reads back, so passing on
-//! every backend means drawing alike. Without a driver a backend is
-//! skipped.
-
-#[path = "../../majestix-vk/tests/common/mod.rs"]
-mod vk_common;
-
-#[path = "../../majestix-gl/tests/common/mod.rs"]
-mod gl_common;
+//! The cases, generic over the backend: each draws (or computes) through
+//! `majestix-core`'s traits alone and checks the pixels (or words) it
+//! reads back. Every backend's test binary runs them with its own shaders,
+//! so passing everywhere means drawing alike.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::Ordering;
 
-use majestix_core::Spirv;
 use majestix_core::backend::{
     Backend, Barrier, Commands, Compute, Device, Features, Frame, Frames, Graphics, InPass,
     Mapped, Recording, Resource, Shader, Slot, Staging, View,
@@ -25,8 +14,6 @@ use majestix_core::desc::{
     Extent, Format, IndexType, LayoutEntry, Load, PassDesc, Rate, Region, SamplerDesc, Store,
     TextureDesc, TextureUsage, VertexAttribute, VertexBinding,
 };
-use majestix_gl::OpenGl;
-use majestix_vk::Vulkan;
 use numerobis::elem::{Pod, as_bytes};
 
 const SIZE: u32 = 8;
@@ -40,7 +27,7 @@ const GREEN: [u8; 4] = [0, 255, 0, 255];
 
 /// The shaders, as each backend takes them.
 #[derive(Debug, Clone, Copy)]
-enum Name {
+pub enum Name {
     QuadVert,
     QuadFrag,
     SampleVert,
@@ -50,45 +37,9 @@ enum Name {
     FillComp,
 }
 
-trait Shaders: Backend {
+/// A backend with the cases' shaders in its own form.
+pub trait Shaders: Backend {
     fn code(name: Name) -> &'static Self::ShaderCode;
-}
-
-macro_rules! spirv {
-    ($file:literal) => {{
-        // SAFETY: glslc's output for Vulkan 1.0 (`shaders/regen.py`).
-        static CODE: Spirv<'static> =
-            unsafe { Spirv::from_bytes(include_bytes!(concat!("../shaders/spv/", $file, ".spv"))) };
-        &CODE
-    }};
-}
-
-impl Shaders for Vulkan {
-    fn code(name: Name) -> &'static Spirv<'static> {
-        match name {
-            Name::QuadVert => spirv!("quad.vert"),
-            Name::QuadFrag => spirv!("quad.frag"),
-            Name::SampleVert => spirv!("sample.vert"),
-            Name::SampleFrag => spirv!("sample.frag"),
-            Name::InstanceVert => spirv!("instance.vert"),
-            Name::InstanceFrag => spirv!("instance.frag"),
-            Name::FillComp => spirv!("fill.comp"),
-        }
-    }
-}
-
-impl Shaders for OpenGl {
-    fn code(name: Name) -> &'static str {
-        match name {
-            Name::QuadVert => include_str!("../shaders/gl/quad.vert.glsl"),
-            Name::QuadFrag => include_str!("../shaders/gl/quad.frag.glsl"),
-            Name::SampleVert => include_str!("../shaders/gl/sample.vert.glsl"),
-            Name::SampleFrag => include_str!("../shaders/gl/sample.frag.glsl"),
-            Name::InstanceVert => include_str!("../shaders/gl/instance.vert.glsl"),
-            Name::InstanceFrag => include_str!("../shaders/gl/instance.frag.glsl"),
-            Name::FillComp => include_str!("../shaders/gl/fill.comp.glsl"),
-        }
-    }
 }
 
 fn shader<B: Shaders>(name: Name) -> Shader<'static, B> {
@@ -480,7 +431,7 @@ fn bytes<T: Pod>(data: &[T]) -> Vec<u8> {
 }
 
 /// Runs every case, counting what ran and failed.
-fn run_cases<B: Shaders>(device: &B::Device, frames: &mut B::Frames, ran: &mut u32, failed: &mut u32) {
+pub fn run_cases<B: Shaders>(device: &B::Device, frames: &mut B::Frames, ran: &mut u32, failed: &mut u32) {
     for (name, case) in cases::<B>() {
         match catch_unwind(AssertUnwindSafe(|| case(device, frames))) {
             Ok(true) => {
@@ -494,34 +445,5 @@ fn run_cases<B: Shaders>(device: &B::Device, frames: &mut B::Frames, ran: &mut u
                 println!("  FAIL {name}");
             }
         }
-    }
-}
-
-fn main() {
-    let (mut ran, mut failed) = (0u32, 0u32);
-    for (route, wanted) in [("modern", vk_common::MODERN), ("legacy", vk_common::LEGACY)] {
-        let Some(gpu) = vk_common::gpu(wanted) else {
-            println!("no Vulkan device: skipped");
-            break;
-        };
-        println!("\n== Vulkan, {route} route, validation {} ==", gpu.validated);
-        let mut frames = majestix_vk::Frames::new(gpu.device(), gpu.queue(), 1).expect("frames");
-        run_cases::<Vulkan>(gpu.device(), &mut frames, &mut ran, &mut failed);
-        gpu.device().wait_idle().expect("idle");
-        drop(frames);
-    }
-    let errors = vk_common::ERRORS.load(Ordering::SeqCst);
-    if errors > 0 {
-        println!("{errors} validation errors");
-        failed += 1;
-    }
-    gl_common::on_contexts(&gl_common::ALL, |device, name| {
-        println!("\n== {name} ==");
-        let mut frames = majestix_gl::Frames::new(device, 1);
-        run_cases::<OpenGl>(device, &mut frames, &mut ran, &mut failed);
-    });
-    println!("\n{ran} cases, {failed} failed");
-    if failed > 0 {
-        std::process::exit(1);
     }
 }

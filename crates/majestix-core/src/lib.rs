@@ -14,6 +14,7 @@
 //! - [`retire`]: handles waiting for the GPU to finish with them.
 //! - [`deps`]: which handles go stale with which.
 //! - [`spirv`]: SPIR-V vouched for once.
+//! - [`translate`]: the names backends that translate SPIR-V bind by.
 //! - [`small`]: short lists on the stack.
 
 #[macro_use]
@@ -27,6 +28,7 @@ pub mod registry;
 pub mod retire;
 pub mod small;
 pub mod spirv;
+pub mod translate;
 
 pub use deps::Deps;
 pub use registry::{Dead, Id, Kind, Registry};
