@@ -334,6 +334,7 @@ fn image_copy(texture: Texture, region: Region, offset: u64) -> vk::BufferImageC
 
 /// The layout of the pipeline bound last where `commands` is: the graphics
 /// one in a pass, else the compute one.
+#[inline]
 fn bound(commands: &crate::Commands<'_>) -> (vk::PipelineBindPoint, PipelineLayout) {
     let (point, at) = if commands.in_pass() {
         (vk::PipelineBindPoint::GRAPHICS, 0)
@@ -350,20 +351,24 @@ fn bound(commands: &crate::Commands<'_>) -> (vk::PipelineBindPoint, PipelineLayo
 macro_rules! commands {
     ($($t:ty),*) => {$(
         impl b::Commands<Vulkan> for $t {
+            #[inline]
             fn push_bytes(&mut self, offset: u32, bytes: &[u8]) {
                 let c: &mut crate::Commands<'_> = &mut *self;
                 let (_, layout) = bound(c);
                 c.push_constants(layout, pipeline::STAGES, offset, bytes);
             }
 
+            #[inline]
             fn set_viewport(&mut self, viewport: &Viewport) {
                 crate::Commands::set_viewport(&mut **self, 0, &[convert::viewport(viewport)]);
             }
 
+            #[inline]
             fn set_scissor(&mut self, rect: &Rect) {
                 crate::Commands::set_scissor(&mut **self, 0, &[convert::rect(rect)]);
             }
 
+            #[inline]
             fn bind_set(&mut self, index: u32, set: &DescriptorSet, dynamic_offsets: &[u32]) {
                 let c: &mut crate::Commands<'_> = &mut *self;
                 let (point, layout) = bound(c);
@@ -392,7 +397,7 @@ impl<'a> b::Recording<'a, Vulkan> for Recording<'a> {
     }
 
     fn barrier(&mut self, barriers: &[Barrier<Vulkan>]) {
-        let scopes = |t: Transition| (convert::scope(t.before, true), convert::scope(t.after, false));
+        let scopes = convert::scopes;
         let memory: Small<MemoryBarrier, 8> = Small::collect(barriers.iter().filter_map(|b| match *b {
             Barrier::Memory(t) if t.needs_barrier() => {
                 let (src, dst) = scopes(t);
@@ -464,11 +469,12 @@ impl<'a> b::Recording<'a, Vulkan> for Recording<'a> {
             b::Recording::barrier(self, &[Barrier::texture(texture, before, after)]);
             return;
         }
+        let (src, dst) = convert::scopes(Transition::new(before, after));
         Self::generate_mips(
             self,
             texture.image,
-            (convert::layout(before), convert::scope(before, true)),
-            (convert::layout(after), convert::scope(after, false)),
+            (convert::layout(before), src),
+            (convert::layout(after), dst),
         );
     }
 
@@ -490,22 +496,27 @@ impl<'a> b::Recording<'a, Vulkan> for Recording<'a> {
 }
 
 impl<'r, 'a: 'r> b::InPass<'r, 'a, Vulkan> for InPass<'r, 'a> {
+    #[inline]
     fn bind_pipeline(&mut self, pipeline: Pipeline) {
         Self::bind_pipeline(self, pipeline);
     }
 
+    #[inline]
     fn bind_vertex_buffers(&mut self, first: u32, buffers: &[(Buffer, u64)]) {
         Self::bind_vertex_buffers(self, first, buffers);
     }
 
+    #[inline]
     fn bind_index_buffer(&mut self, buffer: Buffer, offset: u64, ty: IndexType) {
         Self::bind_index_buffer(self, buffer, offset, convert::index_type(ty));
     }
 
+    #[inline]
     fn draw(&mut self, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) {
         Self::draw(self, vertices, instances, first_vertex, first_instance);
     }
 
+    #[inline]
     fn draw_indexed(
         &mut self,
         indices: u32,
@@ -517,10 +528,12 @@ impl<'r, 'a: 'r> b::InPass<'r, 'a, Vulkan> for InPass<'r, 'a> {
         Self::draw_indexed(self, indices, instances, first_index, vertex_offset, first_instance);
     }
 
+    #[inline]
     fn draw_indirect(&mut self, buffer: Buffer, offset: u64, count: u32, stride: u32) {
         Self::draw_indirect(self, buffer, offset, count, stride);
     }
 
+    #[inline]
     fn draw_indexed_indirect(&mut self, buffer: Buffer, offset: u64, count: u32, stride: u32) {
         Self::draw_indexed_indirect(self, buffer, offset, count, stride);
     }

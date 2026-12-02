@@ -6,6 +6,7 @@
 use std::sync::Mutex;
 
 use ash::vk;
+use majestix_core::Small;
 use majestix_core::backend::View;
 use majestix_core::desc::{Class, Format, Load, PassDesc, Store};
 
@@ -121,21 +122,16 @@ impl RenderTarget {
     pub(crate) fn begin<'r, 'a>(&self, rec: &'r mut Recording<'a>, desc: &PassDesc<'_>) -> InPass<'r, 'a> {
         assert_eq!(desc.colors.len(), self.colors.len(), "a load and store per colour attachment");
         assert_eq!(desc.depth.is_some(), self.depth.is_some(), "a depth load and store iff depth");
-        let ops_of: Ops = desc
-            .colors
-            .iter()
-            .chain(&desc.depth)
-            .map(|&(l, s)| ops(l, s))
-            .collect();
-        let clears: Vec<vk::ClearValue> = desc
+        let ops_of: Small<_, 9> =
+            Small::collect(desc.colors.iter().chain(&desc.depth).map(|&(l, s)| ops(l, s)));
+        let clears: Small<vk::ClearValue, 9> = Small::collect(desc
             .colors
             .iter()
             .zip(&self.colors)
             .map(|(&(l, _), &(_, f))| clear(l, f))
-            .chain(desc.depth.zip(self.depth).map(|((l, _), (_, f))| clear(l, f)))
-            .collect();
+            .chain(desc.depth.zip(self.depth).map(|((l, _), (_, f))| clear(l, f))));
         let mut passes = lock(&self.passes);
-        let at = if let Some(at) = passes.iter().position(|(o, _, _)| *o == ops_of) {
+        let at = if let Some(at) = passes.iter().position(|(o, _, _)| o[..] == ops_of[..]) {
             at
         } else {
             let attachment = |format: Format, (load, store)| Attachment {
@@ -146,7 +142,7 @@ impl RenderTarget {
             let colors: Vec<_> = self
                 .colors
                 .iter()
-                .zip(&ops_of)
+                .zip(ops_of.iter())
                 .map(|(&(_, f), &o)| attachment(f, o))
                 .collect();
             let depth = self.depth.map(|(_, f)| attachment(f, ops_of[self.colors.len()]));
@@ -154,7 +150,7 @@ impl RenderTarget {
             let views: Vec<ImageView> = self.colors.iter().map(|&(v, _)| v).collect();
             let target = Target::new(&pass, &views, self.depth.map(|(v, _)| v))
                 .expect("a framebuffer");
-            passes.push((ops_of, pass, target));
+            passes.push((ops_of.to_vec(), pass, target));
             passes.len() - 1
         };
         let mut pass = rec.begin_pass(&passes[at].2, &clears);

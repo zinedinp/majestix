@@ -3,7 +3,8 @@
 use ash::vk;
 use majestix_core::desc::{
     Access, AddressMode, BindingKind, BlendOp, BufferUsage, ColorMask, ColorTarget, Compare, Cull,
-    Factor, Filter, FrontFace, IndexType, Memory, Rate, Rect, TextureUsage, Topology, Viewport,
+    Factor, Filter, FrontFace, IndexType, Memory, Rate, Rect, TextureUsage, Topology, Transition,
+    Viewport,
 };
 
 use crate::memory::MemoryUse;
@@ -237,19 +238,26 @@ const SHADERS: vk::PipelineStageFlags2 = vk::PipelineStageFlags2::from_raw(
         | vk::PipelineStageFlags2::COMPUTE_SHADER.as_raw(),
 );
 
-/// The stages and accesses of `access`. Nothing before means anything
-/// before: the first use of a resource (or of a swapchain image, whose
-/// acquire the submit waits for) is ordered after all earlier commands.
-pub(crate) fn scope(access: Access, before: bool) -> Scope {
+/// The two sides of `t`. A first use (nothing before) waits in the stages
+/// of what comes after, with no access to make visible: what a swapchain
+/// image's acquire needs, as the submit waits for it in those stages
+/// (colour output, transfer), and no wider.
+pub(crate) fn scopes(t: Transition) -> (Scope, Scope) {
+    let dst = scope(t.after);
+    let src = if !t.before.is_empty() {
+        scope(t.before)
+    } else if dst.stages.is_empty() {
+        Scope::new(vk::PipelineStageFlags2::ALL_COMMANDS, vk::AccessFlags2::NONE)
+    } else {
+        Scope::new(dst.stages, vk::AccessFlags2::NONE)
+    };
+    (src, dst)
+}
+
+/// The stages and accesses of `access`.
+pub(crate) fn scope(access: Access) -> Scope {
     use vk::AccessFlags2 as A;
     use vk::PipelineStageFlags2 as S;
-    if access.is_empty() {
-        return if before {
-            Scope::new(S::ALL_COMMANDS, A::NONE)
-        } else {
-            Scope::NONE
-        };
-    }
     let tests = S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS;
     let table = [
         (Access::VERTEX_READ, S::VERTEX_ATTRIBUTE_INPUT, A::VERTEX_ATTRIBUTE_READ),
@@ -331,11 +339,15 @@ mod tests {
     }
 
     #[test]
-    fn nothing_before_waits_for_everything() {
-        assert_eq!(scope(Access::NONE, true).stages, vk::PipelineStageFlags2::ALL_COMMANDS);
-        assert_eq!(scope(Access::NONE, false), Scope::NONE);
-        let copy = scope(Access::COPY_WRITE, true);
-        assert_eq!(copy.access, vk::AccessFlags2::TRANSFER_WRITE);
+    fn a_first_use_waits_in_its_own_stages() {
+        let (src, dst) = scopes(Transition::new(Access::NONE, Access::COLOR_WRITE));
+        assert_eq!(src.stages, vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT);
+        assert_eq!(src.access, vk::AccessFlags2::NONE);
+        assert_eq!(dst.stages, src.stages);
+        let (src, _) = scopes(Transition::new(Access::NONE, Access::PRESENT));
+        assert_eq!(src.stages, vk::PipelineStageFlags2::ALL_COMMANDS);
+        assert_eq!(scope(Access::NONE), Scope::NONE);
+        assert_eq!(scope(Access::COPY_WRITE).access, vk::AccessFlags2::TRANSFER_WRITE);
     }
 
     #[test]

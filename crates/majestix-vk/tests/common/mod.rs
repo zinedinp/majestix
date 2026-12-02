@@ -119,10 +119,12 @@ pub fn gpu_with(wanted: &[Cap], surface: bool) -> Option<Gpu> {
         ext_ptrs.push(ash::khr::win32_surface::NAME.as_ptr());
     }
     let validation = c"VK_LAYER_KHRONOS_validation";
+    // `MAJESTIX_NO_VALIDATION` leaves it out, for timings.
     let validated = layers
         .iter()
         .any(|l| l.layer_name_as_c_str() == Ok(validation))
-        && debug;
+        && debug
+        && std::env::var_os("MAJESTIX_NO_VALIDATION").is_none();
     let layer_ptrs = if validated {
         vec![validation.as_ptr()]
     } else {
