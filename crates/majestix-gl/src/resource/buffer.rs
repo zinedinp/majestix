@@ -1,20 +1,12 @@
 //! Buffers: made, written and read back.
 
 use glow::HasContext;
-use majestix_core::desc::{BufferUsage, Memory};
+use majestix_core::desc::{BufferDesc, Memory};
 use numerobis::gl::Capability;
 
 use crate::convert::int;
 use crate::handle::{Buffer, Kind};
 use crate::{Device, Error, Result};
-
-/// A buffer to make.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BufferDesc {
-    pub size: u64,
-    pub usage: BufferUsage,
-    pub memory: Memory,
-}
 
 impl Device {
     /// A buffer of `desc.size` bytes, undefined until written (as in Vulkan).

@@ -6,10 +6,10 @@
 //! through [`Recording::present`](crate::Recording::present), which flips.
 
 use glow::{HasContext, NativeFramebuffer};
-use majestix_core::desc::{Extent, Format, TextureUsage};
+use majestix_core::desc::{Dimension, Extent, Format, TextureUsage};
 
 use crate::convert::int32;
-use crate::handle::{Dimension, Id, Kind, Texture};
+use crate::handle::{Id, Kind};
 use crate::{Device, Error, Result};
 
 /// A framebuffer object: its colour attachments and depth.
@@ -46,22 +46,7 @@ impl Target {
 }
 
 /// One attachment: mip `mip` (and `layer`) of a texture.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct View {
-    pub texture: Texture,
-    pub mip: u32,
-    pub layer: u32,
-}
-
-impl From<Texture> for View {
-    fn from(texture: Texture) -> Self {
-        Self {
-            texture,
-            mip: 0,
-            layer: 0,
-        }
-    }
-}
+pub type View = majestix_core::backend::View<crate::OpenGl>;
 
 impl Device {
     /// A target over `colors` (in attachment order) and `depth`.
@@ -161,7 +146,6 @@ impl Device {
                     int32(v.mip),
                     int32(v.layer),
                 ),
-                Dimension::Buffer => panic!("a buffer texture can't be rendered to"),
             }
         }
     }

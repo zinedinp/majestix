@@ -26,6 +26,7 @@ impl Recording<'_> {
                 .raw
                 .cmd_bind_pipeline(self.raw, pipeline.bind_point, pipeline.raw);
         };
+        self.bound[1] = pipeline.layout;
     }
 
     /// `vkCmdDispatch`.

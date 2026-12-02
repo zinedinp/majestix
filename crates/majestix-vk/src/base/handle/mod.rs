@@ -45,6 +45,7 @@ pub enum Kind {
     Swapchain,
     /// Freed to its pool (the slot's `owner`).
     DescriptorSet,
+    BufferView,
 }
 
 impl majestix_core::Kind for Kind {
@@ -59,7 +60,7 @@ impl majestix_core::Kind for Kind {
 
 impl Kind {
     pub(crate) fn from_u8(v: u8) -> Self {
-        const ALL: [Kind; 19] = [
+        const ALL: [Kind; 20] = [
             Kind::Buffer,
             Kind::Image,
             Kind::SwapchainImage,
@@ -79,6 +80,7 @@ impl Kind {
             Kind::QueryPool,
             Kind::Swapchain,
             Kind::DescriptorSet,
+            Kind::BufferView,
         ];
         ALL[usize::from(v) - 1]
     }
@@ -88,7 +90,7 @@ impl Kind {
     pub(crate) const fn order(self) -> u8 {
         match self {
             Self::DescriptorSet | Self::Framebuffer | Self::Pipeline => 0,
-            Self::ImageView | Self::PipelineCache | Self::DescriptorPool => 1,
+            Self::ImageView | Self::BufferView | Self::PipelineCache | Self::DescriptorPool => 1,
             Self::PipelineLayout | Self::RenderPass | Self::ShaderModule => 2,
             Self::DescriptorSetLayout | Self::Sampler => 3,
             Self::SwapchainImage | Self::Image | Self::Buffer => 4,
@@ -210,7 +212,7 @@ mod image;
 mod pipeline;
 mod query;
 
-pub use buffer::Buffer;
+pub use buffer::{Buffer, TexelView};
 pub use image::{Image, ImageView};
 pub(crate) use pipeline::MAX_DYNAMIC;
 pub use pipeline::{DescriptorSet, Pipeline, PipelineLayout};

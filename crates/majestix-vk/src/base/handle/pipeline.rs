@@ -33,6 +33,8 @@ pub struct Pipeline {
     pub(crate) raw: vk::Pipeline,
     pub(crate) id: Id,
     pub(crate) bind_point: vk::PipelineBindPoint,
+    /// What it was made with; `None` for an adopted one.
+    pub(crate) layout: Option<PipelineLayout>,
 }
 handle!(Pipeline);
 
@@ -45,6 +47,12 @@ impl Pipeline {
     #[must_use]
     pub fn bind_point(&self) -> vk::PipelineBindPoint {
         self.bind_point
+    }
+
+    /// The layout it was made with; `None` for an adopted one.
+    #[must_use]
+    pub fn layout(&self) -> Option<PipelineLayout> {
+        self.layout
     }
 }
 

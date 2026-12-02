@@ -3,8 +3,8 @@
 
 use glow::{HasContext, NativeVertexArray};
 use majestix_core::desc::{
-    BindingKind, ColorTarget, Cull, DepthBias, DepthTest, FrontFace, LayoutEntry, Topology,
-    VertexAttribute, VertexBinding,
+    BindingKind, ColorTarget, Cull, DepthBias, DepthTest, FrontFace, LayoutEntry, VertexAttribute,
+    VertexBinding,
 };
 use numerobis::gl::Capability;
 
@@ -13,49 +13,14 @@ use crate::convert;
 use crate::handle::{Kind, Pipeline};
 use crate::{Device, Error, Result};
 
-/// A graphics pipeline to make.
-#[derive(Debug, Clone, Copy)]
-pub struct Graphics<'a> {
-    pub vertex: &'a str,
-    pub fragment: Option<&'a str>,
-    /// The set layouts, in set order.
-    pub sets: &'a [&'a [LayoutEntry]],
-    pub vertex_bindings: &'a [VertexBinding],
-    pub vertex_attributes: &'a [VertexAttribute],
-    pub topology: Topology,
-    pub cull: Cull,
-    pub front_face: FrontFace,
-    pub depth: Option<DepthTest>,
-    pub depth_bias: Option<DepthBias>,
-    pub colors: &'a [ColorTarget],
-}
+/// A graphics pipeline to make, from GLSL.
+pub type Graphics<'a> = majestix_core::backend::Graphics<'a, crate::OpenGl>;
 
-impl<'a> Graphics<'a> {
-    /// Triangles from `vertex` and `fragment`, no culling, depth or blending.
-    #[must_use]
-    pub fn new(vertex: &'a str, fragment: Option<&'a str>) -> Self {
-        Self {
-            vertex,
-            fragment,
-            sets: &[],
-            vertex_bindings: &[],
-            vertex_attributes: &[],
-            topology: Topology::TriangleList,
-            cull: Cull::None,
-            front_face: FrontFace::CounterClockwise,
-            depth: None,
-            depth_bias: None,
-            colors: &[],
-        }
-    }
-}
+/// A compute pipeline to make, from GLSL.
+pub type Compute<'a> = majestix_core::backend::Compute<'a, crate::OpenGl>;
 
-/// A compute pipeline to make.
-#[derive(Debug, Clone, Copy)]
-pub struct Compute<'a> {
-    pub source: &'a str,
-    pub sets: &'a [&'a [LayoutEntry]],
-}
+/// A stage's GLSL and constants.
+pub type Shader<'a> = majestix_core::backend::Shader<'a, crate::OpenGl>;
 
 /// What binding a pipeline applies.
 #[derive(Debug)]
@@ -100,16 +65,17 @@ impl Device {
                 a.format
             );
         }
+        check_push(desc.push);
         let mut stages = vec![Stage {
             kind: glow::VERTEX_SHADER,
             name: "vertex",
-            source: desc.vertex,
+            source: self.prepare(&desc.vertex),
         }];
         if let Some(fragment) = desc.fragment {
             stages.push(Stage {
                 kind: glow::FRAGMENT_SHADER,
                 name: "fragment",
-                source: fragment,
+                source: self.prepare(&fragment),
             });
         }
         let program = program::link(self.gl(), &stages, desc.sets)?;
@@ -143,10 +109,11 @@ impl Device {
             return Err(Error::Unsupported("compute shaders".into()));
         }
         self.check_sets(desc.sets)?;
+        check_push(desc.push);
         let stages = [Stage {
             kind: glow::COMPUTE_SHADER,
             name: "compute",
-            source: desc.source,
+            source: self.prepare(&desc.shader),
         }];
         let program = program::link(self.gl(), &stages, desc.sets)?;
         let data = PipelineData {
@@ -157,6 +124,17 @@ impl Device {
             vao: None,
         };
         Ok(self.file_pipeline(data, true))
+    }
+
+    /// A stage's GLSL as this context compiles it: constants defined,
+    /// draw parameters off where base instances are emulated.
+    fn prepare<'a>(&self, shader: &Shader<'a>) -> std::borrow::Cow<'a, str> {
+        let source = program::specialize(shader.code, shader.constants);
+        if self.has(Capability::BaseInstance) {
+            source
+        } else {
+            program::without_draw_parameters(source)
+        }
     }
 
     fn check_sets(&self, sets: &[&[LayoutEntry]]) -> Result<()> {
@@ -278,4 +256,10 @@ impl Fixed {
             }
         }
     }
+}
+
+/// Push constants live in a uniform block of at most 128 bytes, as Vulkan
+/// guarantees.
+fn check_push(push: u32) {
+    assert!(push <= 128, "{push} bytes of push constants, past 128");
 }

@@ -64,6 +64,7 @@ impl InPass<'_, '_> {
                 .raw
                 .cmd_bind_pipeline(rec.raw, pipeline.bind_point, pipeline.raw);
         };
+        rec.bound[0] = pipeline.layout;
     }
 
     /// `vkCmdBindVertexBuffers` of `(buffer, offset)` pairs from binding

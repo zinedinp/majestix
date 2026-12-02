@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 
 use glow::{HasContext, NativeFence};
-
+pub use majestix_core::backend::Slot;
 
 use super::stream::Stream;
 use crate::command::{Recorded, Recording};
@@ -13,25 +13,6 @@ use crate::{Device, Error, Result};
 
 /// How long one wait for a fence lasts before it is asked again.
 const WAIT_NS: i32 = 100_000_000;
-
-/// Which of the frames in flight, out of how many.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Slot {
-    index: u32,
-    count: u32,
-}
-
-impl Slot {
-    #[must_use]
-    pub fn index(&self) -> u32 {
-        self.index
-    }
-
-    #[must_use]
-    pub fn count(&self) -> u32 {
-        self.count
-    }
-}
 
 #[derive(Debug)]
 struct SlotState {

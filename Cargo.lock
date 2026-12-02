@@ -650,12 +650,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
+name = "majestix-conformance"
+version = "0.0.0"
+dependencies = [
+ "glutin",
+ "glutin-winit",
+ "majestix-core",
+ "majestix-gl",
+ "majestix-vk",
+ "numerobis",
+ "raw-window-handle",
+ "winit",
+]
+
+[[package]]
 name = "majestix-core"
-version = "0.1.0"
+version = "0.2.0"
+dependencies = [
+ "numerobis",
+]
 
 [[package]]
 name = "majestix-gl"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "glow",
  "glutin",
@@ -668,7 +685,7 @@ dependencies = [
 
 [[package]]
 name = "majestix-vk"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ash",
  "keinbonus",

@@ -1,0 +1,31 @@
+[package]
+name = "majestix-conformance"
+version = "0.0.0"
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The same cases on every majestix backend, through majestix-core's traits"
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+
+[dev-dependencies]
+majestix-core.workspace = true
+majestix-vk = { path = "../majestix-vk" }
+majestix-gl = { path = "../majestix-gl" }
+numerobis = { workspace = true, features = ["vulkan", "gl"] }
+# The GL context (majestix-gl's test harness, included).
+glutin = "0.32.3"
+glutin-winit = "0.5.0"
+raw-window-handle = "0.6.2"
+winit = "0.30.13"
+
+# One process: Vulkan devices, then the GL contexts on the main thread.
+[[test]]
+name = "backends"
+harness = false
+
+[lints]
+workspace = true

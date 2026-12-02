@@ -324,6 +324,7 @@ impl Device {
             raw,
             id,
             bind_point: vk::PipelineBindPoint::GRAPHICS,
+            layout: Some(desc.layout),
         })
     }
 
@@ -370,6 +371,7 @@ impl Device {
             raw,
             id,
             bind_point: vk::PipelineBindPoint::COMPUTE,
+            layout: Some(layout),
         })
     }
 }

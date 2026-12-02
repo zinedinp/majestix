@@ -2,21 +2,13 @@
 //! and presenting, the one place an image is flipped.
 
 use glow::HasContext;
-use majestix_core::desc::{Class, Load, Store};
+use majestix_core::desc::{Class, Dimension, Load, PassDesc, Store};
 use numerobis::gl::Capability;
 
 use super::{InPass, Recording};
 use crate::convert::int32;
 use crate::handle::Texture;
 use crate::render::target::Target;
-
-/// What a pass does with its attachments.
-#[derive(Debug, Clone, Copy)]
-pub struct PassDesc<'a> {
-    /// Per colour attachment, in order.
-    pub colors: &'a [(Load, Store)],
-    pub depth: Option<(Load, Store)>,
-}
 
 /// The attachments to invalidate when the pass ends.
 #[derive(Debug, Default)]
@@ -113,41 +105,7 @@ impl<'a> Recording<'a> {
     ///
     /// For a stale texture or one that isn't 2D.
     pub fn present(&mut self, texture: Texture, width: u32, height: u32) {
-        let device = self.0.device;
-        device.check(texture.id, "texture");
-        assert!(texture.dimension == crate::handle::Dimension::D2, "presenting a 2D texture");
-        let gl = device.gl();
-        let e = texture.extent;
-        let filter = if (e.width, e.height) == (width, height) { glow::NEAREST } else { glow::LINEAR };
-        // SAFETY: a temporary read framebuffer over a live texture.
-        unsafe {
-            let fbo = gl.create_framebuffer().expect("a framebuffer name");
-            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(fbo));
-            gl.framebuffer_texture_2d(
-                glow::READ_FRAMEBUFFER,
-                glow::COLOR_ATTACHMENT0,
-                glow::TEXTURE_2D,
-                Some(texture.raw),
-                0,
-            );
-            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
-            gl.disable(glow::SCISSOR_TEST);
-            gl.color_mask(true, true, true, true);
-            gl.blit_framebuffer(
-                0,
-                0,
-                int32(e.width),
-                int32(e.height),
-                0,
-                int32(height),
-                int32(width),
-                0,
-                glow::COLOR_BUFFER_BIT,
-                filter,
-            );
-            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
-            gl.delete_framebuffer(fbo);
-        }
+        blit_to_window(self.0.device, texture, width, height);
     }
 }
 
@@ -181,5 +139,48 @@ impl<'r, 'a> InPass<'r, 'a> {
 impl Drop for InPass<'_, '_> {
     fn drop(&mut self) {
         self.finish();
+    }
+}
+
+/// Copies `texture` into the window's framebuffer of `width` x `height`,
+/// flipped: GL counts the window's rows from the bottom.
+///
+/// # Panics
+///
+/// For a stale texture or one that isn't 2D.
+pub(crate) fn blit_to_window(device: &crate::Device, texture: Texture, width: u32, height: u32) {
+    device.check(texture.id, "texture");
+    assert!(texture.dimension == Dimension::D2, "presenting a 2D texture");
+    let gl = device.gl();
+    let e = texture.extent;
+    let filter = if (e.width, e.height) == (width, height) { glow::NEAREST } else { glow::LINEAR };
+    // SAFETY: a temporary read framebuffer over a live texture.
+    unsafe {
+        let fbo = gl.create_framebuffer().expect("a framebuffer name");
+        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(fbo));
+        gl.framebuffer_texture_2d(
+            glow::READ_FRAMEBUFFER,
+            glow::COLOR_ATTACHMENT0,
+            glow::TEXTURE_2D,
+            Some(texture.raw),
+            0,
+        );
+        gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
+        gl.disable(glow::SCISSOR_TEST);
+        gl.color_mask(true, true, true, true);
+        gl.blit_framebuffer(
+            0,
+            0,
+            int32(e.width),
+            int32(e.height),
+            0,
+            int32(height),
+            int32(width),
+            0,
+            glow::COLOR_BUFFER_BIT,
+            filter,
+        );
+        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
+        gl.delete_framebuffer(fbo);
     }
 }

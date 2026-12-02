@@ -1,0 +1,493 @@
+//! The backend traits of `majestix-core`, on this crate's types: what a
+//! renderer generic over its backend calls. Each method is the inherent
+//! one of the same name.
+
+use majestix_core::backend::{self as b, Backend, Barrier, Features, Slot};
+use majestix_core::desc::{
+    Access, BufferCopy, BufferDesc, BufferUsage, Extent, Format, IndexType, LayoutEntry,
+    PassDesc, Rect, Region, SamplerDesc, TextureDesc, TextureUsage, Transition, Viewport,
+};
+use numerobis::elem::Pod;
+use numerobis::gl::{Api, Capability};
+
+use crate::command::{InPass, Recorded, Recording};
+use crate::handle::{Buffer, Pipeline, Sampler, TexelView, Texture};
+use crate::present::{Acquired, Presenter};
+use crate::render::{BindSet, Compute, Graphics, Resource, Target, View};
+use crate::sync::{Frame, Frames, Mapped, Staging, Write};
+use crate::{Device, Error};
+
+/// OpenGL 3.3+ and OpenGL ES 3.0+.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OpenGl {}
+
+impl Backend for OpenGl {
+    const API: b::Api = b::Api::OpenGl;
+    type Error = Error;
+    type Device = Device;
+    type Buffer = Buffer;
+    type Texture = Texture;
+    type TexelView = TexelView;
+    type Sampler = Sampler;
+    type Pipeline = Pipeline;
+    type BindSet = BindSet;
+    type Target = Target;
+    type ShaderCode = str;
+    type Frames = Frames;
+    type Frame<'a> = Frame<'a>;
+    type Recording<'a> = Recording<'a>;
+    type InPass<'r, 'a>
+        = InPass<'r, 'a>
+    where
+        'a: 'r;
+    type Recorded = Recorded;
+    type Mapped<T: Pod> = Mapped<T>;
+    type Staging = Staging;
+    type Presenter = Presenter;
+    type Acquired = Acquired;
+}
+
+impl b::Buffer for Buffer {
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    fn usage(&self) -> BufferUsage {
+        self.usage
+    }
+}
+
+impl b::Texture for Texture {
+    fn format(&self) -> Format {
+        self.format
+    }
+
+    fn extent(&self) -> Extent {
+        self.extent
+    }
+
+    fn mips(&self) -> u32 {
+        self.mips
+    }
+
+    fn layers(&self) -> u32 {
+        self.layers
+    }
+
+    fn usage(&self) -> TextureUsage {
+        self.usage
+    }
+}
+
+impl Device {
+    /// What the context does beyond the floor.
+    #[must_use]
+    pub fn features(&self) -> Features {
+        let mut f = Features::NONE;
+        let mut set = |flag, on: bool| {
+            if on {
+                f |= flag;
+            }
+        };
+        set(
+            Features::COMPUTE,
+            self.has(Capability::ComputeShader) && self.has(Capability::StorageBuffer),
+        );
+        set(Features::STORAGE_IN_VERTEX, self.has(Capability::StorageInVertex));
+        set(Features::DRAW_INDIRECT, self.has(Capability::DrawIndirect));
+        set(
+            Features::MULTI_DRAW_INDIRECT,
+            self.has(Capability::MultiDrawIndirect) && self.has(Capability::BaseInstance),
+        );
+        set(Features::INDIRECT_COUNT, self.has(Capability::IndirectCount));
+        set(Features::TEXEL_BUFFER, self.has(Capability::TextureBuffer));
+        set(Features::STORAGE_TEXTURE, self.has(Capability::ImageLoadStore));
+        set(Features::DEPTH_ZERO_TO_ONE, self.depth_zero_to_one());
+        f
+    }
+
+    /// Whether textures of `format` can be made for `usage`: what GL 3.3
+    /// and GLES 3.0 require of every driver.
+    #[must_use]
+    pub fn supports(&self, format: Format, usage: TextureUsage) -> bool {
+        let es = self.plan().offer.info.version.api == Api::Es;
+        let depth = format.is_depth();
+        if usage.contains(TextureUsage::DEPTH_TARGET) && !depth {
+            return false;
+        }
+        if depth {
+            return !usage.intersects(TextureUsage::COLOR_TARGET.with(TextureUsage::STORAGE));
+        }
+        if usage.contains(TextureUsage::COLOR_TARGET) {
+            let float = matches!(
+                format,
+                Format::R16Sfloat
+                    | Format::Rg16Sfloat
+                    | Format::Rgba16Sfloat
+                    | Format::R32Sfloat
+                    | Format::Rg32Sfloat
+                    | Format::Rgba32Sfloat
+                    | Format::Rgba16Unorm
+            );
+            if format == Format::Rgb32Sfloat || (es && float) {
+                return false;
+            }
+        }
+        if usage.contains(TextureUsage::STORAGE) {
+            let image = matches!(
+                format,
+                Format::R32Uint
+                    | Format::R32Sfloat
+                    | Format::Rg32Uint
+                    | Format::Rg32Sfloat
+                    | Format::Rgba8Unorm
+                    | Format::Rgba8Uint
+                    | Format::Rgba16Sfloat
+                    | Format::Rgba32Uint
+                    | Format::Rgba32Sfloat
+            );
+            if !image || !self.has(Capability::ImageLoadStore) {
+                return false;
+            }
+        }
+        !(es && format == Format::Rgba16Unorm)
+    }
+}
+
+impl b::Device<OpenGl> for Device {
+    fn features(&self) -> Features {
+        Self::features(self)
+    }
+
+    fn supports(&self, format: Format, usage: TextureUsage) -> bool {
+        Self::supports(self, format, usage)
+    }
+
+    fn create_buffer(&self, desc: &BufferDesc) -> crate::Result<Buffer> {
+        Self::create_buffer(self, desc)
+    }
+
+    fn create_texture(&self, desc: &TextureDesc) -> crate::Result<Texture> {
+        Self::create_texture(self, desc)
+    }
+
+    fn create_texel_view(&self, buffer: Buffer, format: Format) -> crate::Result<TexelView> {
+        Self::create_texel_view(self, buffer, format)
+    }
+
+    fn create_sampler(&self, desc: &SamplerDesc) -> crate::Result<Sampler> {
+        Self::create_sampler(self, desc)
+    }
+
+    fn create_target(&self, colors: &[View], depth: Option<View>) -> crate::Result<Target> {
+        Self::create_target(self, colors, depth)
+    }
+
+    fn create_bind_set(
+        &self,
+        layout: &[LayoutEntry],
+        resources: &[(u32, Resource)],
+    ) -> crate::Result<BindSet> {
+        Ok(Self::create_bind_set(self, layout, resources))
+    }
+
+    fn create_graphics_pipeline(&self, desc: &Graphics<'_>) -> crate::Result<Pipeline> {
+        Self::create_graphics_pipeline(self, desc)
+    }
+
+    fn create_compute_pipeline(&self, desc: &Compute<'_>) -> crate::Result<Pipeline> {
+        Self::create_compute_pipeline(self, desc)
+    }
+
+    fn create_mapped<T: Pod>(
+        &self,
+        frames: &Frames,
+        len: usize,
+        usage: BufferUsage,
+    ) -> crate::Result<Mapped<T>> {
+        Mapped::new(self, frames, len, usage)
+    }
+
+    fn create_readback<T: Pod>(
+        &self,
+        frames: &Frames,
+        len: usize,
+        usage: BufferUsage,
+    ) -> crate::Result<Mapped<T>> {
+        Mapped::readback(self, frames, len, usage)
+    }
+
+    fn create_staging(&self, frames: &Frames, keep: usize, min: usize) -> Staging {
+        Staging::new(self, frames, keep, min)
+    }
+
+    fn retire_buffer(&self, buffer: Buffer) {
+        self.retire(buffer);
+    }
+
+    fn retire_texture(&self, texture: Texture) {
+        self.retire(texture);
+    }
+
+    fn retire_texel_view(&self, view: TexelView) {
+        self.retire(view);
+    }
+
+    fn retire_sampler(&self, sampler: Sampler) {
+        self.retire(sampler);
+    }
+
+    fn retire_pipeline(&self, pipeline: Pipeline) {
+        self.retire(pipeline);
+    }
+
+    fn retire_target(&self, target: Target) {
+        self.retire(target);
+    }
+
+    fn retire_bind_set(&self, set: BindSet) {
+        drop(set);
+    }
+
+    fn wait_idle(&self) -> crate::Result<()> {
+        // SAFETY: plain call on the current context.
+        unsafe { glow::HasContext::finish(self.gl()) };
+        Ok(())
+    }
+}
+
+/// [`b::Commands`] for a recording and a pass, through their `Commands`.
+macro_rules! commands {
+    ($($t:ty),*) => {$(
+        impl b::Commands<OpenGl> for $t {
+            fn push_bytes(&mut self, offset: u32, bytes: &[u8]) {
+                crate::Commands::push_constants(&mut **self, offset, bytes);
+            }
+
+            fn set_viewport(&mut self, viewport: &Viewport) {
+                crate::Commands::set_viewport(&mut **self, viewport);
+            }
+
+            fn set_scissor(&mut self, rect: &Rect) {
+                crate::Commands::set_scissor(&mut **self, rect);
+            }
+
+            fn bind_set(&mut self, index: u32, set: &BindSet, dynamic_offsets: &[u32]) {
+                crate::Commands::bind_set(&mut **self, index, set, dynamic_offsets);
+            }
+
+            fn begin_label(&mut self, name: &str) {
+                crate::Commands::begin_label(&mut **self, name);
+            }
+
+            fn end_label(&mut self) {
+                crate::Commands::end_label(&mut **self);
+            }
+        }
+    )*};
+}
+
+commands!(Recording<'_>, InPass<'_, '_>);
+
+impl<'a> b::Recording<'a, OpenGl> for Recording<'a> {
+    fn begin_pass<'r>(&'r mut self, target: &Target, desc: &PassDesc<'_>) -> InPass<'r, 'a>
+    where
+        'a: 'r,
+    {
+        Self::begin_pass(self, target, desc)
+    }
+
+    fn barrier(&mut self, barriers: &[Barrier<OpenGl>]) {
+        let transitions: Vec<Transition> = barriers.iter().map(Barrier::transition).collect();
+        Self::barrier(self, &transitions);
+    }
+
+    fn copy_buffer(&mut self, src: Buffer, dst: Buffer, regions: &[BufferCopy]) {
+        Self::copy_buffer(self, src, dst, regions);
+    }
+
+    fn update_buffer(&mut self, dst: Buffer, offset: u64, bytes: &[u8]) {
+        Self::update_buffer(self, dst, offset, bytes);
+    }
+
+    fn fill_buffer(&mut self, dst: Buffer, offset: u64, size: u64, value: u32) {
+        Self::fill_buffer(self, dst, offset, size, value);
+    }
+
+    fn copy_buffer_to_texture(&mut self, src: Buffer, offset: u64, dst: Texture, region: Region) {
+        Self::copy_buffer_to_texture(self, src, offset, dst, region);
+    }
+
+    fn copy_texture_to_buffer(&mut self, src: Texture, region: Region, dst: Buffer, offset: u64) {
+        Self::copy_texture_to_buffer(self, src, region, dst, offset);
+    }
+
+    fn generate_mips(&mut self, texture: Texture, before: Access, _after: Access) {
+        Self::barrier(self, &[Transition::new(before, Access::SAMPLED_READ)]);
+        Self::generate_mips(self, texture);
+    }
+
+    fn bind_compute_pipeline(&mut self, pipeline: Pipeline) {
+        Self::bind_compute_pipeline(self, pipeline);
+    }
+
+    fn dispatch(&mut self, x: u32, y: u32, z: u32) {
+        Self::dispatch(self, x, y, z);
+    }
+
+    fn dispatch_indirect(&mut self, buffer: Buffer, offset: u64) {
+        Self::dispatch_indirect(self, buffer, offset);
+    }
+
+    fn finish(self) -> crate::Result<Recorded> {
+        Self::finish(self)
+    }
+}
+
+impl<'r, 'a: 'r> b::InPass<'r, 'a, OpenGl> for InPass<'r, 'a> {
+    fn bind_pipeline(&mut self, pipeline: Pipeline) {
+        Self::bind_pipeline(self, pipeline);
+    }
+
+    fn bind_vertex_buffers(&mut self, first: u32, buffers: &[(Buffer, u64)]) {
+        Self::bind_vertex_buffers(self, first, buffers);
+    }
+
+    fn bind_index_buffer(&mut self, buffer: Buffer, offset: u64, ty: IndexType) {
+        Self::bind_index_buffer(self, buffer, offset, ty);
+    }
+
+    fn draw(&mut self, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) {
+        Self::draw(self, vertices, instances, first_vertex, first_instance);
+    }
+
+    fn draw_indexed(
+        &mut self,
+        indices: u32,
+        instances: u32,
+        first_index: u32,
+        vertex_offset: i32,
+        first_instance: u32,
+    ) {
+        Self::draw_indexed(self, indices, instances, first_index, vertex_offset, first_instance);
+    }
+
+    fn draw_indirect(&mut self, buffer: Buffer, offset: u64, count: u32, stride: u32) {
+        Self::draw_indirect(self, buffer, offset, count, stride);
+    }
+
+    fn draw_indexed_indirect(&mut self, buffer: Buffer, offset: u64, count: u32, stride: u32) {
+        Self::draw_indexed_indirect(self, buffer, offset, count, stride);
+    }
+
+    fn draw_indexed_indirect_count(
+        &mut self,
+        buffer: Buffer,
+        offset: u64,
+        counts: Buffer,
+        count_offset: u64,
+        max: u32,
+        stride: u32,
+    ) {
+        Self::draw_indexed_indirect_count(self, buffer, offset, counts, count_offset, max, stride);
+    }
+
+    fn end(self) -> &'r mut Recording<'a> {
+        Self::end(self)
+    }
+}
+
+impl b::Frames<OpenGl> for Frames {
+    fn count(&self) -> u32 {
+        Self::count(self)
+    }
+
+    fn begin(&mut self) -> crate::Result<Frame<'_>> {
+        Self::begin(self)
+    }
+}
+
+impl<'a> b::Frame<'a, OpenGl> for Frame<'a> {
+    fn number(&self) -> u64 {
+        Self::number(self)
+    }
+
+    fn slot(&self) -> Slot {
+        Self::slot(self)
+    }
+
+    fn record(&self) -> crate::Result<Recording<'_>> {
+        Ok(Self::record(self))
+    }
+
+    fn submit(self, recorded: Recorded) -> crate::Result<()> {
+        Self::submit(self, recorded)
+    }
+}
+
+impl<T: Pod> b::Mapped<T, OpenGl> for Mapped<T> {
+    type Write<'f>
+        = Write<'f, T>
+    where
+        Self: 'f;
+    type Read<'f>
+        = &'f [T]
+    where
+        Self: 'f;
+
+    fn write<'f>(&'f mut self, frame: &'f Frame<'_>) -> Write<'f, T> {
+        Self::write(self, frame)
+    }
+
+    fn read<'f>(&'f mut self, frame: &'f Frame<'_>) -> &'f [T] {
+        Self::read(self, frame)
+    }
+
+    fn buffer(&self) -> Buffer {
+        Self::buffer(self)
+    }
+
+    fn offset(&self, slot: Slot) -> u64 {
+        Self::offset(self, slot)
+    }
+
+    fn len(&self) -> usize {
+        Self::len(self)
+    }
+}
+
+impl b::Staging<OpenGl> for Staging {
+    fn prepare(&mut self, frame: &Frame<'_>, bytes: usize) -> crate::Result<()> {
+        Self::prepare(self, frame, bytes)
+    }
+
+    fn remaining(&self, frame: &Frame<'_>) -> usize {
+        Self::remaining(self, frame)
+    }
+
+    fn push(&mut self, frame: &Frame<'_>, bytes: &[u8], align: usize) -> Option<(Buffer, u64)> {
+        Self::push(self, frame, bytes, align)
+    }
+}
+
+impl b::Acquired<OpenGl> for Acquired {
+    fn texture(&self) -> Texture {
+        Self::texture(self)
+    }
+
+    fn extent(&self) -> Extent {
+        Self::extent(self)
+    }
+}
+
+impl b::Presenter<OpenGl> for Presenter {
+    fn acquire(&mut self, frame: &Frame<'_>, window: Extent) -> crate::Result<Option<Acquired>> {
+        Self::acquire(self, frame, window)
+    }
+
+    fn present(&mut self, frame: Frame<'_>, recorded: Recorded, acquired: Acquired) -> crate::Result<()> {
+        Self::present(self, frame, recorded, acquired)
+    }
+
+    fn invalidate(&mut self) {}
+}

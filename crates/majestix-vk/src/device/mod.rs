@@ -130,6 +130,8 @@ pub(crate) struct Shared {
     pub frames: AtomicU32,
     /// For [`Pass`](crate::Pass) and [`Target`](crate::Target) matching.
     pub next_pass: AtomicU64,
+    /// What the backend traits made once and reuse.
+    pub neutral: crate::backend::Caches,
     queues: Vec<QueueSlot>,
     immediate: Mutex<Vec<Immediate>>,
 }
@@ -264,6 +266,7 @@ impl Device {
                 completed: AtomicU64::new(0),
                 frames: AtomicU32::new(0),
                 next_pass: AtomicU64::new(1),
+                neutral: crate::backend::Caches::default(),
                 queues: slots,
                 immediate: Mutex::new(Vec::new()),
             }),
@@ -620,6 +623,7 @@ impl Shared {
                 Kind::Image => d.destroy_image(vk::Image::from_raw(raw), None),
                 Kind::SwapchainImage => {}
                 Kind::ImageView => d.destroy_image_view(vk::ImageView::from_raw(raw), None),
+                Kind::BufferView => d.destroy_buffer_view(vk::BufferView::from_raw(raw), None),
                 Kind::Sampler => d.destroy_sampler(vk::Sampler::from_raw(raw), None),
                 Kind::ShaderModule => {
                     d.destroy_shader_module(vk::ShaderModule::from_raw(raw), None);

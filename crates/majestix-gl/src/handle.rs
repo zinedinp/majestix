@@ -4,7 +4,7 @@
 //! naming a deleted (and maybe reused) GL object.
 
 use glow::{NativeBuffer, NativeProgram, NativeSampler, NativeTexture};
-use majestix_core::desc::{BufferUsage, Extent, Format, TextureUsage};
+use majestix_core::desc::{BufferUsage, Dimension, Extent, Format, TextureUsage};
 
 pub use majestix_core::Id;
 
@@ -84,26 +84,13 @@ impl Buffer {
     }
 }
 
-/// Whether a texture is one image, an array, or a cube.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Dimension {
-    D2,
-    D2Array,
-    D3,
-    Cube,
-    /// A view of a buffer's bytes (`samplerBuffer`).
-    Buffer,
-}
-
-impl Dimension {
-    pub(crate) const fn target(self) -> u32 {
-        match self {
-            Self::D2 => glow::TEXTURE_2D,
-            Self::D2Array => glow::TEXTURE_2D_ARRAY,
-            Self::D3 => glow::TEXTURE_3D,
-            Self::Cube => glow::TEXTURE_CUBE_MAP,
-            Self::Buffer => glow::TEXTURE_BUFFER,
-        }
+/// The texture target of `dimension`.
+pub(crate) const fn target(dimension: Dimension) -> u32 {
+    match dimension {
+        Dimension::D2 => glow::TEXTURE_2D,
+        Dimension::D2Array => glow::TEXTURE_2D_ARRAY,
+        Dimension::D3 => glow::TEXTURE_3D,
+        Dimension::Cube => glow::TEXTURE_CUBE_MAP,
     }
 }
 
@@ -159,6 +146,37 @@ impl Texture {
     #[must_use]
     pub fn usage(&self) -> TextureUsage {
         self.usage
+    }
+}
+
+/// A buffer texture (`samplerBuffer`): a buffer's bytes read as texels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TexelView {
+    pub(crate) raw: NativeTexture,
+    pub(crate) id: Id,
+    pub(crate) format: Format,
+    pub(crate) buffer: Buffer,
+}
+
+impl TexelView {
+    #[must_use]
+    pub fn raw(&self) -> NativeTexture {
+        self.raw
+    }
+
+    #[must_use]
+    pub fn id(&self) -> Id {
+        self.id
+    }
+
+    #[must_use]
+    pub fn format(&self) -> Format {
+        self.format
+    }
+
+    #[must_use]
+    pub fn buffer(&self) -> Buffer {
+        self.buffer
     }
 }
 

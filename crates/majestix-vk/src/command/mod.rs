@@ -48,6 +48,9 @@ pub struct Commands<'a> {
     /// began.
     labels: u32,
     pass_labels: u32,
+    /// The layouts of the graphics and compute pipelines bound last, for
+    /// the backend traits' sets and push constants.
+    pub(crate) bound: [Option<PipelineLayout>; 2],
 }
 
 /// A command buffer being recorded, outside a pass.
@@ -233,6 +236,11 @@ impl Commands<'_> {
         self.frame.map(|(_, slot)| slot)
     }
 
+    /// Whether a pass is open.
+    pub(crate) fn in_pass(&self) -> bool {
+        self.pass.is_some()
+    }
+
     /// Commands outside a pass don't go inside one, even when an
     /// [`InPass`] was leaked instead of dropped.
     pub(crate) fn outside(&self) {
@@ -319,6 +327,7 @@ impl<'a> Recording<'a> {
             pass: None,
             labels: 0,
             pass_labels: 0,
+            bound: [None; 2],
         })
     }
 

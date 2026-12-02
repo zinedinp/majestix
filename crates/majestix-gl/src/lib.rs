@@ -29,14 +29,19 @@
 //! - [`device`] - the context, its plan and quirks, handle bookkeeping.
 //! - [`resource`] - buffers, textures, samplers.
 //! - [`render`] - programs, pipelines, targets, bind sets.
-//! - [`sync`] - frames, mapped rings.
+//! - [`sync`] - frames, mapped rings, staging.
 //! - [`command`] - recording.
+//! - [`present`] - showing frames in the window.
+//! - [`backend`] - `majestix-core`'s backend traits on these types
+//!   ([`OpenGl`]).
 
+pub mod backend;
 pub mod command;
 pub mod convert;
 pub mod device;
 mod error;
 pub mod handle;
+pub mod present;
 pub mod render;
 pub mod resource;
 pub mod sync;
@@ -45,10 +50,11 @@ pub use glow;
 pub use majestix_core::desc;
 pub use numerobis;
 
-pub use command::{Commands, InPass, PassDesc, Recorded, Recording};
+pub use backend::OpenGl;
+pub use command::{Commands, InPass, Recorded, Recording};
 pub use device::{Device, Handle, Named, Severity};
 pub use error::{Error, Result};
-pub use handle::{Buffer, Dimension, Id, Pipeline, Sampler, Texture};
-pub use render::{BindSet, Compute, Graphics, Resource, Target, View};
-pub use resource::{BufferDesc, TextureDesc};
-pub use sync::{Frame, Frames, Mapped, Slot, Write};
+pub use handle::{Buffer, Id, Pipeline, Sampler, TexelView, Texture};
+pub use present::{Acquired, Presenter};
+pub use render::{BindSet, Compute, Graphics, Resource, Shader, Target, View};
+pub use sync::{Frame, Frames, Mapped, Slot, Staging, Write};

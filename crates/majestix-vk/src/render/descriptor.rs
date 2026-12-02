@@ -12,6 +12,7 @@ use ash::vk::{self, Handle as _};
 
 use crate::base::handle::{
     Buffer, DescriptorSet, DescriptorSetLayout, Handle, Id, ImageView, Kind, MAX_DYNAMIC, Sampler,
+    TexelView,
 };
 use crate::device::{Device, Pin, Shared, lock};
 use crate::error::{Error, Result};
@@ -22,7 +23,7 @@ const SETS: u32 = 256;
 const PER_SET: u32 = 4;
 
 /// The types a pool holds.
-const TYPES: [vk::DescriptorType; 9] = [
+const TYPES: [vk::DescriptorType; 10] = [
     vk::DescriptorType::SAMPLER,
     vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
     vk::DescriptorType::SAMPLED_IMAGE,
@@ -32,6 +33,7 @@ const TYPES: [vk::DescriptorType; 9] = [
     vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC,
     vk::DescriptorType::STORAGE_BUFFER_DYNAMIC,
     vk::DescriptorType::INPUT_ATTACHMENT,
+    vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
 ];
 
 /// What one array element of a binding holds.
@@ -56,6 +58,8 @@ pub enum Descriptor {
         layout: vk::ImageLayout,
     },
     Sampler(Sampler),
+    /// A uniform texel buffer.
+    Texels(TexelView),
 }
 
 impl Descriptor {
@@ -212,6 +216,14 @@ fn check(s: &Shared, ty: vk::DescriptorType, d: &Descriptor) -> Checked {
             live(&|| s.registry.is_live(sampler.id()), "sampler");
             parents.push(sampler.id());
         }
+        (Descriptor::Texels(view), vk::DescriptorType::UNIFORM_TEXEL_BUFFER) => {
+            live(
+                &|| s.registry.is_live(view.id()) && s.registry.is_live(view.buffer),
+                "texel view (or its buffer)",
+            );
+            parents.push(view.id());
+            parents.push(view.buffer);
+        }
         (d, ty) => panic!("{d:?} written to a {ty:?} binding"),
     }
     Checked { parents, dynamic }
@@ -306,6 +318,7 @@ impl Device {
                 match info {
                     Info::Buffer(b) => write.buffer_info(std::slice::from_ref(b)),
                     Info::Image(i) => write.image_info(std::slice::from_ref(i)),
+                    Info::Texel(v) => write.texel_buffer_view(std::slice::from_ref(v)),
                 }
             })
             .collect();
@@ -422,6 +435,7 @@ pub(crate) unsafe fn free_set(
 enum Info {
     Buffer(vk::DescriptorBufferInfo),
     Image(vk::DescriptorImageInfo),
+    Texel(vk::BufferView),
 }
 
 fn info(s: &Shared, d: &Descriptor) -> Info {
@@ -453,5 +467,6 @@ fn info(s: &Shared, d: &Descriptor) -> Info {
             image_view: vk::ImageView::null(),
             image_layout: vk::ImageLayout::UNDEFINED,
         }),
+        Descriptor::Texels(view) => Info::Texel(view.raw),
     }
 }

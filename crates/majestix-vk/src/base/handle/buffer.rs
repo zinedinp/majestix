@@ -49,3 +49,26 @@ impl Buffer {
         offset.checked_add(size).is_some_and(|end| end <= self.size)
     }
 }
+
+/// `VkBufferView`: a buffer read as texels (a uniform texel buffer), with
+/// the buffer it views (checked when it is used too).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TexelView {
+    pub(crate) raw: vk::BufferView,
+    pub(crate) id: Id,
+    pub(crate) buffer: Id,
+    pub(crate) format: vk::Format,
+}
+handle!(TexelView);
+
+impl TexelView {
+    #[must_use]
+    pub fn raw(&self) -> vk::BufferView {
+        self.raw
+    }
+
+    #[must_use]
+    pub fn format(&self) -> vk::Format {
+        self.format
+    }
+}

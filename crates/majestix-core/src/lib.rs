@@ -5,6 +5,7 @@
 //! Each backend crate (`majestix-vk`, `majestix-gl`, ...) builds on this one
 //! alone, so a build carries only the backends it uses.
 //!
+//! - [`backend`]: the traits a renderer generic over its backend calls.
 //! - [`desc`]: the API-neutral descriptions (formats, state, bindings,
 //!   barriers as usage transitions).
 //! - [`flags!`]: flag sets.
@@ -19,6 +20,7 @@
 mod flags;
 
 pub mod arena;
+pub mod backend;
 pub mod deps;
 pub mod desc;
 pub mod registry;

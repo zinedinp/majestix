@@ -65,9 +65,12 @@
 //! - [`render`]: passes, pipelines, descriptor sets.
 //! - [`present`]: the swapchain of a surface.
 //! - [`format`](mod@format): what copies need to know about formats.
+//! - [`backend`]: `majestix-core`'s backend traits on these types
+//!   ([`Vulkan`]).
 //!
 //! The types used everywhere are re-exported here.
 
+pub mod backend;
 mod base;
 pub mod command;
 pub mod device;
@@ -78,13 +81,14 @@ pub mod render;
 pub mod sync;
 
 pub use ash;
+pub use backend::{RenderTarget, Texture, Vulkan};
 pub use numerobis;
 
 pub use base::format;
 pub use base::handle::{
     Buffer, DescriptorPool, DescriptorSet, DescriptorSetLayout, Event, Fence, Framebuffer, Handle,
     Id, Image, ImageView, Kind, Pipeline, PipelineCache, PipelineLayout, QueryPool, RenderPass,
-    Sampler, Semaphore, ShaderModule, Simple, Swapchain,
+    Sampler, Semaphore, ShaderModule, Simple, Swapchain, TexelView,
 };
 pub use command::{Commands, InPass, Recorded, Recording};
 pub use device::{Binding, BufferDesc, Device, ImageDesc, Queue, ViewDesc};

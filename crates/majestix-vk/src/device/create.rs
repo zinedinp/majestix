@@ -6,7 +6,7 @@ use numerobis::vulkan::alloc::Tiling;
 use super::{Device, Shared, lock};
 use crate::base::handle::{
     Buffer, DescriptorSetLayout, Handle, Image, ImageView, Kind, Pipeline, PipelineCache,
-    PipelineLayout, QueryPool, Sampler, Semaphore, ShaderModule, Simple, Swapchain,
+    PipelineLayout, QueryPool, Sampler, Semaphore, ShaderModule, Simple, Swapchain, TexelView,
 };
 use crate::base::Dead;
 use crate::error::Result;
@@ -255,6 +255,54 @@ impl Device {
             samples: image.samples,
             range,
             usage: image.usage,
+        })
+    }
+
+    /// `range` bytes of `buffer` from `offset` (`WHOLE_SIZE` for the
+    /// rest) read as texels of `format`.
+    ///
+    /// # Errors
+    ///
+    /// Out of memory.
+    ///
+    /// # Panics
+    ///
+    /// When the buffer is stale, lacks `UNIFORM_TEXEL_BUFFER`, or the range
+    /// runs past it or is unaligned to the device's texel alignment.
+    pub fn create_texel_view(
+        &self,
+        buffer: Buffer,
+        format: vk::Format,
+        offset: u64,
+        range: u64,
+    ) -> Result<TexelView> {
+        let s = &*self.shared;
+        s.check(&buffer);
+        buffer.require(vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER, "view as texels");
+        let len = if range == vk::WHOLE_SIZE {
+            buffer.size.saturating_sub(offset)
+        } else {
+            range
+        };
+        assert!(
+            len > 0 && buffer.contains(offset, len) && offset.is_multiple_of(s.limits.texel_align.max(1)),
+            "texel view {offset}+{len} past a buffer of {} or unaligned to {}",
+            buffer.size,
+            s.limits.texel_align
+        );
+        let info = vk::BufferViewCreateInfo::default()
+            .buffer(buffer.raw)
+            .format(format)
+            .offset(offset)
+            .range(range);
+        // SAFETY: a live buffer of this device, a range inside it.
+        let raw = unsafe { s.raw.create_buffer_view(&info, None)? };
+        let id = s.registry.insert(Kind::BufferView, raw.as_raw(), 0, 0);
+        Ok(TexelView {
+            raw,
+            id,
+            buffer: buffer.id,
+            format,
         })
     }
 
@@ -545,6 +593,7 @@ impl Device {
             raw,
             id,
             bind_point,
+            layout: None,
         }
     }
 

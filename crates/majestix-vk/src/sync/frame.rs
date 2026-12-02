@@ -30,6 +30,8 @@ struct SlotState {
 pub struct Frames {
     shared: Arc<Shared>,
     family: u32,
+    /// What the backend traits' submits go to.
+    pub(crate) queue: Queue,
     slots: Vec<SlotState>,
 }
 
@@ -81,6 +83,7 @@ impl Frames {
         let mut frames = Self {
             shared,
             family: queue.family(),
+            queue: queue.clone(),
             slots: Vec::new(),
         };
         for _ in 0..count {
@@ -223,6 +226,11 @@ impl Frame<'_> {
     #[must_use]
     pub fn slot(&self) -> Slot {
         self.slot
+    }
+
+    /// The queue its ring submits to.
+    pub(crate) fn queue(&self) -> Queue {
+        self.frames.borrow().queue.clone()
     }
 
     /// A primary command buffer to record. One at a time: finish or drop

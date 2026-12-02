@@ -12,7 +12,7 @@
 
 mod compute;
 mod draw;
-mod pass;
+pub(crate) mod pass;
 mod transfer;
 
 use std::cell::RefCell;
@@ -33,8 +33,6 @@ use crate::render::target::Target;
 use crate::sync::frame::Frame;
 use crate::sync::stream::Stream;
 use crate::{Device, Result};
-
-pub use pass::PassDesc;
 
 /// Vertex buffer bindings tracked.
 const MAX_VERTEX_BUFFERS: usize = 16;
@@ -158,8 +156,11 @@ impl Commands<'_> {
             bytes.len()
         );
         let push = &mut self.bound.push;
-        if push.len() < end {
-            push.resize(end, 0);
+        // Whole std140 rows: a block's size rounds up to 16 bytes, and the
+        // range bound has to cover it.
+        let rows = end.next_multiple_of(16);
+        if push.len() < rows {
+            push.resize(rows, 0);
         }
         push[at..end].copy_from_slice(bytes);
         let device = self.device;
@@ -293,13 +294,14 @@ impl Commands<'_> {
                         self.device.check(texture.id, "texture");
                         self.device.check(sampler.id, "sampler");
                         gl.active_texture(glow::TEXTURE0 + unit);
-                        gl.bind_texture(texture.dimension.target(), Some(texture.raw));
+                        gl.bind_texture(crate::handle::target(texture.dimension), Some(texture.raw));
                         gl.bind_sampler(unit, Some(sampler.raw));
                     }
-                    Resource::Texels { texture } => {
-                        self.device.check(texture.id, "texture");
+                    Resource::Texels(view) => {
+                        self.device.check(view.id, "texel view");
+                        self.device.check(view.buffer.id, "buffer");
                         gl.active_texture(glow::TEXTURE0 + unit);
-                        gl.bind_texture(glow::TEXTURE_BUFFER, Some(texture.raw));
+                        gl.bind_texture(glow::TEXTURE_BUFFER, Some(view.raw));
                         gl.bind_sampler(unit, None);
                     }
                     Resource::UniformDynamic { .. } => unreachable!("made static above"),

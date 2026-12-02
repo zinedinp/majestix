@@ -18,6 +18,8 @@ pub enum Error {
     Create(String),
     /// A fence wait failed or the context was lost.
     Lost,
+    /// The host's buffer swap failed: its message.
+    Present(String),
 }
 
 impl fmt::Display for Error {
@@ -29,6 +31,7 @@ impl fmt::Display for Error {
             Self::Incomplete(status) => write!(f, "framebuffer incomplete ({status:#x})"),
             Self::Create(what) => write!(f, "could not create {what}"),
             Self::Lost => f.write_str("the OpenGL context was lost"),
+            Self::Present(why) => write!(f, "could not present: {why}"),
         }
     }
 }

@@ -10,10 +10,19 @@
 //!   that name;
 //! - push constants: a std140 uniform block named [`PUSH_BLOCK`];
 //! - `SPIRV_Cross_BaseInstance`: set to each draw's first instance where
-//!   `gl_BaseInstance` is missing.
+//!   `gl_BaseInstance` is missing. Where this layer emulates base instances
+//!   (no [`Capability::BaseInstance`](numerobis::gl::Capability::BaseInstance)),
+//!   SPIRV-Cross's `GL_ARB_shader_draw_parameters` branch is switched off,
+//!   so the uniform is used even where the driver has the extension;
+//! - specialization constant `N`: the macro `SPIRV_CROSS_CONSTANT_ID_N`,
+//!   defined after `#version` (SPIRV-Cross reads it, with its default where
+//!   undefined).
+
+use std::borrow::Cow;
+use std::fmt::Write as _;
 
 use glow::{HasContext, NativeProgram, NativeUniformLocation};
-use majestix_core::desc::{FlatSlot, LayoutEntry, SlotClass, flatten};
+use majestix_core::desc::{Constant, FlatSlot, LayoutEntry, SlotClass, flatten};
 
 use crate::{Error, Result};
 
@@ -59,7 +68,43 @@ impl Program {
 pub(crate) struct Stage<'a> {
     pub kind: u32,
     pub name: &'static str,
-    pub source: &'a str,
+    pub source: Cow<'a, str>,
+}
+
+/// `source` with SPIRV-Cross's `GL_ARB_shader_draw_parameters` branches
+/// off: draws whose base instance is emulated set the uniform instead.
+pub(crate) fn without_draw_parameters(source: Cow<'_, str>) -> Cow<'_, str> {
+    const BRANCH: &str = "#ifdef GL_ARB_shader_draw_parameters";
+    if source.contains(BRANCH) {
+        Cow::Owned(source.replace(BRANCH, "#if 0 // GL_ARB_shader_draw_parameters: base instance emulated"))
+    } else {
+        source
+    }
+}
+
+/// `source` with `constants` defined as SPIRV-Cross names them, after the
+/// `#version` line (or at the top without one).
+pub(crate) fn specialize<'a>(source: &'a str, constants: &[(u32, Constant)]) -> Cow<'a, str> {
+    if constants.is_empty() {
+        return Cow::Borrowed(source);
+    }
+    let mut defines = String::new();
+    for &(id, value) in constants {
+        let _ = match value {
+            Constant::Bool(b) => writeln!(defines, "#define SPIRV_CROSS_CONSTANT_ID_{id} {b}"),
+            Constant::Int(i) => writeln!(defines, "#define SPIRV_CROSS_CONSTANT_ID_{id} {i}"),
+            Constant::Uint(u) => writeln!(defines, "#define SPIRV_CROSS_CONSTANT_ID_{id} {u}u"),
+            Constant::Float(f) => writeln!(defines, "#define SPIRV_CROSS_CONSTANT_ID_{id} {f:?}"),
+        };
+    }
+    let at = if source.trim_start().starts_with("#version") {
+        source.find('\n').map_or(source.len(), |n| n + 1)
+    } else {
+        0
+    };
+    let (head, tail) = source.split_at(at);
+    let newline = if head.is_empty() || head.ends_with('\n') { "" } else { "\n" };
+    Cow::Owned(format!("{head}{newline}{defines}{tail}"))
 }
 
 /// Compiles and links `stages` and binds `sets` by the naming convention.
@@ -111,7 +156,7 @@ unsafe fn compile(gl: &glow::Context, stage: &Stage<'_>) -> Result<glow::NativeS
     // SAFETY: a fresh shader, deleted on failure.
     unsafe {
         let shader = gl.create_shader(stage.kind).map_err(Error::Create)?;
-        gl.shader_source(shader, stage.source);
+        gl.shader_source(shader, &stage.source);
         gl.compile_shader(shader);
         if gl.get_shader_compile_status(shader) {
             Ok(shader)
@@ -176,5 +221,30 @@ mod tests {
         let units: Vec<u32> = slots.iter().map(Program::unit).collect();
         // The uniform block comes after the push block's binding 0.
         assert_eq!(units, [1, 0]);
+    }
+
+    #[test]
+    fn constants_follow_the_version_line() {
+        let src = "#version 330 core\nvoid main() {}\n";
+        let out = specialize(src, &[(0, Constant::Uint(3)), (2, Constant::Float(1.0))]);
+        assert_eq!(
+            out,
+            "#version 330 core\n\
+             #define SPIRV_CROSS_CONSTANT_ID_0 3u\n\
+             #define SPIRV_CROSS_CONSTANT_ID_2 1.0\n\
+             void main() {}\n"
+        );
+        assert!(matches!(specialize(src, &[]), Cow::Borrowed(_)));
+        let bare = specialize("void main() {}", &[(1, Constant::Bool(true))]);
+        assert!(bare.starts_with("#define SPIRV_CROSS_CONSTANT_ID_1 true\n"));
+    }
+
+    #[test]
+    fn emulated_base_instances_skip_draw_parameters() {
+        let src = "#ifdef GL_ARB_shader_draw_parameters\nX\n#endif\n";
+        let out = without_draw_parameters(Cow::Borrowed(src));
+        assert!(out.starts_with("#if 0"));
+        let plain = without_draw_parameters(Cow::Borrowed("void main() {}"));
+        assert!(matches!(plain, Cow::Borrowed(_)));
     }
 }

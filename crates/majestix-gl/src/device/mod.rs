@@ -19,7 +19,7 @@ use glow::HasContext;
 use majestix_core::{Id, Registry};
 use numerobis::gl::{Api, Capability, GlVersion, Identity, Limits, Offer, Plan, VersionInfo};
 
-use crate::handle::{Buffer, Kind, Pipeline, Sampler, Texture};
+use crate::handle::{Buffer, Kind, Pipeline, Sampler, TexelView, Texture};
 use crate::render::pipeline::PipelineData;
 use crate::render::target::Target;
 use crate::{Error, Result};
@@ -53,7 +53,7 @@ macro_rules! handle {
         }
     )*};
 }
-handle!(Buffer, Texture, Sampler, Pipeline, Target);
+handle!(Buffer, Texture, TexelView, Sampler, Pipeline, Target);
 
 static NEXT_DEVICE: AtomicU32 = AtomicU32::new(1);
 

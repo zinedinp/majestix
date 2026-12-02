@@ -181,6 +181,15 @@ impl<T: Pod> Mapped<T> {
     }
 
     /// The index of `slot`'s range.
+    /// Slot `index` of a ring of `count` on its device.
+    pub(crate) fn slot_of(&self, index: u32, count: u32) -> Slot {
+        Slot {
+            device: self.device.shared.id,
+            index,
+            count,
+        }
+    }
+
     fn range_of(&self, slot: Slot) -> u64 {
         assert!(
             slot.device == self.device.shared.id && slot.count == self.count,

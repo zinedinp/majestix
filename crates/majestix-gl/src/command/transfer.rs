@@ -109,6 +109,35 @@ impl Recording<'_> {
             gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
         }
     }
+    /// Reads `region` (one layer) of `src` into `dst` at `offset`,
+    /// tightly packed.
+    ///
+    /// # Panics
+    ///
+    /// When a handle is stale or lacks its copy usage, the region lies
+    /// outside the texture, the bytes run past the buffer, or `src` is a
+    /// depth texture.
+    pub fn copy_texture_to_buffer(&mut self, src: Texture, region: Region, dst: Buffer, offset: u64) {
+        let device = self.0.device;
+        device.check(src.id, "texture");
+        device.check(dst.id, "buffer");
+        assert!(src.usage.contains(TextureUsage::COPY_SRC), "copy from a texture without COPY_SRC");
+        dst.require(BufferUsage::COPY_DST, "copy to");
+        assert!(!src.format.is_depth(), "depth textures aren't read back");
+        assert!(region.extent.depth == 1, "one layer at a time");
+        texture::check_region(src, region);
+        dst.check_range(offset, texture::texel_bytes(src.format, region.extent), "copy to");
+        let gl = device.gl();
+        let at = u32::try_from(offset).expect("offsets fit u32");
+        // SAFETY: live objects, the ranges checked; the pack buffer is
+        // bound for the read alone.
+        unsafe {
+            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(dst.raw));
+            texture::read_pixels(gl, src, region, glow::PixelPackData::BufferOffset(at));
+            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
+        }
+    }
+
 
     /// Fills mips 1.. of `texture` from mip 0, filtered.
     ///
@@ -118,7 +147,7 @@ impl Recording<'_> {
     pub fn generate_mips(&mut self, texture: Texture) {
         self.0.device.check(texture.id, "texture");
         let gl = self.0.device.gl();
-        let target = texture.dimension.target();
+        let target = crate::handle::target(texture.dimension);
         // SAFETY: a live texture.
         unsafe {
             gl.bind_texture(target, Some(texture.raw));

@@ -143,3 +143,59 @@ pub struct Rect {
     pub width: u32,
     pub height: u32,
 }
+
+/// A buffer to make.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BufferDesc {
+    pub size: u64,
+    pub usage: BufferUsage,
+    pub memory: Memory,
+}
+
+impl BufferDesc {
+    /// `size` bytes in device memory.
+    #[must_use]
+    pub const fn new(size: u64, usage: BufferUsage) -> Self {
+        Self {
+            size,
+            usage,
+            memory: Memory::Device,
+        }
+    }
+}
+
+/// Whether a texture is one image, an array of them, a volume or a cube.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Dimension {
+    D2,
+    D2Array,
+    D3,
+    Cube,
+}
+
+/// A texture to make.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TextureDesc {
+    pub format: super::Format,
+    pub extent: Extent,
+    pub mips: u32,
+    /// Array layers (6 for a cube).
+    pub layers: u32,
+    pub dimension: Dimension,
+    pub usage: TextureUsage,
+}
+
+impl TextureDesc {
+    /// A 2D texture with one level.
+    #[must_use]
+    pub const fn d2(format: super::Format, width: u32, height: u32, usage: TextureUsage) -> Self {
+        Self {
+            format,
+            extent: Extent::new(width, height),
+            mips: 1,
+            layers: 1,
+            dimension: Dimension::D2,
+            usage,
+        }
+    }
+}

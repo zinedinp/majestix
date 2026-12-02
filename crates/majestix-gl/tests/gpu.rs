@@ -2,31 +2,17 @@
 //! core context, every case on each. Without a GL driver the run says so
 //! and passes.
 
-use std::ffi::CString;
-use std::num::NonZeroU32;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use glutin::config::ConfigTemplateBuilder;
-use glutin::context::{ContextApi, ContextAttributesBuilder, GlProfile, Version};
-use glutin::display::{Display, GetGlDisplay};
-use glutin::prelude::*;
-use glutin::surface::{Surface, SurfaceAttributesBuilder, WindowSurface};
-use glutin_winit::DisplayBuilder;
 use majestix_gl::desc::{
-    Access, BindingKind, BufferCopy, BufferUsage, Cull, Format, FrontFace, IndexType,
-    LayoutEntry, Load, Memory, Rate, Region, SamplerDesc, Store, TextureUsage, Transition,
-    VertexAttribute, VertexBinding,
+    Access, BindingKind, BufferCopy, BufferDesc, BufferUsage, Cull, Format, FrontFace,
+    IndexType, LayoutEntry, Load, Memory, PassDesc, Rate, Region, SamplerDesc, Store,
+    TextureDesc, TextureUsage, Transition, VertexAttribute, VertexBinding,
 };
 use majestix_gl::numerobis::gl::Capability;
 use majestix_gl::{
-    BindSet, BufferDesc, Compute, Device, Frames, Graphics, Mapped, PassDesc, Resource, Target,
-    Texture, TextureDesc,
+    Compute, Device, Frames, Graphics, Mapped, Resource, Shader, Target, Texture, View,
 };
-use raw_window_handle::HasWindowHandle;
-use winit::application::ApplicationHandler;
-use winit::event::WindowEvent;
-use winit::event_loop::{ActiveEventLoop, EventLoop};
-use winit::window::{Window, WindowId};
 
 const SIZE: u32 = 8;
 
@@ -79,129 +65,38 @@ layout(std430) buffer _s0_b0 { uint data[]; };
 void main() { data[gl_GlobalInvocationID.x] = gl_GlobalInvocationID.x * 2u; }";
 
 /// A case's name and body.
+mod common;
+
 type Case = (&'static str, fn(&Device));
 
-struct Harness {
-    version: (u8, u8),
-    /// Only the floor's capabilities, whatever the driver offers.
-    floor: bool,
-    failed: u32,
-    ran: u32,
-}
+const CASES: [Case; 9] = [
+    ("rows lie as in Vulkan", rows_lie_as_in_vulkan),
+    ("winding follows Vulkan", winding_follows_vulkan),
+    ("sets bind by name", sets_bind_by_name),
+    ("instances and vertex offsets", instances_and_vertex_offsets),
+    ("mapped rings per frame", mapped_rings_per_frame),
+    ("copies and fills", copies_and_fills),
+    ("compute writes storage", compute_writes_storage),
+    ("indirect draws", indirect_draws),
+    ("stale handles panic", stale_handles_panic),
+];
 
 fn main() {
-    let event_loop = EventLoop::new().expect("an event loop");
-    let mut app = App {
-        harnesses: vec![
-            Harness { version: (4, 6), floor: false, failed: 0, ran: 0 },
-            Harness { version: (3, 3), floor: false, failed: 0, ran: 0 },
-            Harness { version: (3, 3), floor: true, failed: 0, ran: 0 },
-        ],
-        done: false,
-    };
-    event_loop.run_app(&mut app).expect("the event loop");
-    let failed: u32 = app.harnesses.iter().map(|h| h.failed).sum();
-    let ran: u32 = app.harnesses.iter().map(|h| h.ran).sum();
+    let (mut ran, mut failed) = (0u32, 0u32);
+    common::on_contexts(&common::ALL, |device, name| {
+        println!("\n== {name} ==");
+        for (case, run) in CASES {
+            ran += 1;
+            let ok = catch_unwind(AssertUnwindSafe(|| run(device))).is_ok();
+            println!("  {} {case}", if ok { "ok  " } else { "FAIL" });
+            if !ok {
+                failed += 1;
+            }
+        }
+    });
     println!("\n{ran} cases, {failed} failed");
     if failed > 0 {
         std::process::exit(1);
-    }
-}
-
-struct App {
-    harnesses: Vec<Harness>,
-    done: bool,
-}
-
-impl ApplicationHandler for App {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.done {
-            return;
-        }
-        self.done = true;
-        let attrs = Window::default_attributes().with_visible(false);
-        let built = DisplayBuilder::new()
-            .with_window_attributes(Some(attrs))
-            .build(event_loop, ConfigTemplateBuilder::new(), |mut c| c.next().expect("a config"));
-        let Ok((Some(window), config)) = built else {
-            println!("no GL display or window here: skipped");
-            event_loop.exit();
-            return;
-        };
-        let display = config.display();
-        let raw = window.window_handle().expect("a window handle").as_raw();
-        let size = window.inner_size();
-        let surface_attrs = SurfaceAttributesBuilder::<WindowSurface>::new().build(
-            raw,
-            NonZeroU32::new(size.width.max(1)).expect("nonzero"),
-            NonZeroU32::new(size.height.max(1)).expect("nonzero"),
-        );
-        // SAFETY: the window outlives the surface.
-        let surface = unsafe { display.create_window_surface(&config, &surface_attrs) }
-            .expect("a window surface");
-        for h in &mut self.harnesses {
-            let (major, minor) = h.version;
-            let ctx_attrs = ContextAttributesBuilder::new()
-                .with_profile(GlProfile::Core)
-                .with_context_api(ContextApi::OpenGl(Some(Version::new(major, minor))))
-                .build(Some(raw));
-            // SAFETY: a context for this display's config.
-            let Ok(context) = (unsafe { display.create_context(&config, &ctx_attrs) }) else {
-                println!("GL {major}.{minor} core: no context, skipped");
-                continue;
-            };
-            let current = context.make_current(&surface).expect("current");
-            run(h, &display, &surface);
-            drop(current);
-        }
-        drop(window);
-        event_loop.exit();
-    }
-
-    fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
-}
-
-fn run(h: &mut Harness, display: &Display, _surface: &Surface<WindowSurface>) {
-    // SAFETY: the context was just made current on this thread and stays
-    // so until the device drops at the end of this function.
-    let only = if h.floor { &[][..] } else { Capability::ALL };
-    let device = unsafe {
-        Device::with_capabilities(
-            |name| {
-                let name = CString::from(name);
-                display.get_proc_address(&name)
-            },
-            only,
-        )
-    };
-    let device = match device {
-        Ok(d) => d,
-        Err(e) => {
-            println!("GL {}.{}: {e}", h.version.0, h.version.1);
-            return;
-        }
-    };
-    let floor = if h.floor { ", floor only" } else { "" };
-    let plan = device.plan();
-    println!("\n== {}{floor}: {} ==", plan.offer.info.version, plan.offer.identity.vendor.name().unwrap_or("?"));
-    let cases: [Case; 9] = [
-        ("rows lie as in Vulkan", rows_lie_as_in_vulkan),
-        ("winding follows Vulkan", winding_follows_vulkan),
-        ("sets bind by name", sets_bind_by_name),
-        ("instances and vertex offsets", instances_and_vertex_offsets),
-        ("mapped rings per frame", mapped_rings_per_frame),
-        ("copies and fills", copies_and_fills),
-        ("compute writes storage", compute_writes_storage),
-        ("indirect draws", indirect_draws),
-        ("stale handles panic", stale_handles_panic),
-    ];
-    for (name, case) in cases {
-        h.ran += 1;
-        let ok = catch_unwind(AssertUnwindSafe(|| case(&device))).is_ok();
-        println!("  {} {name}", if ok { "ok  " } else { "FAIL" });
-        if !ok {
-            h.failed += 1;
-        }
     }
 }
 
@@ -214,7 +109,7 @@ fn color_target(device: &Device) -> (Texture, Target) {
             TextureUsage::COLOR_TARGET | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
         ))
         .expect("a texture");
-    let target = device.create_target(&[texture.into()], None).expect("a target");
+    let target = device.create_target(&[View::whole(texture)], None).expect("a target");
     (texture, target)
 }
 
@@ -265,7 +160,7 @@ fn rows_lie_as_in_vulkan(device: &Device) {
             vertex_bindings: &binding,
             vertex_attributes: &attribute,
             colors: &colors,
-            ..Graphics::new(POS_VS, Some(FLAT_FS))
+            ..Graphics::new(Shader::new(POS_VS), Some(Shader::new(FLAT_FS)))
         })
         .expect("a pipeline");
     frame_pass(device, &target, |pass| {
@@ -298,7 +193,7 @@ fn winding_follows_vulkan(device: &Device) {
                 colors: &colors,
                 cull: Cull::Back,
                 front_face: front,
-                ..Graphics::new(POS_VS, Some(FLAT_FS))
+                ..Graphics::new(Shader::new(POS_VS), Some(Shader::new(FLAT_FS)))
             })
             .expect("a pipeline");
         frame_pass(device, &target, |pass| {
@@ -346,10 +241,10 @@ fn sets_bind_by_name(device: &Device) {
         .create_graphics_pipeline(&Graphics {
             sets: &[&layout],
             colors: &colors,
-            ..Graphics::new(FLAT_VS, Some(SAMPLE_FS))
+            ..Graphics::new(Shader::new(FLAT_VS), Some(Shader::new(SAMPLE_FS)))
         })
         .expect("a pipeline");
-    let set = BindSet::new(&[
+    let set = device.create_bind_set(&layout, &[
         (0, Resource::Sampled { texture: source, sampler }),
         (1, Resource::Uniform { buffer: uniform, offset: 0, size: 16 }),
     ]);
@@ -398,7 +293,7 @@ fn instances_and_vertex_offsets(device: &Device) {
             vertex_bindings: &bindings,
             vertex_attributes: &attributes,
             colors: &colors,
-            ..Graphics::new(INSTANCE_VS, Some(INSTANCE_FS))
+            ..Graphics::new(Shader::new(INSTANCE_VS), Some(Shader::new(INSTANCE_FS)))
         })
         .expect("a pipeline");
     frame_pass(device, &target, |pass| {
@@ -491,9 +386,9 @@ fn compute_writes_storage(device: &Device) {
         .expect("a buffer");
     let layout = [LayoutEntry { binding: 0, kind: BindingKind::Storage }];
     let pipeline = device
-        .create_compute_pipeline(&Compute { source: FILL_CS, sets: &[&layout] })
+        .create_compute_pipeline(&Compute { shader: Shader::new(FILL_CS), sets: &[&layout], push: 0 })
         .expect("a pipeline");
-    let set = BindSet::new(&[(0, Resource::Storage { buffer, offset: 0, size: 256 * 4 })]);
+    let set = device.create_bind_set(&layout, &[(0, Resource::Storage { buffer, offset: 0, size: 256 * 4 })]);
     let mut frames = Frames::new(device, 1);
     let frame = frames.begin().expect("a frame");
     let mut rec = frame.record();
@@ -537,7 +432,7 @@ fn indirect_draws(device: &Device) {
             vertex_bindings: &binding,
             vertex_attributes: &attribute,
             colors: &colors,
-            ..Graphics::new(POS_VS, Some(FLAT_FS))
+            ..Graphics::new(Shader::new(POS_VS), Some(Shader::new(FLAT_FS)))
         })
         .expect("a pipeline");
     frame_pass(device, &target, |pass| {

@@ -21,3 +21,11 @@ pub enum Store {
     /// Not needed after the pass (depth of the last pass).
     DontCare,
 }
+
+/// What a pass does with its attachments.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PassDesc<'a> {
+    /// Per colour attachment, in order.
+    pub colors: &'a [(Load, Store)],
+    pub depth: Option<(Load, Store)>,
+}

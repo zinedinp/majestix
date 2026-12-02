@@ -1,7 +1,8 @@
 //! Mapped rings: a buffer with one region per frame slot that the CPU
-//! writes every frame. Persistently mapped where buffer storage is granted
-//! (the frame writes straight into it, from any code holding the slice);
-//! otherwise a CPU copy uploaded when the write ends.
+//! writes every frame, or reads back what the GPU wrote. Persistently
+//! mapped where buffer storage is granted (the frame reaches it straight,
+//! from any code holding the slice); otherwise a CPU copy, uploaded when
+//! the write ends or downloaded when the read begins.
 
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
@@ -32,6 +33,8 @@ pub struct Mapped<T: Pod> {
     mapping: Option<NonNull<u8>>,
     /// The CPU copy where nothing is mapped.
     shadow: Vec<T>,
+    /// Written by the GPU, read by the CPU.
+    readback: bool,
     _t: PhantomData<T>,
 }
 
@@ -46,6 +49,24 @@ impl<T: Pod> Mapped<T> {
     ///
     /// For `len` zero, an alignment of `T` above 64, or past 2 GiB.
     pub fn new(device: &Device, frames: &Frames, len: usize, usage: BufferUsage) -> Result<Self> {
+        Self::make(device, frames, len, usage, false)
+    }
+
+    /// A ring of `len` elements per slot of `frames` that the GPU writes
+    /// and [`read`](Self::read) reads back.
+    ///
+    /// # Errors
+    ///
+    /// As [`new`](Self::new).
+    ///
+    /// # Panics
+    ///
+    /// As [`new`](Self::new).
+    pub fn readback(device: &Device, frames: &Frames, len: usize, usage: BufferUsage) -> Result<Self> {
+        Self::make(device, frames, len, usage, true)
+    }
+
+    fn make(device: &Device, frames: &Frames, len: usize, usage: BufferUsage, readback: bool) -> Result<Self> {
         assert!(len > 0, "an empty mapped ring");
         assert!(align_of::<T>() <= 64, "mapped elements align to at most 64");
         let stride = (size_of::<T>() as u64 * len as u64).next_multiple_of(ALIGN);
@@ -58,12 +79,14 @@ impl<T: Pod> Mapped<T> {
             let raw = gl.create_buffer().map_err(Error::Create)?;
             gl.bind_buffer(glow::COPY_WRITE_BUFFER, Some(raw));
             let mapped = if persistent {
-                let flags = glow::MAP_WRITE_BIT | glow::MAP_PERSISTENT_BIT | glow::MAP_COHERENT_BIT;
+                let access = if readback { glow::MAP_READ_BIT } else { glow::MAP_WRITE_BIT };
+                let flags = access | glow::MAP_PERSISTENT_BIT | glow::MAP_COHERENT_BIT;
                 gl.buffer_storage(glow::COPY_WRITE_BUFFER, int(size), None, flags);
                 let p = gl.map_buffer_range(glow::COPY_WRITE_BUFFER, 0, int(size), flags);
                 Some(NonNull::new(p).ok_or_else(|| Error::Create("a persistent mapping".into()))?)
             } else {
-                gl.buffer_data_size(glow::COPY_WRITE_BUFFER, int(size), glow::DYNAMIC_DRAW);
+                let hint = if readback { glow::STREAM_READ } else { glow::DYNAMIC_DRAW };
+                gl.buffer_data_size(glow::COPY_WRITE_BUFFER, int(size), hint);
                 None
             };
             gl.bind_buffer(glow::COPY_WRITE_BUFFER, None);
@@ -82,6 +105,7 @@ impl<T: Pod> Mapped<T> {
             slots,
             mapping: mapped,
             shadow: if mapped.is_none() { vec![zeroed(); len] } else { Vec::new() },
+            readback,
             _t: PhantomData,
         })
     }
@@ -92,12 +116,44 @@ impl<T: Pod> Mapped<T> {
     ///
     /// # Panics
     ///
-    /// For a frame of another ring size.
+    /// For a frame of another ring size, or a readback ring.
     pub fn write<'f>(&'f mut self, frame: &Frame<'_>) -> Write<'f, T> {
+        assert!(!self.readback, "writing a readback ring");
+        let offset = self.slot_offset(frame);
+        let upload = self.mapping.is_none().then(|| (self.device.clone(), self.buffer, offset));
+        Write {
+            slice: self.slice(offset),
+            upload,
+        }
+    }
+
+    /// What the GPU wrote into the frame's region in the slot's previous
+    /// frame, which has finished.
+    ///
+    /// # Panics
+    ///
+    /// For a frame of another ring size, or a ring not made for reading.
+    pub fn read<'f>(&'f mut self, frame: &Frame<'_>) -> &'f [T] {
+        assert!(self.readback, "reading a ring not made by `readback`");
+        let offset = self.slot_offset(frame);
+        if self.mapping.is_none() {
+            let bytes = size_of_val(self.shadow.as_slice());
+            // SAFETY: the shadow's own bytes; `Pod` takes any bit pattern.
+            let out = unsafe { std::slice::from_raw_parts_mut(self.shadow.as_mut_ptr().cast::<u8>(), bytes) };
+            self.device.read_buffer(self.buffer, offset, out);
+        }
+        self.slice(offset)
+    }
+
+    fn slot_offset(&self, frame: &Frame<'_>) -> u64 {
         let slot = frame.slot();
-        assert_eq!(slot.count(), self.slots, "a frame of another ring size");
-        let offset = self.offset(slot);
-        let slice = match self.mapping {
+        assert_eq!(slot.count, self.slots, "a frame of another ring size");
+        self.offset(slot)
+    }
+
+    /// The region at `offset`: the mapping's, or the CPU copy.
+    fn slice(&mut self, offset: u64) -> &mut [T] {
+        match self.mapping {
             // SAFETY: the slot's region of a live persistent mapping;
             // aligned (`ALIGN` past a mapping aligned to at least 64), and
             // the slot's previous frame has finished.
@@ -108,10 +164,6 @@ impl<T: Pod> Mapped<T> {
                 )
             },
             None => &mut self.shadow,
-        };
-        Write {
-            slice,
-            upload: self.mapping.is_none().then(|| (self.device.clone(), self.buffer, offset)),
         }
     }
 
@@ -123,7 +175,7 @@ impl<T: Pod> Mapped<T> {
     /// Where `slot`'s region starts in the buffer.
     #[must_use]
     pub fn offset(&self, slot: Slot) -> u64 {
-        self.stride * u64::from(slot.index())
+        self.stride * u64::from(slot.index)
     }
 
     #[must_use]

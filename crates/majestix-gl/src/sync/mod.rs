@@ -2,11 +2,14 @@
 //!
 //! - [`frame`]: fences per slot, frame epochs.
 //! - [`mapped`]: rings the CPU writes every frame.
+//! - [`staging`]: upload space per slot.
 //! - `stream`: push constant data per slot.
 
 pub mod frame;
 pub mod mapped;
+pub mod staging;
 pub(crate) mod stream;
 
 pub use frame::{Frame, Frames, Slot};
 pub use mapped::{Mapped, Write};
+pub use staging::Staging;

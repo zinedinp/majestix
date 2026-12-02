@@ -8,21 +8,25 @@
 //! - [`binding`]: set layouts, and their flat slots for GL and D3D11.
 //! - [`access`]: barriers as usage transitions.
 //! - [`pass`]: attachment load and store.
+//! - [`shader`]: specialization constants.
 
 pub mod access;
 pub mod binding;
 pub mod format;
 pub mod pass;
 pub mod resource;
+pub mod shader;
 pub mod state;
 
 pub use access::{Access, Transition};
 pub use binding::{BindingKind, FlatSlot, LayoutEntry, SlotClass, flatten};
 pub use format::{Class, Format};
-pub use pass::{Load, Store};
+pub use pass::{Load, PassDesc, Store};
 pub use resource::{
-    BufferCopy, BufferUsage, Extent, Memory, Rect, Region, TextureUsage, Viewport,
+    BufferCopy, BufferDesc, BufferUsage, Dimension, Extent, Memory, Rect, Region, TextureDesc,
+    TextureUsage, Viewport,
 };
+pub use shader::Constant;
 pub use state::{
     AddressMode, Blend, BlendComponent, BlendOp, ColorMask, ColorTarget, Compare, Cull,
     DepthBias, DepthTest, Factor, Filter, FrontFace, IndexType, Rate, SamplerDesc, Topology,
