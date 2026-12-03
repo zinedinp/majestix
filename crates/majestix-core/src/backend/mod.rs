@@ -38,12 +38,14 @@ use numerobis::elem::Pod;
 
 use crate::desc::{BufferUsage, Extent, Format, TextureUsage};
 
+pub mod arena;
 pub mod command;
 pub mod desc;
 pub mod device;
 pub mod frame;
 pub mod present;
 
+pub use arena::Arena;
 pub use command::{Commands, InPass, Recording};
 pub use desc::{Barrier, Compute, Graphics, Resource, Shader, View};
 pub use device::Device;
@@ -114,6 +116,7 @@ pub trait Backend: Copy + Eq + Hash + Debug + Send + Sync + 'static {
     type Recorded;
     type Mapped<T: Pod>: Mapped<T, Self>;
     type Staging: Staging<Self>;
+    type Arena<T: Pod>: Arena<T, Self>;
     type Presenter: Presenter<Self>;
     type Acquired: Acquired<Self>;
 }

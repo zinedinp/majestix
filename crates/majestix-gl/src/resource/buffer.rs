@@ -25,7 +25,9 @@ impl Device {
         let raw = unsafe {
             let raw = self.gl().create_buffer().map_err(Error::Create)?;
             self.gl().bind_buffer(glow::COPY_WRITE_BUFFER, Some(raw));
-            if self.has(Capability::BufferStorage) && desc.memory == Memory::Device {
+            if self.has(Capability::BufferStorage)
+                && matches!(desc.memory, Memory::Device | Memory::DeviceMapped)
+            {
                 self.gl().buffer_storage(
                     glow::COPY_WRITE_BUFFER,
                     size,
@@ -34,7 +36,7 @@ impl Device {
                 );
             } else {
                 let hint = match desc.memory {
-                    Memory::Device => glow::STATIC_DRAW,
+                    Memory::Device | Memory::DeviceMapped => glow::STATIC_DRAW,
                     Memory::Upload => glow::DYNAMIC_DRAW,
                     Memory::Readback => glow::STREAM_READ,
                 };

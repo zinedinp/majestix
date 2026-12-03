@@ -15,7 +15,7 @@ use crate::error::Result;
 use crate::render::{self, Attachment, Descriptor, Pass, Shader, Write};
 
 /// The stages every layout made here serves.
-pub(crate) const STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
+pub const STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
     vk::ShaderStageFlags::VERTEX.as_raw()
         | vk::ShaderStageFlags::FRAGMENT.as_raw()
         | vk::ShaderStageFlags::COMPUTE.as_raw(),
@@ -34,12 +34,27 @@ fn bits(constants: &[(u32, Constant)]) -> Vec<(u32, u32)> {
 }
 
 impl Device {
-    /// The set layout of `entries`, made once.
+    /// The cache pipelines made through the backend traits are built with;
+    /// `None` for none. The host keeps it live and saves its data.
+    pub fn set_pipeline_cache(&self, cache: Option<crate::PipelineCache>) {
+        *lock(&self.shared.neutral.pipeline_cache) = cache;
+    }
+
+    /// What [`set_pipeline_cache`](Self::set_pipeline_cache) set, for
+    /// pipelines made by hand.
+    #[must_use]
+    pub fn pipeline_cache(&self) -> Option<crate::PipelineCache> {
+        *lock(&self.shared.neutral.pipeline_cache)
+    }
+
+    /// The set layout of `entries`, made once: what sets from
+    /// `create_bind_set` are made with, so a pipeline layout made by hand
+    /// from it binds them.
     ///
     /// # Errors
     ///
     /// Out of memory.
-    pub(crate) fn set_layout(&self, entries: &[LayoutEntry]) -> Result<DescriptorSetLayout> {
+    pub fn set_layout(&self, entries: &[LayoutEntry]) -> Result<DescriptorSetLayout> {
         let key = sorted(entries);
         let mut cache = lock(&self.shared.neutral.set_layouts);
         if let Some(&layout) = cache.get(&key) {
@@ -147,7 +162,8 @@ impl Device {
                     fragment.map(|f| Shader::new(f, MAIN).with_constants(&fragment_constants)),
                 )
             };
-            self.create_graphics_pipeline(&pass, &info)
+            let cache = *lock(&self.shared.neutral.pipeline_cache);
+            self.create_graphics_pipeline(&pass, &render::Graphics { cache, ..info })
         });
         self.retire(vertex);
         if let Some(f) = fragment {
@@ -160,10 +176,11 @@ impl Device {
         let layout = self.pipeline_layout(desc.sets, desc.push)?;
         let module = self.create_shader(desc.shader.code)?;
         let constants = bits(desc.shader.constants);
+        let cache = *lock(&self.shared.neutral.pipeline_cache);
         let result = self.create_compute_pipeline(
             layout,
             Shader::new(module, MAIN).with_constants(&constants),
-            None,
+            cache,
         );
         self.retire(module);
         result
@@ -190,7 +207,7 @@ impl Device {
                         offset: 0,
                         range: size,
                     },
-                    Resource::Sampled { texture, sampler } => Descriptor::sampled(texture.view, sampler),
+                    Resource::Sampled { texture, sampler } => Descriptor::sampled(texture.whole_view(), sampler),
                     Resource::Texels(view) => Descriptor::Texels(view),
                     Resource::Image { texture, mip } => Descriptor::Image {
                         view: self.subview(texture, mip, None)?,

@@ -5,7 +5,7 @@
 //! Pushes go in with `glBufferSubData`: the slot's previous frame has
 //! finished, so the driver doesn't wait.
 
-use majestix_core::desc::{BufferDesc, BufferUsage, Memory};
+use majestix_core::desc::{BufferDesc, BufferUsage, Memory, Priority};
 
 use super::frame::{Frame, Frames};
 use crate::handle::Buffer;
@@ -74,6 +74,7 @@ impl Staging {
                 size: len as u64,
                 usage: BufferUsage::COPY_SRC,
                 memory: Memory::Upload,
+                priority: Priority::Normal,
             })?;
             if let Some(old) = self.slots[i].replace(buffer) {
                 self.device.retire(old);

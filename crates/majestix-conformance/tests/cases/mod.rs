@@ -6,13 +6,13 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use majestix_core::backend::{
-    Backend, Barrier, Commands, Compute, Device, Features, Frame, Frames, Graphics, InPass,
+    Arena, Backend, Barrier, Commands, Compute, Device, Features, Frame, Frames, Graphics, InPass,
     Mapped, Recording, Resource, Shader, Slot, Staging, View,
 };
 use majestix_core::desc::{
     Access, BindingKind, BufferCopy, BufferDesc, BufferUsage, ColorTarget, Compare, DepthTest,
-    Extent, Format, IndexType, LayoutEntry, Load, PassDesc, Rate, Region, SamplerDesc, Store,
-    TextureDesc, TextureUsage, VertexAttribute, VertexBinding,
+    Extent, Filter, Format, IndexType, LayoutEntry, Load, Memory, PassDesc, Priority, Rate, Region,
+    SamplerDesc, Store, TextureDesc, TextureUsage, VertexAttribute, VertexBinding,
 };
 use numerobis::elem::{Pod, as_bytes};
 
@@ -49,13 +49,16 @@ fn shader<B: Shaders>(name: Name) -> Shader<'static, B> {
 /// A case: `false` when the device lacks what it needs.
 type Case<B> = (&'static str, fn(&<B as Backend>::Device, &mut <B as Backend>::Frames) -> bool);
 
-fn cases<B: Shaders>() -> [Case<B>; 5] {
+fn cases<B: Shaders>() -> [Case<B>; 8] {
     [
         ("rows and push constants", rows_and_push_constants::<B>),
         ("textures through sets", textures_through_sets::<B>),
         ("instances and mapped vertices", instances_and_mapped_vertices::<B>),
         ("depth", depth::<B>),
+        ("depth clears in a pass", depth_clears_in_a_pass::<B>),
+        ("copies and blits", copies_and_blits::<B>),
         ("compute fills storage", compute_fills_storage::<B>),
+        ("arena ranges", arena_ranges::<B>),
     ]
 }
 
@@ -212,7 +215,9 @@ fn textures_through_sets<B: Shaders>(device: &B::Device, frames: &mut B::Frames)
             staging.prepare(frame, texels.len()).expect("staging room");
             let (from, at) = staging.push(frame, &texels, 4).expect("staged");
             rec.barrier(&[Barrier::texture(source, Access::NONE, Access::COPY_WRITE)]);
-            rec.copy_buffer_to_texture(from, at, source, Region::whole(Extent::new(2, 2)));
+            // Both rows in one call.
+            let row = |y| Region { y, ..Region::whole(Extent::new(2, 1)) };
+            rec.copy_buffer_to_texture_regions(from, source, &[(at, row(0)), (at + 8, row(1))]);
             rec.barrier(&[Barrier::texture(source, Access::COPY_WRITE, Access::SAMPLED_READ)]);
             rec.update_buffer(tint, 0, &yellow);
             rec.barrier(&[
@@ -223,7 +228,7 @@ fn textures_through_sets<B: Shaders>(device: &B::Device, frames: &mut B::Frames)
                 let clear = (Load::DontCare, Store::Keep);
                 let mut pass = rec.begin_pass(&target, &PassDesc { colors: &[clear], depth: None });
                 pass.bind_pipeline(pipeline);
-                pass.bind_set(0, &set, &[]);
+                pass.bind_sets(0, &[&set]);
                 pass.draw(3, 1, 0, 0);
             }
             copy_out::<B>(rec, target_texture, out);
@@ -243,10 +248,12 @@ fn textures_through_sets<B: Shaders>(device: &B::Device, frames: &mut B::Frames)
         }
     }
     device.retire_pipeline(pipeline);
-    device.retire_bind_set(set);
+    assert!(device.is_live_set(&set) && device.is_live_texture(source), "live until retired");
+    device.retire_texture(source);
+    assert!(!device.is_live_texture(source), "a retired texture");
+    assert!(!device.is_live_set(&set), "a set goes with what it names");
     device.retire_buffer(tint);
     device.retire_sampler(sampler);
-    device.retire_texture(source);
     device.retire_target(target);
     device.retire_texture(target_texture);
     true
@@ -384,6 +391,120 @@ fn depth<B: Shaders>(device: &B::Device, frames: &mut B::Frames) -> bool {
     true
 }
 
+/// A near green quad over everything, the depth cleared, then a far red
+/// one on the left: it lands, as nothing is nearer any more.
+fn depth_clears_in_a_pass<B: Shaders>(device: &B::Device, frames: &mut B::Frames) -> bool {
+    let Some(format) = [Format::D32Sfloat, Format::D24UnormS8Uint, Format::D16Unorm]
+        .into_iter()
+        .find(|&f| device.supports(f, TextureUsage::DEPTH_TARGET))
+    else {
+        return false;
+    };
+    let depth_texture = device
+        .create_texture(&TextureDesc::d2(format, SIZE, SIZE, TextureUsage::DEPTH_TARGET))
+        .expect("a depth texture");
+    let (texture, target) = color_target::<B>(device, Some(depth_texture));
+    let pipeline = quad_pipeline::<B>(device, Some(format));
+    let mut readback = device
+        .create_readback::<[u8; 4]>(frames, TEXELS, BufferUsage::COPY_DST)
+        .expect("a readback ring");
+    let out = (readback.buffer(), readback.offset(SLOT));
+    let read = run_frame::<B, _>(
+        frames,
+        |_, rec| {
+            rec.barrier(&[
+                Barrier::texture(texture, Access::NONE, Access::COLOR_WRITE),
+                Barrier::discard(depth_texture, Access::DEPTH_WRITE | Access::SAMPLED_READ, Access::DEPTH_WRITE),
+            ]);
+            {
+                let desc = PassDesc {
+                    colors: &[(Load::ClearColor([0.0, 0.0, 0.0, 1.0]), Store::Keep)],
+                    depth: Some((Load::ClearDepth(1.0), Store::DontCare)),
+                };
+                let mut pass = rec.begin_pass(&target, &desc);
+                pass.bind_pipeline(pipeline);
+                pass.push(0, &quad([-1.0, -1.0, 1.0, 1.0], [0.0, 1.0, 0.0, 1.0], 0.25));
+                pass.draw(6, 1, 0, 0);
+                pass.clear_depth(1.0);
+                pass.push(0, &quad([-1.0, -1.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0], 0.75));
+                pass.draw(6, 1, 0, 0);
+            }
+            copy_out::<B>(rec, texture, out);
+        },
+        |frame| readback.read(frame).to_vec(),
+    );
+    for y in 0..SIZE {
+        for (x, &t) in row(&read, y).iter().enumerate() {
+            assert_eq!(t, if x < 4 { RED } else { GREEN }, "texel {x},{y}");
+        }
+    }
+    device.retire_pipeline(pipeline);
+    device.retire_target(target);
+    device.retire_texture(texture);
+    device.retire_texture(depth_texture);
+    true
+}
+
+/// The top half drawn green over red, copied texel for texel into a second
+/// texture, then blitted at half the size with linear filtering into a
+/// third: rows stay where they were.
+fn copies_and_blits<B: Shaders>(device: &B::Device, frames: &mut B::Frames) -> bool {
+    let (drawn, target) = color_target::<B>(device, None);
+    let usage = TextureUsage::COPY_SRC | TextureUsage::COPY_DST;
+    let copied = device
+        .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, SIZE, SIZE, usage))
+        .expect("a texture");
+    let half = SIZE / 2;
+    let small = device
+        .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, half, half, usage))
+        .expect("a texture");
+    let pipeline = quad_pipeline::<B>(device, None);
+    let mut readback = device
+        .create_readback::<[u8; 4]>(frames, (half * half) as usize, BufferUsage::COPY_DST)
+        .expect("a readback ring");
+    let (to, at) = (readback.buffer(), readback.offset(SLOT));
+    let whole = Region::whole(Extent::new(SIZE, SIZE));
+    let halved = Region::whole(Extent::new(half, half));
+    let read = run_frame::<B, _>(
+        frames,
+        |_, rec| {
+            rec.barrier(&[Barrier::texture(drawn, Access::NONE, Access::COLOR_WRITE)]);
+            {
+                let clear = (Load::ClearColor([1.0, 0.0, 0.0, 1.0]), Store::Keep);
+                let mut pass = rec.begin_pass(&target, &PassDesc { colors: &[clear], depth: None });
+                pass.bind_pipeline(pipeline);
+                pass.push(0, &quad([-1.0, -1.0, 1.0, 0.0], [0.0, 1.0, 0.0, 1.0], 0.0));
+                pass.draw(6, 1, 0, 0);
+            }
+            rec.barrier(&[
+                Barrier::texture(drawn, Access::COLOR_WRITE, Access::COPY_READ),
+                Barrier::texture(copied, Access::NONE, Access::COPY_WRITE),
+            ]);
+            rec.copy_texture(drawn, whole, copied, whole);
+            rec.barrier(&[
+                Barrier::texture(copied, Access::COPY_WRITE, Access::COPY_READ),
+                Barrier::texture(small, Access::NONE, Access::COPY_WRITE),
+            ]);
+            rec.blit_texture(copied, whole, small, halved, Filter::Linear);
+            rec.barrier(&[Barrier::texture(small, Access::COPY_WRITE, Access::COPY_READ)]);
+            rec.copy_texture_to_buffer(small, halved, to, at);
+            rec.barrier(&[Barrier::buffer(to, Access::COPY_WRITE, Access::HOST_READ)]);
+        },
+        |frame| readback.read(frame).to_vec(),
+    );
+    for y in 0..half {
+        let want = if y < half / 2 { GREEN } else { RED };
+        let line = &read[(y * half) as usize..((y + 1) * half) as usize];
+        assert!(line.iter().all(|&t| t == want), "row {y}: {line:?}");
+    }
+    device.retire_pipeline(pipeline);
+    device.retire_target(target);
+    device.retire_texture(drawn);
+    device.retire_texture(copied);
+    device.retire_texture(small);
+    true
+}
+
 /// A compute pipeline writes a storage buffer through a set, with a push
 /// constant; a copy brings it back.
 fn compute_fills_storage<B: Shaders>(device: &B::Device, frames: &mut B::Frames) -> bool {
@@ -423,6 +544,52 @@ fn compute_fills_storage<B: Shaders>(device: &B::Device, frames: &mut B::Frames)
     device.retire_pipeline(pipeline);
     device.retire_bind_set(set);
     device.retire_buffer(storage);
+    true
+}
+
+/// Ranges placed in an arena, in device memory and where the CPU maps it,
+/// land where they say (through staging where the backend copies); a
+/// freed range comes back once its frame has finished.
+fn arena_ranges<B: Shaders>(device: &B::Device, frames: &mut B::Frames) -> bool {
+    for memory in [Memory::Device, Memory::DeviceMapped] {
+        let mut arena = device
+            .create_arena::<u32>(64, BufferUsage::STORAGE, memory, Priority::Normal)
+            .expect("an arena");
+        let mut staging = device.create_staging(frames, 1024, 256);
+        let first: Vec<u32> = (1..=16).collect();
+        let second: Vec<u32> = (100..108).collect();
+        let a = arena.alloc(&first).expect("room");
+        let b = arena.alloc(&second).expect("room");
+        assert_eq!((a.offset, b.offset), (0, 16), "first fit");
+        let mut readback = device
+            .create_readback::<u32>(frames, 24, BufferUsage::COPY_DST)
+            .expect("a readback ring");
+        let (to, at) = (readback.buffer(), readback.offset(SLOT));
+        let buffer = arena.buffer();
+        let words = run_frame::<B, _>(
+            frames,
+            |frame, rec| {
+                staging.prepare(frame, arena.pending_bytes()).expect("staging room");
+                if arena.record(frame, rec, &mut staging) {
+                    rec.barrier(&[Barrier::buffer(buffer, Access::COPY_WRITE, Access::COPY_READ)]);
+                }
+                rec.copy_buffer(buffer, to, &[BufferCopy { src_offset: 0, dst_offset: at, size: 24 * 4 }]);
+                rec.barrier(&[Barrier::buffer(to, Access::COPY_WRITE, Access::HOST_READ)]);
+            },
+            |frame| readback.read(frame).to_vec(),
+        );
+        arena.submitted();
+        assert_eq!(&words[..16], first.as_slice(), "{memory:?}: the first range");
+        assert_eq!(&words[16..], second.as_slice(), "{memory:?}: the second range");
+        arena.free(a);
+        run_frame::<B, _>(frames, |_, _| {}, |_| ());
+        let again = arena.alloc(&first).expect("room");
+        assert_eq!(again.offset, 0, "{memory:?}: the freed range comes back");
+        arena.free(again);
+        arena.free(b);
+        run_frame::<B, _>(frames, |_, _| {}, |_| ());
+        assert!(arena.is_unused(), "{memory:?}: every range back");
+    }
     true
 }
 

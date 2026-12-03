@@ -125,7 +125,7 @@ fn run(gpu: &common::Gpu) {
         None,
     )
     .expect("a pass");
-    let direct_target = Target::new(&pass, &[target_texture.view()], None).expect("a target");
+    let direct_target = Target::new(&pass, &[target_texture.view().expect("a colour target's view")], None).expect("a target");
     let clear = [vk::ClearValue {
         color: vk::ClearColorValue { float32: [0.0; 4] },
     }];

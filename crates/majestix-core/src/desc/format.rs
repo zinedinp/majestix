@@ -18,6 +18,12 @@ pub enum Format {
     Rgba8Srgb,
     Bgra8Unorm,
     Bgra8Srgb,
+    /// `A8B8G8R8_UNORM_PACK32`: [`Rgba8Unorm`](Self::Rgba8Unorm)'s bytes on
+    /// little-endian hosts, which some surfaces list instead.
+    A8b8g8r8Unorm,
+    A8b8g8r8Srgb,
+    /// `R5G6B5_UNORM_PACK16`: red in the high bits.
+    R5g6b5Unorm,
     /// `A2R10G10B10_UNORM_PACK32`: red in bits 20..30.
     A2r10g10b10Unorm,
     /// `A2B10G10R10_UNORM_PACK32`: red in bits 0..10 (GL's `RGB10_A2`).
@@ -36,6 +42,8 @@ pub enum Format {
     Rgba32Sfloat,
     D16Unorm,
     D32Sfloat,
+    /// 24 bits of depth in 32.
+    X8D24Unorm,
     D24UnormS8Uint,
     D32SfloatS8Uint,
 }
@@ -52,7 +60,7 @@ pub enum Class {
 }
 
 impl Format {
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 31] = [
         Self::R8Unorm,
         Self::R8Uint,
         Self::Rg8Unorm,
@@ -62,6 +70,9 @@ impl Format {
         Self::Rgba8Srgb,
         Self::Bgra8Unorm,
         Self::Bgra8Srgb,
+        Self::A8b8g8r8Unorm,
+        Self::A8b8g8r8Srgb,
+        Self::R5g6b5Unorm,
         Self::A2r10g10b10Unorm,
         Self::A2b10g10r10Unorm,
         Self::R16Uint,
@@ -78,6 +89,7 @@ impl Format {
         Self::Rgba32Sfloat,
         Self::D16Unorm,
         Self::D32Sfloat,
+        Self::X8D24Unorm,
         Self::D24UnormS8Uint,
         Self::D32SfloatS8Uint,
     ];
@@ -87,18 +99,26 @@ impl Format {
     pub const fn bytes(self) -> u32 {
         match self {
             Self::R8Unorm | Self::R8Uint => 1,
-            Self::Rg8Unorm | Self::Rg8Uint | Self::R16Uint | Self::R16Sfloat | Self::D16Unorm => 2,
+            Self::Rg8Unorm
+            | Self::Rg8Uint
+            | Self::R5g6b5Unorm
+            | Self::R16Uint
+            | Self::R16Sfloat
+            | Self::D16Unorm => 2,
             Self::Rgba8Unorm
             | Self::Rgba8Uint
             | Self::Rgba8Srgb
             | Self::Bgra8Unorm
             | Self::Bgra8Srgb
+            | Self::A8b8g8r8Unorm
+            | Self::A8b8g8r8Srgb
             | Self::A2r10g10b10Unorm
             | Self::A2b10g10r10Unorm
             | Self::Rg16Sfloat
             | Self::R32Uint
             | Self::R32Sfloat
             | Self::D32Sfloat
+            | Self::X8D24Unorm
             | Self::D24UnormS8Uint => 4,
             Self::Rgba16Unorm
             | Self::Rgba16Sfloat
@@ -120,7 +140,7 @@ impl Format {
             | Self::R32Uint
             | Self::Rg32Uint
             | Self::Rgba32Uint => Class::Uint,
-            Self::D16Unorm | Self::D32Sfloat => Class::Depth,
+            Self::D16Unorm | Self::D32Sfloat | Self::X8D24Unorm => Class::Depth,
             Self::D24UnormS8Uint | Self::D32SfloatS8Uint => Class::DepthStencil,
             _ => Class::Float,
         }
@@ -134,7 +154,7 @@ impl Format {
 
     #[must_use]
     pub const fn is_srgb(self) -> bool {
-        matches!(self, Self::Rgba8Srgb | Self::Bgra8Srgb)
+        matches!(self, Self::Rgba8Srgb | Self::Bgra8Srgb | Self::A8b8g8r8Srgb)
     }
 }
 

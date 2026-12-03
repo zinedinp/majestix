@@ -15,7 +15,8 @@ use crate::{ImageDesc, ViewDesc};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Texture {
     pub(crate) image: Image,
-    pub(crate) view: ImageView,
+    /// `None` for a texture only copied to and from, which takes no view.
+    pub(crate) view: Option<ImageView>,
     pub(crate) format: Format,
     pub(crate) dimension: Dimension,
     pub(crate) usage: TextureUsage,
@@ -35,10 +36,17 @@ impl Texture {
         self.image
     }
 
-    /// The view of every mip and layer.
+    /// The view of every mip and layer; `None` for a texture made only for
+    /// copies.
     #[must_use]
-    pub fn view(&self) -> ImageView {
+    pub fn view(&self) -> Option<ImageView> {
         self.view
+    }
+
+    /// The view, which the texture's use needs.
+    pub(crate) fn whole_view(&self) -> ImageView {
+        self.view
+            .expect("a view of a texture made only for copies (give it SAMPLED or a target use)")
     }
 
     #[must_use]
@@ -66,21 +74,27 @@ impl Texture {
         self.usage
     }
 
+    /// A 2D `image` made by hand and its whole view as a texture; they stay
+    /// the host's to retire. `None` for a format majestix-core doesn't name.
+    #[must_use]
+    pub fn borrowed(image: Image, view: ImageView) -> Option<Self> {
+        Some(Self {
+            image,
+            view: Some(view),
+            format: crate::format::to_desc(image.format())?,
+            dimension: Dimension::D2,
+            usage: convert::texture_usage_of(image.usage()),
+            owned: false,
+        })
+    }
+
     /// A presenter's image as a texture.
     ///
     /// # Panics
     ///
     /// For a format `majestix-core` doesn't name.
     pub(crate) fn of_swapchain(image: Image, view: ImageView) -> Self {
-        Self {
-            image,
-            view,
-            format: crate::format::to_desc(image.format())
-                .unwrap_or_else(|| panic!("swapchain format {:?}", image.format())),
-            dimension: Dimension::D2,
-            usage: convert::texture_usage_of(image.usage()),
-            owned: false,
-        }
+        Self::borrowed(image, view).unwrap_or_else(|| panic!("swapchain format {:?}", image.format()))
     }
 }
 
@@ -120,19 +134,31 @@ impl Device {
         image.extent.depth = if deep { desc.extent.depth } else { 1 };
         image.mips = desc.mips;
         image.layers = desc.layers;
+        image.priority = convert::priority(desc.priority);
+        if desc.usage.contains(TextureUsage::TRANSIENT) {
+            image.memory = crate::MemoryUse::Transient;
+        }
         if desc.dimension == Dimension::Cube {
             image.flags = vk::ImageCreateFlags::CUBE_COMPATIBLE;
         }
         let image = self.create_image(&image)?;
-        let view = match self.create_image_view(&ViewDesc {
-            ty: view_type(desc.dimension),
-            ..ViewDesc::d2(image)
-        }) {
-            Ok(v) => v,
-            Err(e) => {
-                self.retire(image);
-                return Err(e);
+        let viewed = TextureUsage::SAMPLED
+            | TextureUsage::STORAGE
+            | TextureUsage::COLOR_TARGET
+            | TextureUsage::DEPTH_TARGET;
+        let view = if desc.usage.intersects(viewed) {
+            match self.create_image_view(&ViewDesc {
+                ty: view_type(desc.dimension),
+                ..ViewDesc::d2(image)
+            }) {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    self.retire(image);
+                    return Err(e);
+                }
             }
+        } else {
+            None
         };
         Ok(Texture {
             image,
@@ -155,7 +181,7 @@ impl Device {
         let image = texture.image;
         let single = image.layers() == 1 && layer.is_none_or(|l| l == 0);
         if mip == 0 && image.mips() == 1 && (single || layer.is_none()) {
-            return Ok(texture.view);
+            return Ok(texture.whole_view());
         }
         let key = (image.id(), mip, layer);
         let mut views = lock(&self.shared.neutral.subviews);
@@ -184,7 +210,7 @@ impl Device {
     }
 
     /// Retires `texture`'s views and image; a presenter's stays.
-    pub(crate) fn retire_texture(&self, texture: Texture) {
+    pub fn retire_texture(&self, texture: Texture) {
         if !texture.owned {
             return;
         }
@@ -197,7 +223,9 @@ impl Device {
         for view in mine {
             self.retire(view);
         }
-        self.retire(texture.view);
+        if let Some(view) = texture.view {
+            self.retire(view);
+        }
         self.retire(texture.image);
     }
 }

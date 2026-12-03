@@ -1,6 +1,6 @@
 [package]
 name = "majestix-vk"
-version = "0.6.1"
+version = "0.6.2"
 authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,6 +13,9 @@ repository.workspace = true
 # The handle registry, retire queue and SPIR-V shared with the other backends.
 majestix-core.workspace = true
 ash.workspace = true
+# Surfaces from a window's handles (`instance`).
+ash-window = "0.13.0"
+raw-window-handle = "0.6.2"
 # The waterfall (`Plan`), `Pod`, memory types per use.
 numerobis = { workspace = true, features = ["vulkan"] }
 # Colour: the HDR metadata's types and the display's EDID (`present::display`).

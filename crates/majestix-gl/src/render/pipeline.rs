@@ -8,7 +8,7 @@ use majestix_core::desc::{
 };
 use numerobis::gl::Capability;
 
-use super::program::{self, Program, Stage};
+use super::program::{self, Alias, Program, Stage};
 use crate::convert;
 use crate::handle::{Kind, Pipeline};
 use crate::{Device, Error, Result};
@@ -57,6 +57,21 @@ impl Device {
     ///
     /// For a vertex attribute format no vertex input takes.
     pub fn create_graphics_pipeline(&self, desc: &Graphics<'_>) -> Result<Pipeline> {
+        self.create_graphics_pipeline_named(desc, &[])
+    }
+
+    /// As [`create_graphics_pipeline`](Self::create_graphics_pipeline), the
+    /// sets' bindings also found by `aliases`: GLSL written for GL (a
+    /// pack's, vanilla's) names its blocks and samplers as it likes.
+    ///
+    /// # Errors
+    ///
+    /// As [`create_graphics_pipeline`](Self::create_graphics_pipeline).
+    ///
+    /// # Panics
+    ///
+    /// As [`create_graphics_pipeline`](Self::create_graphics_pipeline).
+    pub fn create_graphics_pipeline_named(&self, desc: &Graphics<'_>, aliases: &[Alias<'_>]) -> Result<Pipeline> {
         self.check_sets(desc.sets)?;
         for a in desc.vertex_attributes {
             assert!(
@@ -78,7 +93,7 @@ impl Device {
                 source: self.prepare(&fragment),
             });
         }
-        let program = program::link(self.gl(), &stages, desc.sets)?;
+        let program = program::link(self.gl(), &stages, desc.sets, aliases)?;
         // SAFETY: a fresh vertex array, owned by the pipeline.
         let vao = unsafe { self.gl().create_vertex_array() }.map_err(Error::Create)?;
         let data = PipelineData {
@@ -115,7 +130,7 @@ impl Device {
             name: "compute",
             source: self.prepare(&desc.shader),
         }];
-        let program = program::link(self.gl(), &stages, desc.sets)?;
+        let program = program::link(self.gl(), &stages, desc.sets, &[])?;
         let data = PipelineData {
             program,
             fixed: None,

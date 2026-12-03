@@ -300,6 +300,16 @@ impl<'a> DerefMut for InPass<'_, 'a> {
 }
 
 impl<'r, 'a> InPass<'r, 'a> {
+    /// The target's size.
+    pub(crate) fn extent(&self) -> vk::Extent2D {
+        self.extent
+    }
+
+    /// The aspects of the target's depth attachment, empty without one.
+    pub(crate) fn depth_aspect(&self) -> vk::ImageAspectFlags {
+        self.depth
+    }
+
     /// Ends the pass and hands back the recording it began on, for what
     /// goes between passes (a compute dispatch, a barrier) before the next.
     #[must_use]

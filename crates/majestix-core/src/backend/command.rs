@@ -5,7 +5,7 @@
 use numerobis::elem::{Pod, as_bytes};
 
 use super::{Backend, Barrier, Result};
-use crate::desc::{Access, BufferCopy, IndexType, PassDesc, Rect, Region, Viewport};
+use crate::desc::{Access, BufferCopy, Filter, IndexType, PassDesc, Rect, Region, Viewport};
 
 /// What is recorded inside and outside passes alike.
 pub trait Commands<B: Backend> {
@@ -26,6 +26,14 @@ pub trait Commands<B: Backend> {
     /// Binds `set` as set `index` of the pipeline bound last, with one
     /// offset per dynamic uniform of the set.
     fn bind_set(&mut self, index: u32, set: &B::BindSet, dynamic_offsets: &[u32]);
+
+    /// Binds `sets` as sets `first..`, none with dynamic uniforms, in one
+    /// call where the backend can.
+    fn bind_sets(&mut self, first: u32, sets: &[&B::BindSet]) {
+        for (index, set) in (first..).zip(sets) {
+            self.bind_set(index, set, &[]);
+        }
+    }
 
     fn begin_label(&mut self, name: &str);
     fn end_label(&mut self);
@@ -52,9 +60,34 @@ pub trait Recording<'a, B: Backend>: Commands<B> + Sized {
     /// which is in [`Access::COPY_WRITE`].
     fn copy_buffer_to_texture(&mut self, src: B::Buffer, offset: u64, dst: B::Texture, region: Region);
 
+    /// [`copy_buffer_to_texture`](Self::copy_buffer_to_texture) for each
+    /// `(offset, region)`, in one command where the backend can.
+    fn copy_buffer_to_texture_regions(&mut self, src: B::Buffer, dst: B::Texture, regions: &[(u64, Region)]) {
+        for &(offset, region) in regions {
+            self.copy_buffer_to_texture(src, offset, dst, region);
+        }
+    }
+
     /// `region` of `src`, which is in [`Access::COPY_READ`], into `dst`
     /// at `offset`, tightly packed.
     fn copy_texture_to_buffer(&mut self, src: B::Texture, region: Region, dst: B::Buffer, offset: u64);
+
+    /// `src_region` of `src` (in [`Access::COPY_READ`]) into `dst_region`
+    /// of `dst` (in [`Access::COPY_WRITE`]), texel for texel: same extent,
+    /// formats of the same size and aspect.
+    fn copy_texture(&mut self, src: B::Texture, src_region: Region, dst: B::Texture, dst_region: Region);
+
+    /// `src_region` of `src` scaled into `dst_region` of `dst`, filtered
+    /// by `filter` (colour only for [`Filter::Linear`]); layouts as for
+    /// [`copy_texture`](Self::copy_texture).
+    fn blit_texture(
+        &mut self,
+        src: B::Texture,
+        src_region: Region,
+        dst: B::Texture,
+        dst_region: Region,
+        filter: Filter,
+    );
 
     /// Makes mips `1..` of `texture` from mip 0, which was last used as
     /// `before`; every mip leaves for `after`.
@@ -76,6 +109,11 @@ where
     'a: 'r,
 {
     fn bind_pipeline(&mut self, pipeline: B::Pipeline);
+
+    /// Sets every texel of the pass's depth attachment to `depth` (stencil
+    /// 0), whatever the scissor.
+    fn clear_depth(&mut self, depth: f32);
+
     fn bind_vertex_buffers(&mut self, first: u32, buffers: &[(B::Buffer, u64)]);
     fn bind_index_buffer(&mut self, buffer: B::Buffer, offset: u64, ty: IndexType);
     fn draw(&mut self, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32);

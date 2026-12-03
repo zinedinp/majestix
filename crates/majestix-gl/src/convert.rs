@@ -39,6 +39,10 @@ pub const fn texel(format: Format) -> TexelFormat {
         Format::Rgba8Srgb => (glow::SRGB8_ALPHA8, glow::RGBA, glow::UNSIGNED_BYTE),
         Format::Bgra8Unorm => (glow::RGBA8, glow::BGRA, glow::UNSIGNED_BYTE),
         Format::Bgra8Srgb => (glow::SRGB8_ALPHA8, glow::BGRA, glow::UNSIGNED_BYTE),
+        // The packed word's bytes, red lowest, as `Rgba8*` has them.
+        Format::A8b8g8r8Unorm => (glow::RGBA8, glow::RGBA, glow::UNSIGNED_INT_8_8_8_8_REV),
+        Format::A8b8g8r8Srgb => (glow::SRGB8_ALPHA8, glow::RGBA, glow::UNSIGNED_INT_8_8_8_8_REV),
+        Format::R5g6b5Unorm => (glow::RGB565, glow::RGB, glow::UNSIGNED_SHORT_5_6_5),
         Format::A2r10g10b10Unorm => (glow::RGB10_A2, glow::BGRA, glow::UNSIGNED_INT_2_10_10_10_REV),
         Format::A2b10g10r10Unorm => (glow::RGB10_A2, glow::RGBA, glow::UNSIGNED_INT_2_10_10_10_REV),
         Format::R16Uint => (glow::R16UI, glow::RED_INTEGER, glow::UNSIGNED_SHORT),
@@ -55,6 +59,7 @@ pub const fn texel(format: Format) -> TexelFormat {
         Format::Rgba32Sfloat => (glow::RGBA32F, glow::RGBA, glow::FLOAT),
         Format::D16Unorm => (glow::DEPTH_COMPONENT16, glow::DEPTH_COMPONENT, glow::UNSIGNED_SHORT),
         Format::D32Sfloat => (glow::DEPTH_COMPONENT32F, glow::DEPTH_COMPONENT, glow::FLOAT),
+        Format::X8D24Unorm => (glow::DEPTH_COMPONENT24, glow::DEPTH_COMPONENT, glow::UNSIGNED_INT),
         Format::D24UnormS8Uint => (glow::DEPTH24_STENCIL8, glow::DEPTH_STENCIL, glow::UNSIGNED_INT_24_8),
         Format::D32SfloatS8Uint => (
             glow::DEPTH32F_STENCIL8,
@@ -115,9 +120,13 @@ pub const fn attribute(format: Format) -> Option<AttributeFormat> {
         Format::Rgba32Sfloat => Some(a(4, glow::FLOAT, false, false)),
         Format::Rgba8Srgb
         | Format::Bgra8Srgb
+        | Format::A8b8g8r8Unorm
+        | Format::A8b8g8r8Srgb
+        | Format::R5g6b5Unorm
         | Format::A2r10g10b10Unorm
         | Format::D16Unorm
         | Format::D32Sfloat
+        | Format::X8D24Unorm
         | Format::D24UnormS8Uint
         | Format::D32SfloatS8Uint => None,
     }

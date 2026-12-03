@@ -6,7 +6,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use majestix_gl::desc::{
     Access, BindingKind, BufferCopy, BufferDesc, BufferUsage, Cull, Format, FrontFace,
-    IndexType, LayoutEntry, Load, Memory, PassDesc, Rate, Region, SamplerDesc, Store,
+    IndexType, LayoutEntry, Load, Memory, PassDesc, Priority, Rate, Region, SamplerDesc, Store,
     TextureDesc, TextureUsage, Transition, VertexAttribute, VertexBinding,
 };
 use majestix_gl::numerobis::gl::Capability;
@@ -126,6 +126,7 @@ fn vertices(device: &Device, data: &[f32]) -> majestix_gl::Buffer {
             size: bytes.len() as u64,
             usage: BufferUsage::VERTEX | BufferUsage::COPY_DST,
             memory: Memory::Device,
+            priority: Priority::Normal,
         })
         .expect("a buffer");
     device.write_buffer(buffer, 0, &bytes);
@@ -229,6 +230,7 @@ fn sets_bind_by_name(device: &Device) {
             size: 16,
             usage: BufferUsage::UNIFORM | BufferUsage::COPY_DST,
             memory: Memory::Device,
+            priority: Priority::Normal,
         })
         .expect("a buffer");
     device.write_buffer(uniform, 0, &bytes_of(&[0.5f32, 1.0, 1.0, 1.0]));
@@ -276,6 +278,7 @@ fn instances_and_vertex_offsets(device: &Device) {
             size: 8,
             usage: BufferUsage::INDEX | BufferUsage::COPY_DST,
             memory: Memory::Device,
+            priority: Priority::Normal,
         })
         .expect("a buffer");
     device.write_buffer(indices, 0, &bytes_of(&[0u16, 1, 2, 0]));
@@ -322,6 +325,7 @@ fn mapped_rings_per_frame(device: &Device) {
             size: 16 * 4,
             usage: BufferUsage::COPY_DST,
             memory: Memory::Readback,
+            priority: Priority::Normal,
         })
         .expect("a buffer");
     for n in 0..4u32 {
@@ -352,6 +356,7 @@ fn copies_and_fills(device: &Device) {
         size: 64,
         usage: BufferUsage::COPY_SRC | BufferUsage::COPY_DST,
         memory: Memory::Device,
+        priority: Priority::Normal,
     };
     let a = device.create_buffer(&desc).expect("a buffer");
     let b = device.create_buffer(&desc).expect("a buffer");
@@ -382,6 +387,7 @@ fn compute_writes_storage(device: &Device) {
             size: 256 * 4,
             usage: BufferUsage::STORAGE,
             memory: Memory::Readback,
+            priority: Priority::Normal,
         })
         .expect("a buffer");
     let layout = [LayoutEntry { binding: 0, kind: BindingKind::Storage }];
@@ -421,6 +427,7 @@ fn indirect_draws(device: &Device) {
             size: 32,
             usage: BufferUsage::INDIRECT | BufferUsage::COPY_DST,
             memory: Memory::Device,
+            priority: Priority::Normal,
         })
         .expect("a buffer");
     device.write_buffer(indirect, 0, &bytes_of(&commands));
@@ -451,7 +458,7 @@ fn indirect_draws(device: &Device) {
 
 fn stale_handles_panic(device: &Device) {
     let buffer = device
-        .create_buffer(&BufferDesc { size: 4, usage: BufferUsage::COPY_DST, memory: Memory::Device })
+        .create_buffer(&BufferDesc { size: 4, usage: BufferUsage::COPY_DST, memory: Memory::Device, priority: Priority::Normal })
         .expect("a buffer");
     device.retire(buffer);
     let stale = catch_unwind(AssertUnwindSafe(|| device.write_buffer(buffer, 0, &[0; 4])));

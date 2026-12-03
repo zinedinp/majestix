@@ -19,26 +19,29 @@ use std::sync::Mutex;
 
 use ash::vk;
 use majestix_core::backend::{self as b, Backend, Barrier, Features, Slot, View};
+use majestix_core::arena::Range;
 use majestix_core::desc::{
-    Access, BufferCopy, BufferDesc, BufferUsage, Extent, Format, IndexType, LayoutEntry,
-    PassDesc, Rect, Region, SamplerDesc, TextureDesc, TextureUsage, Transition, Viewport,
+    Access, BufferCopy, BufferDesc, BufferUsage, Extent, Filter, Format, IndexType, LayoutEntry,
+    Memory, PassDesc, Priority, Rect, Region, SamplerDesc, TextureDesc, TextureUsage, Transition,
+    Viewport,
 };
 use majestix_core::{Id, Small, Spirv};
 use numerobis::elem::Pod;
 use numerobis::vulkan::Capability;
 
+pub use pipeline::STAGES;
 use crate::base::handle::{
     Buffer, DescriptorSet, ImageView, Pipeline, PipelineLayout, Sampler, TexelView,
 };
 use crate::command::{InPass, Recorded, Recording};
 use crate::device::Device;
 use crate::error::{Error, Result};
-use crate::memory::{Mapped, MemoryUse, Staging};
+use crate::memory::{Arena, Mapped, MemoryUse, Staging};
 use crate::present::{Acquired, Presenter};
 use crate::sync::{BufferBarrier, Frame, Frames, ImageBarrier, MemoryBarrier};
 use crate::Barriers;
 
-mod convert;
+pub mod convert;
 mod pipeline;
 mod target;
 mod texture;
@@ -62,6 +65,8 @@ pub(crate) struct Caches {
     pub set_layouts: Mutex<HashMap<Vec<LayoutEntry>, crate::DescriptorSetLayout>>,
     pub pipeline_layouts: Mutex<HashMap<LayoutKey, PipelineLayout>>,
     pub subviews: Mutex<HashMap<SubviewKey, ImageView>>,
+    /// What neutral pipelines are built with ([`Device::set_pipeline_cache`]).
+    pub pipeline_cache: Mutex<Option<crate::PipelineCache>>,
 }
 
 impl Backend for Vulkan {
@@ -86,6 +91,7 @@ impl Backend for Vulkan {
     type Recorded = Recorded;
     type Mapped<T: Pod> = Mapped<T>;
     type Staging = Staging;
+    type Arena<T: Pod> = Arena<T>;
     type Presenter = Presenter;
     type Acquired = Acquired;
 }
@@ -214,11 +220,14 @@ impl b::Device<Vulkan> for Device {
     fn create_buffer(&self, desc: &BufferDesc) -> Result<Buffer> {
         Self::create_buffer(
             self,
-            &crate::BufferDesc::new(
-                desc.size,
-                convert::buffer_usage(desc.usage),
-                convert::memory(desc.memory),
-            ),
+            &crate::BufferDesc {
+                priority: convert::priority(desc.priority),
+                ..crate::BufferDesc::new(
+                    desc.size,
+                    convert::buffer_usage(desc.usage),
+                    convert::memory(desc.memory),
+                )
+            },
         )
     }
 
@@ -236,6 +245,10 @@ impl b::Device<Vulkan> for Device {
 
     fn create_target(&self, colors: &[View<Vulkan>], depth: Option<View<Vulkan>>) -> Result<RenderTarget> {
         RenderTarget::new(self, colors, depth)
+    }
+
+    fn prepare_pass(&self, target: &RenderTarget, desc: &PassDesc<'_>) -> Result<()> {
+        target.prepare(desc)
     }
 
     fn create_bind_set(
@@ -266,6 +279,22 @@ impl b::Device<Vulkan> for Device {
         Staging::new(self, frames, keep, min)
     }
 
+    fn create_arena<T: Pod>(
+        &self,
+        capacity: u32,
+        usage: BufferUsage,
+        memory: Memory,
+        priority: Priority,
+    ) -> Result<Arena<T>> {
+        Arena::new(
+            self,
+            capacity,
+            convert::buffer_usage(usage),
+            convert::memory(memory),
+            convert::priority(priority),
+        )
+    }
+
     fn retire_buffer(&self, buffer: Buffer) {
         self.retire(buffer);
     }
@@ -294,9 +323,50 @@ impl b::Device<Vulkan> for Device {
         self.retire(set);
     }
 
+    fn is_live_set(&self, set: &DescriptorSet) -> bool {
+        self.is_live(set)
+    }
+
+    fn is_live_texture(&self, texture: Texture) -> bool {
+        self.is_live(&texture.image)
+    }
+
     fn wait_idle(&self) -> Result<()> {
         Self::wait_idle(self)
     }
+}
+
+/// `region`'s mip and layer of `texture`, every aspect.
+fn layers(texture: Texture, region: Region) -> vk::ImageSubresourceLayers {
+    vk::ImageSubresourceLayers {
+        aspect_mask: texture.image.aspect(),
+        mip_level: region.mip,
+        base_array_layer: region.layer,
+        layer_count: 1,
+    }
+}
+
+fn offset(region: Region) -> vk::Offset3D {
+    let i = |v: u32| i32::try_from(v).expect("offset past i32");
+    vk::Offset3D {
+        x: i(region.x),
+        y: i(region.y),
+        z: i(region.z),
+    }
+}
+
+/// `region`'s first and one-past-last texel.
+fn corners(region: Region) -> [vk::Offset3D; 2] {
+    let i = |v: u32| i32::try_from(v).expect("offset past i32");
+    let start = offset(region);
+    [
+        start,
+        vk::Offset3D {
+            x: start.x + i(region.extent.width),
+            y: start.y + i(region.extent.height),
+            z: start.z + i(region.extent.depth),
+        },
+    ]
 }
 
 /// The copy of `region` of `texture` to or from a buffer at `offset`,
@@ -375,6 +445,14 @@ macro_rules! commands {
                 c.bind_descriptor_sets(point, layout, index, &[*set], dynamic_offsets);
             }
 
+            #[inline]
+            fn bind_sets(&mut self, first: u32, sets: &[&DescriptorSet]) {
+                let c: &mut crate::Commands<'_> = &mut *self;
+                let (point, layout) = bound(c);
+                let sets: Small<DescriptorSet, 8> = Small::collect(sets.iter().map(|&&s| s));
+                c.bind_descriptor_sets(point, layout, first, &sets, &[]);
+            }
+
             fn begin_label(&mut self, name: &str) {
                 crate::Commands::begin_label(&mut **self, name, [0.0; 4]);
             }
@@ -420,6 +498,11 @@ impl<'a> b::Recording<'a, Vulkan> for Recording<'a> {
                     ImageBarrier::whole(texture.image, src, dst, old, new)
                 })
             }
+            Barrier::Discard(texture, t) => {
+                let (src, dst) = scopes(t);
+                let old = vk::ImageLayout::UNDEFINED;
+                Some(ImageBarrier::whole(texture.image, src, dst, old, convert::layout(t.after)))
+            }
             _ => None,
         }));
         if !(memory.is_empty() && buffers.is_empty() && images.is_empty()) {
@@ -459,9 +542,62 @@ impl<'a> b::Recording<'a, Vulkan> for Recording<'a> {
         self.copy_buffer_to_image(src, dst.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[copy]);
     }
 
+    fn copy_buffer_to_texture_regions(&mut self, src: Buffer, dst: Texture, regions: &[(u64, Region)]) {
+        if regions.is_empty() {
+            return;
+        }
+        let copies: Vec<_> = regions.iter().map(|&(offset, region)| image_copy(dst, region, offset)).collect();
+        self.copy_buffer_to_image(src, dst.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies);
+    }
+
     fn copy_texture_to_buffer(&mut self, src: Texture, region: Region, dst: Buffer, offset: u64) {
         let copy = image_copy(src, region, offset);
         self.copy_image_to_buffer(src.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst, &[copy]);
+    }
+
+    fn copy_texture(&mut self, src: Texture, src_region: Region, dst: Texture, dst_region: Region) {
+        let copy = vk::ImageCopy {
+            src_subresource: layers(src, src_region),
+            src_offset: offset(src_region),
+            dst_subresource: layers(dst, dst_region),
+            dst_offset: offset(dst_region),
+            extent: vk::Extent3D {
+                width: src_region.extent.width,
+                height: src_region.extent.height,
+                depth: src_region.extent.depth,
+            },
+        };
+        self.copy_image(
+            src.image,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            dst.image,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            &[copy],
+        );
+    }
+
+    fn blit_texture(
+        &mut self,
+        src: Texture,
+        src_region: Region,
+        dst: Texture,
+        dst_region: Region,
+        filter: Filter,
+    ) {
+        let blit = vk::ImageBlit {
+            src_subresource: layers(src, src_region),
+            src_offsets: corners(src_region),
+            dst_subresource: layers(dst, dst_region),
+            dst_offsets: corners(dst_region),
+        };
+        self.blit_image(
+            src.image,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            dst.image,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            &[blit],
+            convert::filter(filter),
+        );
     }
 
     fn generate_mips(&mut self, texture: Texture, before: Access, after: Access) {
@@ -499,6 +635,25 @@ impl<'r, 'a: 'r> b::InPass<'r, 'a, Vulkan> for InPass<'r, 'a> {
     #[inline]
     fn bind_pipeline(&mut self, pipeline: Pipeline) {
         Self::bind_pipeline(self, pipeline);
+    }
+
+    fn clear_depth(&mut self, depth: f32) {
+        let clear = vk::ClearAttachment {
+            aspect_mask: self.depth_aspect(),
+            color_attachment: 0,
+            clear_value: vk::ClearValue {
+                depth_stencil: vk::ClearDepthStencilValue { depth, stencil: 0 },
+            },
+        };
+        let rect = vk::ClearRect {
+            rect: vk::Rect2D {
+                offset: vk::Offset2D::default(),
+                extent: self.extent(),
+            },
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        self.clear_attachments(&[clear], &[rect]);
     }
 
     #[inline]
@@ -616,6 +771,48 @@ impl<T: Pod> b::Mapped<T, Vulkan> for Mapped<T> {
 
     fn len(&self) -> usize {
         Self::len(self)
+    }
+}
+
+impl<T: Pod> b::Arena<T, Vulkan> for Arena<T> {
+    fn buffer(&self) -> Buffer {
+        Self::buffer(self)
+    }
+
+    fn capacity(&self) -> u32 {
+        Self::capacity(self)
+    }
+
+    fn is_mapped(&self) -> bool {
+        Self::is_mapped(self)
+    }
+
+    fn free_len(&self) -> u32 {
+        Self::free_len(self)
+    }
+
+    fn is_unused(&mut self) -> bool {
+        Self::is_unused(self)
+    }
+
+    fn alloc(&mut self, data: &[T]) -> Option<Range> {
+        Self::alloc(self, data)
+    }
+
+    fn free(&mut self, range: Range) {
+        Self::free(self, range);
+    }
+
+    fn pending_bytes(&self) -> usize {
+        Self::pending_bytes(self)
+    }
+
+    fn record(&mut self, frame: &Frame<'_>, rec: &mut Recording<'_>, staging: &mut Staging) -> bool {
+        Self::record(self, frame, rec, staging)
+    }
+
+    fn submitted(&mut self) {
+        Self::submitted(self);
     }
 }
 

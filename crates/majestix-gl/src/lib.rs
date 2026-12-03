@@ -56,5 +56,5 @@ pub use device::{Device, Handle, Named, Severity, Strings};
 pub use error::{Error, Result};
 pub use handle::{Buffer, Id, Pipeline, Sampler, TexelView, Texture};
 pub use present::{Acquired, Presenter};
-pub use render::{BindSet, Compute, Graphics, Resource, Shader, Target, View};
-pub use sync::{Frame, Frames, Mapped, Slot, Staging, Write};
+pub use render::{Alias, BindSet, Compute, Graphics, Resource, Shader, Target, View};
+pub use sync::{Arena, Frame, Frames, Mapped, Slot, Staging, Write};

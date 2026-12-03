@@ -145,6 +145,25 @@ struct Dxgi {
 }
 
 impl Presenter {
+    /// A presenter for `surface`, which `device` keeps alive from now on;
+    /// no swapchain until the first [`acquire`](Self::acquire).
+    ///
+    /// # Errors
+    ///
+    /// As [`new`](Self::new).
+    pub fn on_surface(
+        device: &Device,
+        instance: &crate::Instance,
+        surface: &crate::Surface,
+        frames: &Frames,
+        config: PresentConfig,
+    ) -> Result<Self> {
+        surface.keep_on(device);
+        // SAFETY: the surface is the instance's and lives as long as the
+        // device, which outlives the presenter's swapchains.
+        unsafe { Self::new(device, instance.entry(), surface.raw(), frames, config) }
+    }
+
     /// A presenter for `surface`, with no swapchain until the first
     /// [`acquire`](Self::acquire).
     ///

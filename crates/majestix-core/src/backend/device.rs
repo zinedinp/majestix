@@ -4,7 +4,8 @@ use numerobis::elem::Pod;
 
 use super::{Backend, Compute, Features, Graphics, Resource, Result, View};
 use crate::desc::{
-    BufferDesc, BufferUsage, Format, LayoutEntry, SamplerDesc, TextureDesc, TextureUsage,
+    BufferDesc, BufferUsage, Format, LayoutEntry, Memory, PassDesc, Priority, SamplerDesc, TextureDesc,
+    TextureUsage,
 };
 
 /// What makes a backend's resources. Cheap to clone; every clone is the
@@ -48,6 +49,17 @@ pub trait Device<B: Backend>: Clone {
     ///
     /// Out of memory, or a combination the driver can't render to.
     fn create_target(&self, colors: &[View<B>], depth: Option<View<B>>) -> Result<B::Target, B>;
+
+    /// Makes now what the first pass of `desc`'s loads and stores on
+    /// `target` would make, which panics when it can't.
+    ///
+    /// # Errors
+    ///
+    /// Out of memory.
+    fn prepare_pass(&self, target: &B::Target, desc: &PassDesc<'_>) -> Result<(), B> {
+        let _ = (target, desc);
+        Ok(())
+    }
 
     /// A set of `layout` holding `resources`, by binding. It stays as made.
     ///
@@ -99,6 +111,24 @@ pub trait Device<B: Backend>: Clone {
     /// between frames and growing by at least `min`.
     fn create_staging(&self, frames: &B::Frames, keep: usize, min: usize) -> B::Staging;
 
+    /// An arena of `capacity` `T`s in `memory`, usable as `usage` (and as
+    /// the source and destination of copies).
+    ///
+    /// # Errors
+    ///
+    /// Out of memory.
+    ///
+    /// # Panics
+    ///
+    /// With `capacity` 0 or a zero-sized `T`.
+    fn create_arena<T: Pod>(
+        &self,
+        capacity: u32,
+        usage: BufferUsage,
+        memory: Memory,
+        priority: Priority,
+    ) -> Result<B::Arena<T>, B>;
+
     fn retire_buffer(&self, buffer: B::Buffer);
     fn retire_texture(&self, texture: B::Texture);
     fn retire_texel_view(&self, view: B::TexelView);
@@ -106,6 +136,13 @@ pub trait Device<B: Backend>: Clone {
     fn retire_pipeline(&self, pipeline: B::Pipeline);
     fn retire_target(&self, target: B::Target);
     fn retire_bind_set(&self, set: B::BindSet);
+
+    /// Whether every resource `set` names is still live: retiring a
+    /// resource ends the sets naming it.
+    fn is_live_set(&self, set: &B::BindSet) -> bool;
+
+    /// Whether `texture` wasn't retired.
+    fn is_live_texture(&self, texture: B::Texture) -> bool;
 
     /// Waits until the GPU is done with everything submitted.
     ///

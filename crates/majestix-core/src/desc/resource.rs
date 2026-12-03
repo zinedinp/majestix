@@ -25,6 +25,9 @@ crate::flags! {
         STORAGE = 1 << 3,
         COPY_SRC = 1 << 4,
         COPY_DST = 1 << 5,
+        /// An attachment no pass keeps and nothing else reads: a tiled GPU
+        /// needs no memory for it. Only with the attachment uses.
+        TRANSIENT = 1 << 6,
     }
 }
 
@@ -34,10 +37,25 @@ pub enum Memory {
     /// GPU memory, filled by copies.
     #[default]
     Device,
+    /// GPU memory the CPU writes in place where it maps all of it
+    /// (resizable BAR, unified memory); [`Device`](Self::Device) elsewhere.
+    DeviceMapped,
     /// Written by the CPU every frame, read by the GPU.
     Upload,
     /// Written by the GPU, read back by the CPU.
     Readback,
+}
+
+/// How hard a backend keeps a resource in GPU memory when it runs short.
+/// A hint; backends without residency control ignore it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Priority {
+    /// Spares, staging: fine in host memory.
+    Low,
+    #[default]
+    Normal,
+    /// Render targets and what every frame reads.
+    High,
 }
 
 /// `size` bytes from `src_offset` to `dst_offset`.
@@ -150,6 +168,7 @@ pub struct BufferDesc {
     pub size: u64,
     pub usage: BufferUsage,
     pub memory: Memory,
+    pub priority: Priority,
 }
 
 impl BufferDesc {
@@ -160,6 +179,7 @@ impl BufferDesc {
             size,
             usage,
             memory: Memory::Device,
+            priority: Priority::Normal,
         }
     }
 }
@@ -183,6 +203,7 @@ pub struct TextureDesc {
     pub layers: u32,
     pub dimension: Dimension,
     pub usage: TextureUsage,
+    pub priority: Priority,
 }
 
 impl TextureDesc {
@@ -196,6 +217,7 @@ impl TextureDesc {
             layers: 1,
             dimension: Dimension::D2,
             usage,
+            priority: Priority::Normal,
         }
     }
 }

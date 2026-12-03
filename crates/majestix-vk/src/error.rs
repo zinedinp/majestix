@@ -16,6 +16,8 @@ pub enum Error {
     /// The device has a frame ring already: one per device, as the retire
     /// queue counts its frames.
     FramesTaken,
+    /// No Vulkan loader could be opened.
+    NoLoader,
 }
 
 /// The layer's result.
@@ -35,6 +37,7 @@ impl fmt::Display for Error {
             Self::AllocationLimit => f.write_str("maxMemoryAllocationCount allocations are live"),
             Self::NoQueue { family, index } => write!(f, "no queue {index} of family {family}"),
             Self::FramesTaken => f.write_str("the device has a frame ring already"),
+            Self::NoLoader => f.write_str("no Vulkan loader is installed"),
         }
     }
 }

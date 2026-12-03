@@ -74,6 +74,9 @@ pub const fn from_desc(format: Format) -> vk::Format {
         Format::Rgba8Srgb => vk::Format::R8G8B8A8_SRGB,
         Format::Bgra8Unorm => vk::Format::B8G8R8A8_UNORM,
         Format::Bgra8Srgb => vk::Format::B8G8R8A8_SRGB,
+        Format::A8b8g8r8Unorm => vk::Format::A8B8G8R8_UNORM_PACK32,
+        Format::A8b8g8r8Srgb => vk::Format::A8B8G8R8_SRGB_PACK32,
+        Format::R5g6b5Unorm => vk::Format::R5G6B5_UNORM_PACK16,
         Format::A2r10g10b10Unorm => vk::Format::A2R10G10B10_UNORM_PACK32,
         Format::A2b10g10r10Unorm => vk::Format::A2B10G10R10_UNORM_PACK32,
         Format::R16Uint => vk::Format::R16_UINT,
@@ -90,6 +93,7 @@ pub const fn from_desc(format: Format) -> vk::Format {
         Format::Rgba32Sfloat => vk::Format::R32G32B32A32_SFLOAT,
         Format::D16Unorm => vk::Format::D16_UNORM,
         Format::D32Sfloat => vk::Format::D32_SFLOAT,
+        Format::X8D24Unorm => vk::Format::X8_D24_UNORM_PACK32,
         Format::D24UnormS8Uint => vk::Format::D24_UNORM_S8_UINT,
         Format::D32SfloatS8Uint => vk::Format::D32_SFLOAT_S8_UINT,
     }
@@ -122,6 +126,27 @@ mod tests {
                 height,
                 depth: 1,
             },
+        }
+    }
+
+    /// Whatever numerobis may pick for a swapchain or a depth buffer has a
+    /// neutral name, or generic renderers fail on the devices it picks it on.
+    #[test]
+    fn what_numerobis_picks_has_a_name() {
+        use numerobis::vulkan::format as f;
+        let raw = |v: u32| vk::Format::from_raw(v.cast_signed());
+        for &v in f::Depth::default().candidates() {
+            assert!(to_desc(raw(v)).is_some(), "{:?}", raw(v));
+        }
+        for v in [
+            f::B8G8R8A8_UNORM,
+            f::R8G8B8A8_UNORM,
+            f::A8B8G8R8_UNORM_PACK32,
+            f::B8G8R8A8_SRGB,
+            f::R8G8B8A8_SRGB,
+            f::A8B8G8R8_SRGB_PACK32,
+        ] {
+            assert!(to_desc(raw(v)).is_some(), "{:?}", raw(v));
         }
     }
 

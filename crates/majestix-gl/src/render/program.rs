@@ -59,6 +59,15 @@ impl Program {
     }
 }
 
+/// Another name set `set`, binding `binding` goes by in a program: a
+/// uniform or storage block's block name, or a sampler's or image's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Alias<'a> {
+    pub name: &'a str,
+    pub set: u32,
+    pub binding: u32,
+}
+
 /// One stage's source.
 pub(crate) struct Stage<'a> {
     pub kind: u32,
@@ -107,6 +116,7 @@ pub(crate) fn link(
     gl: &glow::Context,
     stages: &[Stage<'_>],
     sets: &[&[LayoutEntry]],
+    aliases: &[Alias<'_>],
 ) -> Result<Program> {
     // SAFETY: fresh objects; every shader is deleted before returning.
     unsafe {
@@ -137,7 +147,7 @@ pub(crate) fn link(
             return Err(Error::Link(log));
         }
         let slots = flatten(sets);
-        bind(gl, program, &slots);
+        bind(gl, program, &slots, aliases);
         let base_instance = gl.get_uniform_location(program, "SPIRV_Cross_BaseInstance");
         Ok(Program {
             raw: program,
@@ -168,16 +178,23 @@ unsafe fn compile(gl: &glow::Context, stage: &Stage<'_>) -> Result<glow::NativeS
 
 /// Points every named block and sampler at its flat slot. Names the
 /// linker dropped (unused) are skipped.
-unsafe fn bind(gl: &glow::Context, program: NativeProgram, slots: &[FlatSlot]) {
+unsafe fn bind(gl: &glow::Context, program: NativeProgram, slots: &[FlatSlot], aliases: &[Alias<'_>]) {
     // SAFETY: a linked program, current for the sampler uniforms.
     unsafe {
         if let Some(index) = gl.get_uniform_block_index(program, PUSH_BLOCK) {
             gl.uniform_block_binding(program, index, PUSH_SLOT);
         }
         gl.use_program(Some(program));
-        for slot in slots {
-            let name = binding_name(slot.set, slot.binding);
-            let unit = Program::unit(slot);
+        let named = slots.iter().map(|s| (*s, binding_name(s.set, s.binding))).chain(
+            aliases.iter().filter_map(|a| {
+                slots
+                    .iter()
+                    .find(|s| s.set == a.set && s.binding == a.binding)
+                    .map(|s| (*s, a.name.to_owned()))
+            }),
+        );
+        for (slot, name) in named {
+            let unit = Program::unit(&slot);
             match slot.kind.slot_class() {
                 SlotClass::Uniform => {
                     if let Some(index) = gl.get_uniform_block_index(program, &name) {

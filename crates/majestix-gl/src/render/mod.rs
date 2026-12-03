@@ -12,5 +12,5 @@ pub mod target;
 
 pub use bind::{BindSet, Resource};
 pub use pipeline::{Compute, Graphics, Shader};
-pub use program::{PUSH_BLOCK, binding_name};
+pub use program::{Alias, PUSH_BLOCK, binding_name};
 pub use target::{Target, View};

@@ -23,8 +23,8 @@ pub use binding::{BindingKind, FlatSlot, LayoutEntry, SlotClass, flatten};
 pub use format::{Class, Format};
 pub use pass::{Load, PassDesc, Store};
 pub use resource::{
-    BufferCopy, BufferDesc, BufferUsage, Dimension, Extent, Memory, Rect, Region, TextureDesc,
-    TextureUsage, Viewport,
+    BufferCopy, BufferDesc, BufferUsage, Dimension, Extent, Memory, Priority, Rect, Region,
+    TextureDesc, TextureUsage, Viewport,
 };
 pub use shader::Constant;
 pub use state::{

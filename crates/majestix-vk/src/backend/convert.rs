@@ -37,6 +37,7 @@ pub(crate) fn texture_usage(u: TextureUsage) -> vk::ImageUsageFlags {
         (TextureUsage::STORAGE, V::STORAGE),
         (TextureUsage::COPY_SRC, V::TRANSFER_SRC),
         (TextureUsage::COPY_DST, V::TRANSFER_DST),
+        (TextureUsage::TRANSIENT, V::TRANSIENT_ATTACHMENT),
     ];
     table
         .iter()
@@ -54,6 +55,7 @@ pub(crate) fn texture_usage_of(usage: vk::ImageUsageFlags) -> TextureUsage {
         (V::STORAGE, TextureUsage::STORAGE),
         (V::TRANSFER_SRC, TextureUsage::COPY_SRC),
         (V::TRANSFER_DST, TextureUsage::COPY_DST),
+        (V::TRANSIENT_ATTACHMENT, TextureUsage::TRANSIENT),
     ];
     table
         .iter()
@@ -64,8 +66,17 @@ pub(crate) fn texture_usage_of(usage: vk::ImageUsageFlags) -> TextureUsage {
 pub(crate) const fn memory(m: Memory) -> MemoryUse {
     match m {
         Memory::Device => MemoryUse::Device,
+        Memory::DeviceMapped => MemoryUse::DeviceMapped,
         Memory::Upload => MemoryUse::Upload,
         Memory::Readback => MemoryUse::Readback,
+    }
+}
+
+pub(crate) const fn priority(p: majestix_core::desc::Priority) -> crate::Priority {
+    match p {
+        majestix_core::desc::Priority::Low => crate::Priority::Low,
+        majestix_core::desc::Priority::Normal => crate::Priority::Normal,
+        majestix_core::desc::Priority::High => crate::Priority::High,
     }
 }
 
@@ -80,7 +91,8 @@ pub(crate) const fn topology(t: Topology) -> vk::PrimitiveTopology {
     }
 }
 
-pub(crate) const fn cull(c: Cull) -> vk::CullModeFlags {
+#[must_use]
+pub const fn cull(c: Cull) -> vk::CullModeFlags {
     match c {
         Cull::None => vk::CullModeFlags::NONE,
         Cull::Front => vk::CullModeFlags::FRONT,
@@ -95,7 +107,8 @@ pub(crate) const fn front_face(f: FrontFace) -> vk::FrontFace {
     }
 }
 
-pub(crate) const fn compare(c: Compare) -> vk::CompareOp {
+#[must_use]
+pub const fn compare(c: Compare) -> vk::CompareOp {
     match c {
         Compare::Never => vk::CompareOp::NEVER,
         Compare::Less => vk::CompareOp::LESS,
@@ -135,7 +148,7 @@ const fn blend_op(op: BlendOp) -> vk::BlendOp {
     }
 }
 
-pub(crate) fn blend(target: &ColorTarget) -> vk::PipelineColorBlendAttachmentState {
+pub fn blend(target: &ColorTarget) -> vk::PipelineColorBlendAttachmentState {
     let m = target.mask;
     let mut mask = vk::ColorComponentFlags::empty();
     for (bit, flag) in [

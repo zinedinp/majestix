@@ -110,6 +110,40 @@ impl<'a> Recording<'a> {
 }
 
 impl<'r, 'a> InPass<'r, 'a> {
+    /// Sets every texel of the target's depth attachment to `depth`
+    /// (stencil 0), whatever the scissor.
+    ///
+    /// # Panics
+    ///
+    /// When the target has no depth attachment.
+    pub fn clear_depth(&mut self, depth: f32) {
+        let target = self.rec.0.in_pass.expect("a pass is open");
+        let format = target.depth.expect("a depth clear on a target without depth");
+        let gl = self.rec.0.device.gl();
+        // SAFETY: plain state; the bound pipeline's depth mask and the
+        // pass's scissor are put back after.
+        unsafe {
+            gl.disable(glow::SCISSOR_TEST);
+            gl.depth_mask(true);
+            if format.class() == Class::DepthStencil {
+                gl.clear_buffer_depth_stencil(glow::DEPTH_STENCIL, 0, depth, 0);
+            } else {
+                gl.clear_buffer_f32_slice(glow::DEPTH, 0, &[depth]);
+            }
+            gl.enable(glow::SCISSOR_TEST);
+            let write = self
+                .rec
+                .0
+                .bound
+                .pipeline
+                .as_ref()
+                .and_then(|p| p.fixed.as_ref())
+                .and_then(|f| f.depth)
+                .is_some_and(|d| d.write);
+            gl.depth_mask(write);
+        }
+    }
+
     /// Ends the pass: attachments not stored are invalidated.
     #[must_use]
     pub fn end(self) -> &'r mut Recording<'a> {

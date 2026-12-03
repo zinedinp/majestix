@@ -1,11 +1,11 @@
 //! Copies and fills, run in order with the frame's other commands.
 
 use glow::HasContext;
-use majestix_core::desc::{BufferCopy, BufferUsage, Region, TextureUsage};
+use majestix_core::desc::{BufferCopy, BufferUsage, Class, Dimension, Filter, Region, TextureUsage};
 use numerobis::elem::{Pod, as_bytes};
 
 use super::Recording;
-use crate::convert::int;
+use crate::convert::{self, int, int32};
 use crate::handle::{Buffer, Texture};
 use crate::resource::texture;
 
@@ -138,6 +138,85 @@ impl Recording<'_> {
         }
     }
 
+    /// `src_region` of `src` into `dst_region` of `dst` at the same size,
+    /// texel for texel.
+    ///
+    /// # Panics
+    ///
+    /// As [`blit_texture`](Self::blit_texture), and for regions of
+    /// different extents.
+    pub fn copy_texture(&mut self, src: Texture, src_region: Region, dst: Texture, dst_region: Region) {
+        assert_eq!(src_region.extent, dst_region.extent, "a copy keeps its extent");
+        self.blit(src, src_region, dst, dst_region, glow::NEAREST);
+    }
+
+    /// `src_region` of `src` scaled into `dst_region` of `dst`
+    /// (`glBlitFramebuffer`).
+    ///
+    /// # Panics
+    ///
+    /// When a texture is stale or lacks its copy usage, a region lies
+    /// outside its texture, one is depth and the other isn't, or depth is
+    /// filtered linearly.
+    pub fn blit_texture(&mut self, src: Texture, src_region: Region, dst: Texture, dst_region: Region, filter: Filter) {
+        self.blit(src, src_region, dst, dst_region, convert::filter(filter));
+    }
+
+    fn blit(&mut self, src: Texture, src_region: Region, dst: Texture, dst_region: Region, filter: u32) {
+        let device = self.0.device;
+        device.check(src.id, "texture");
+        device.check(dst.id, "texture");
+        assert!(src.usage.contains(TextureUsage::COPY_SRC), "copy from a texture without COPY_SRC");
+        assert!(dst.usage.contains(TextureUsage::COPY_DST), "copy to a texture without COPY_DST");
+        texture::check_region(src, src_region);
+        texture::check_region(dst, dst_region);
+        let depth = src.format.is_depth();
+        assert_eq!(depth, dst.format.is_depth(), "a copy between depth and colour");
+        assert!(!depth || filter == glow::NEAREST, "depth filtered linearly");
+        let (mask, point) = match src.format.class() {
+            Class::DepthStencil => (
+                glow::DEPTH_BUFFER_BIT | glow::STENCIL_BUFFER_BIT,
+                glow::DEPTH_STENCIL_ATTACHMENT,
+            ),
+            Class::Depth => (glow::DEPTH_BUFFER_BIT, glow::DEPTH_ATTACHMENT),
+            Class::Float | Class::Uint => (glow::COLOR_BUFFER_BIT, glow::COLOR_ATTACHMENT0),
+        };
+        let gl = device.gl();
+        let desktop = device.plan().offer.info.version.api == numerobis::gl::Api::Gl;
+        let corners = |r: Region| {
+            let (x, y) = (int32(r.x), int32(r.y));
+            (x, y, x + int32(r.extent.width), y + int32(r.extent.height))
+        };
+        let (sx0, sy0, sx1, sy1) = corners(src_region);
+        let (dx0, dy0, dx1, dy1) = corners(dst_region);
+        // SAFETY: two temporary framebuffers over live textures, deleted
+        // here; a raw copy (no scissor, no sRGB encoding).
+        unsafe {
+            let read = gl.create_framebuffer().expect("a framebuffer name");
+            let draw = gl.create_framebuffer().expect("a framebuffer name");
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(read));
+            attach(gl, glow::READ_FRAMEBUFFER, point, src, src_region);
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(draw));
+            attach(gl, glow::DRAW_FRAMEBUFFER, point, dst, dst_region);
+            if mask == glow::COLOR_BUFFER_BIT {
+                gl.read_buffer(glow::COLOR_ATTACHMENT0);
+                gl.draw_buffers(&[glow::COLOR_ATTACHMENT0]);
+            }
+            gl.disable(glow::SCISSOR_TEST);
+            if desktop {
+                gl.disable(glow::FRAMEBUFFER_SRGB);
+            }
+            gl.blit_framebuffer(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, filter);
+            if desktop {
+                gl.enable(glow::FRAMEBUFFER_SRGB);
+            }
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
+            gl.delete_framebuffer(read);
+            gl.delete_framebuffer(draw);
+        }
+    }
+
 
     /// Fills mips 1.. of `texture` from mip 0, filtered.
     ///
@@ -153,6 +232,37 @@ impl Recording<'_> {
             gl.bind_texture(target, Some(texture.raw));
             gl.generate_mipmap(target);
             gl.bind_texture(target, None);
+        }
+    }
+}
+
+/// Attaches `region`'s mip and layer (or slice) of `texture` at `point` of
+/// the framebuffer bound to `target`.
+///
+/// # Safety
+///
+/// A framebuffer is bound to `target`; `texture` is live.
+unsafe fn attach(gl: &glow::Context, target: u32, point: u32, texture: Texture, region: Region) {
+    let mip = int32(region.mip);
+    // SAFETY: the caller's promise.
+    unsafe {
+        match texture.dimension {
+            Dimension::D2 => {
+                gl.framebuffer_texture_2d(target, point, glow::TEXTURE_2D, Some(texture.raw), mip);
+            }
+            Dimension::Cube => gl.framebuffer_texture_2d(
+                target,
+                point,
+                glow::TEXTURE_CUBE_MAP_POSITIVE_X + region.layer,
+                Some(texture.raw),
+                mip,
+            ),
+            Dimension::D2Array => {
+                gl.framebuffer_texture_layer(target, point, Some(texture.raw), mip, int32(region.layer));
+            }
+            Dimension::D3 => {
+                gl.framebuffer_texture_layer(target, point, Some(texture.raw), mip, int32(region.z));
+            }
         }
     }
 }

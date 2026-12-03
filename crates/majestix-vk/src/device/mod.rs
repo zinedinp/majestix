@@ -134,6 +134,9 @@ pub(crate) struct Shared {
     pub neutral: crate::backend::Caches,
     queues: Vec<QueueSlot>,
     immediate: Mutex<Vec<Immediate>>,
+    /// What has to outlive the device (its instance, the surfaces it
+    /// presents to): dropped after it is destroyed.
+    owners: Mutex<Vec<Arc<dyn std::any::Any + Send + Sync>>>,
 }
 
 /// A logical device the layer owns: creates, checks and destroys its
@@ -155,6 +158,12 @@ pub struct Queue {
 }
 
 impl Device {
+    /// Keeps `owner` alive until the device is destroyed: its instance, a
+    /// surface its swapchains present to.
+    pub(crate) fn keep(&self, owner: Arc<dyn std::any::Any + Send + Sync>) {
+        lock(&self.shared.owners).push(owner);
+    }
+
     /// Takes over a device the host created from `plan`.
     ///
     /// # Errors
@@ -269,6 +278,7 @@ impl Device {
                 neutral: crate::backend::Caches::default(),
                 queues: slots,
                 immediate: Mutex::new(Vec::new()),
+                owners: Mutex::new(Vec::new()),
             }),
         })
     }

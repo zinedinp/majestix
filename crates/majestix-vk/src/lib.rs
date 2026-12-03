@@ -58,6 +58,8 @@
 
 //! # The tree, by what it is for
 //!
+//! - [`instance`]: the loader, instance, surfaces, GPUs and devices, as
+//!   numerobis decides them.
 //! - [`device`]: the device, its queues, the handles it makes, uploads.
 //! - [`memory`]: where resources live; mapped rings and buffers.
 //! - [`sync`]: frames in flight, barriers.
@@ -75,6 +77,7 @@ mod base;
 pub mod command;
 pub mod device;
 mod error;
+pub mod instance;
 pub mod memory;
 pub mod present;
 pub mod render;
@@ -93,6 +96,7 @@ pub use base::handle::{
 pub use command::{Commands, InPass, Recorded, Recording};
 pub use device::{Binding, BufferDesc, Device, ImageDesc, Queue, ViewDesc};
 pub use error::{Error, Result};
+pub use instance::{Gpu, Instance, InstanceDesc, OnMessage, Severity, Surface};
 pub use memory::{Arena, BLOCK_CAP, Mapped, MemoryUse, Priority, Range, Staging, Warning};
 pub use present::{Acquired, PresentConfig, Presenter};
 pub use render::{

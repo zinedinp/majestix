@@ -3,9 +3,11 @@
 //! one of the same name.
 
 use majestix_core::backend::{self as b, Backend, Barrier, Features, Slot};
+use majestix_core::arena::Range;
 use majestix_core::desc::{
-    Access, BufferCopy, BufferDesc, BufferUsage, Extent, Format, IndexType, LayoutEntry,
-    PassDesc, Rect, Region, SamplerDesc, TextureDesc, TextureUsage, Transition, Viewport,
+    Access, BufferCopy, BufferDesc, BufferUsage, Extent, Filter, Format, IndexType, LayoutEntry,
+    Memory, PassDesc, Priority, Rect, Region, SamplerDesc, TextureDesc, TextureUsage, Transition,
+    Viewport,
 };
 use numerobis::elem::Pod;
 use numerobis::gl::{Api, Capability};
@@ -14,7 +16,7 @@ use crate::command::{InPass, Recorded, Recording};
 use crate::handle::{Buffer, Pipeline, Sampler, TexelView, Texture};
 use crate::present::{Acquired, Presenter};
 use crate::render::{BindSet, Compute, Graphics, Resource, Target, View};
-use crate::sync::{Frame, Frames, Mapped, Staging, Write};
+use crate::sync::{Arena, Frame, Frames, Mapped, Staging, Write};
 use crate::{Device, Error};
 
 /// OpenGL 3.3+ and OpenGL ES 3.0+.
@@ -43,6 +45,7 @@ impl Backend for OpenGl {
     type Recorded = Recorded;
     type Mapped<T: Pod> = Mapped<T>;
     type Staging = Staging;
+    type Arena<T: Pod> = Arena<T>;
     type Presenter = Presenter;
     type Acquired = Acquired;
 }
@@ -221,6 +224,16 @@ impl b::Device<OpenGl> for Device {
         Staging::new(self, frames, keep, min)
     }
 
+    fn create_arena<T: Pod>(
+        &self,
+        capacity: u32,
+        usage: BufferUsage,
+        memory: Memory,
+        priority: Priority,
+    ) -> crate::Result<Arena<T>> {
+        Arena::new(self, capacity, usage, memory, priority)
+    }
+
     fn retire_buffer(&self, buffer: Buffer) {
         self.retire(buffer);
     }
@@ -247,6 +260,21 @@ impl b::Device<OpenGl> for Device {
 
     fn retire_bind_set(&self, set: BindSet) {
         drop(set);
+    }
+
+    fn is_live_set(&self, set: &BindSet) -> bool {
+        set.entries.iter().all(|(_, resource)| match *resource {
+            Resource::Uniform { buffer, .. }
+            | Resource::UniformDynamic { buffer, .. }
+            | Resource::Storage { buffer, .. } => self.is_live(buffer),
+            Resource::Sampled { texture, sampler } => self.is_live(texture) && self.is_live(sampler),
+            Resource::Texels(view) => self.is_live(view),
+            Resource::Image { texture, .. } => self.is_live(texture),
+        })
+    }
+
+    fn is_live_texture(&self, texture: Texture) -> bool {
+        self.is_live(texture)
     }
 
     fn wait_idle(&self) -> crate::Result<()> {
@@ -322,6 +350,14 @@ impl<'a> b::Recording<'a, OpenGl> for Recording<'a> {
         Self::copy_texture_to_buffer(self, src, region, dst, offset);
     }
 
+    fn copy_texture(&mut self, src: Texture, src_region: Region, dst: Texture, dst_region: Region) {
+        Self::copy_texture(self, src, src_region, dst, dst_region);
+    }
+
+    fn blit_texture(&mut self, src: Texture, src_region: Region, dst: Texture, dst_region: Region, filter: Filter) {
+        Self::blit_texture(self, src, src_region, dst, dst_region, filter);
+    }
+
     fn generate_mips(&mut self, texture: Texture, before: Access, _after: Access) {
         Self::barrier(self, &[Transition::new(before, Access::SAMPLED_READ)]);
         Self::generate_mips(self, texture);
@@ -347,6 +383,10 @@ impl<'a> b::Recording<'a, OpenGl> for Recording<'a> {
 impl<'r, 'a: 'r> b::InPass<'r, 'a, OpenGl> for InPass<'r, 'a> {
     fn bind_pipeline(&mut self, pipeline: Pipeline) {
         Self::bind_pipeline(self, pipeline);
+    }
+
+    fn clear_depth(&mut self, depth: f32) {
+        Self::clear_depth(self, depth);
     }
 
     fn bind_vertex_buffers(&mut self, first: u32, buffers: &[(Buffer, u64)]) {
@@ -468,6 +508,47 @@ impl b::Staging<OpenGl> for Staging {
     fn push(&mut self, frame: &Frame<'_>, bytes: &[u8], align: usize) -> Option<(Buffer, u64)> {
         Self::push(self, frame, bytes, align)
     }
+}
+
+/// Written in place: nothing is ever queued, so nothing is recorded.
+impl<T: Pod> b::Arena<T, OpenGl> for Arena<T> {
+    fn buffer(&self) -> Buffer {
+        Self::buffer(self)
+    }
+
+    fn capacity(&self) -> u32 {
+        Self::capacity(self)
+    }
+
+    fn is_mapped(&self) -> bool {
+        true
+    }
+
+    fn free_len(&self) -> u32 {
+        Self::free_len(self)
+    }
+
+    fn is_unused(&mut self) -> bool {
+        Self::is_unused(self)
+    }
+
+    fn alloc(&mut self, data: &[T]) -> Option<Range> {
+        Self::alloc(self, data)
+    }
+
+    fn free(&mut self, range: Range) {
+        Self::free(self, range);
+    }
+
+    fn pending_bytes(&self) -> usize {
+        0
+    }
+
+    fn record(&mut self, _: &Frame<'_>, _: &mut Recording<'_>, _: &mut Staging) -> bool {
+        false
+    }
+
+    fn submitted(&mut self) {}
 }
 
 impl b::Acquired<OpenGl> for Acquired {

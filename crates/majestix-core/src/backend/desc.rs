@@ -62,12 +62,20 @@ pub enum Barrier<B: Backend> {
     Buffer(B::Buffer, Transition),
     /// Every mip and layer of a texture.
     Texture(B::Texture, Transition),
+    /// The same, its contents not needed any more: after everything in
+    /// `before`, whichever of them was last.
+    Discard(B::Texture, Transition),
 }
 
 impl<B: Backend> Barrier<B> {
     #[must_use]
     pub const fn texture(texture: B::Texture, before: Access, after: Access) -> Self {
         Self::Texture(texture, Transition::new(before, after))
+    }
+
+    #[must_use]
+    pub const fn discard(texture: B::Texture, before: Access, after: Access) -> Self {
+        Self::Discard(texture, Transition::new(before, after))
     }
 
     #[must_use]
@@ -84,7 +92,10 @@ impl<B: Backend> Barrier<B> {
     #[must_use]
     pub const fn transition(&self) -> Transition {
         match *self {
-            Self::Memory(t) | Self::Buffer(_, t) | Self::Texture(_, t) => t,
+            Self::Memory(t)
+            | Self::Buffer(_, t)
+            | Self::Texture(_, t)
+            | Self::Discard(_, t) => t,
         }
     }
 }

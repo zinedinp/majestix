@@ -304,6 +304,12 @@ impl Device {
 
     /// Panics unless `id` is a live handle of this device: retired, or
     /// from another device, it may name a deleted or reused GL object.
+    /// Whether `handle` is live: made by this device and not retired.
+    #[must_use]
+    pub fn is_live(&self, handle: impl Handle) -> bool {
+        self.shared.registry.is_live(handle.id())
+    }
+
     pub(crate) fn check(&self, id: Id, what: &str) {
         assert!(self.shared.registry.is_live(id), "stale or foreign {what} handle");
     }
