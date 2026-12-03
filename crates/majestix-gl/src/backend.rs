@@ -211,6 +211,15 @@ impl b::Device<OpenGl> for Device {
         Mapped::new(self, frames, len, usage)
     }
 
+    fn create_mapped_for<T: Pod>(
+        &self,
+        slot: majestix_core::backend::Slot,
+        len: usize,
+        usage: BufferUsage,
+    ) -> crate::Result<Mapped<T>> {
+        Mapped::for_slot(self, slot, len, usage)
+    }
+
     fn create_readback<T: Pod>(
         &self,
         frames: &Frames,

@@ -712,14 +712,14 @@ dependencies = [
 
 [[package]]
 name = "majestix-core"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "numerobis",
 ]
 
 [[package]]
 name = "majestix-gl"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "glow",
  "glutin",
@@ -732,7 +732,7 @@ dependencies = [
 
 [[package]]
 name = "majestix-vk"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "ash",
  "ash-window",

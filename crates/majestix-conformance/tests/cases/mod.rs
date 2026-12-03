@@ -49,7 +49,7 @@ fn shader<B: Shaders>(name: Name) -> Shader<'static, B> {
 /// A case: `false` when the device lacks what it needs.
 type Case<B> = (&'static str, fn(&<B as Backend>::Device, &mut <B as Backend>::Frames) -> bool);
 
-fn cases<B: Shaders>() -> [Case<B>; 8] {
+fn cases<B: Shaders>() -> [Case<B>; 9] {
     [
         ("rows and push constants", rows_and_push_constants::<B>),
         ("textures through sets", textures_through_sets::<B>),
@@ -59,6 +59,7 @@ fn cases<B: Shaders>() -> [Case<B>; 8] {
         ("copies and blits", copies_and_blits::<B>),
         ("compute fills storage", compute_fills_storage::<B>),
         ("arena ranges", arena_ranges::<B>),
+        ("a mapped region of one slot", mapped_region_of_a_slot::<B>),
     ]
 }
 
@@ -544,6 +545,34 @@ fn compute_fills_storage<B: Shaders>(device: &B::Device, frames: &mut B::Frames)
     device.retire_pipeline(pipeline);
     device.retire_bind_set(set);
     device.retire_buffer(storage);
+    true
+}
+
+/// A region only one slot reaches starts its buffer; what the CPU writes
+/// there a copy reads.
+fn mapped_region_of_a_slot<B: Shaders>(device: &B::Device, frames: &mut B::Frames) -> bool {
+    let mut region = device
+        .create_mapped_for::<u32>(SLOT, 64, BufferUsage::COPY_SRC)
+        .expect("a mapped region");
+    assert_eq!(region.offset(SLOT), 0, "a region of one slot starts its buffer");
+    let mut readback = device
+        .create_readback::<u32>(frames, 64, BufferUsage::COPY_DST)
+        .expect("a readback ring");
+    let (to, at) = (readback.buffer(), readback.offset(SLOT));
+    let words = run_frame::<B, _>(
+        frames,
+        |frame, rec| {
+            for (i, w) in (0u32..).zip(region.write(frame).iter_mut()) {
+                *w = i * 7 + 1;
+            }
+            rec.copy_buffer(region.buffer(), to, &[BufferCopy { src_offset: 0, dst_offset: at, size: 256 }]);
+            rec.barrier(&[Barrier::buffer(to, Access::COPY_WRITE, Access::HOST_READ)]);
+        },
+        |frame| readback.read(frame).to_vec(),
+    );
+    for (i, &w) in (0u32..).zip(&words) {
+        assert_eq!(w, i * 7 + 1, "word {i}");
+    }
     true
 }
 

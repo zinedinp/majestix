@@ -29,6 +29,9 @@ pub struct Mapped<T: Pod> {
     len: usize,
     stride: u64,
     slots: u32,
+    /// The one slot whose frames reach it, at offset 0; every slot's
+    /// otherwise.
+    only: Option<u32>,
     /// The persistent mapping.
     mapping: Option<NonNull<u8>>,
     /// The CPU copy where nothing is mapped.
@@ -49,7 +52,20 @@ impl<T: Pod> Mapped<T> {
     ///
     /// For `len` zero, an alignment of `T` above 64, or past 2 GiB.
     pub fn new(device: &Device, frames: &Frames, len: usize, usage: BufferUsage) -> Result<Self> {
-        Self::make(device, frames, len, usage, false)
+        Self::make(device, (frames.count(), None), len, usage, false)
+    }
+
+    /// One region of `len` elements that only frames of `slot` reach.
+    ///
+    /// # Errors
+    ///
+    /// As [`new`](Self::new).
+    ///
+    /// # Panics
+    ///
+    /// As [`new`](Self::new).
+    pub fn for_slot(device: &Device, slot: Slot, len: usize, usage: BufferUsage) -> Result<Self> {
+        Self::make(device, (slot.count, Some(slot.index)), len, usage, false)
     }
 
     /// A ring of `len` elements per slot of `frames` that the GPU writes
@@ -63,15 +79,20 @@ impl<T: Pod> Mapped<T> {
     ///
     /// As [`new`](Self::new).
     pub fn readback(device: &Device, frames: &Frames, len: usize, usage: BufferUsage) -> Result<Self> {
-        Self::make(device, frames, len, usage, true)
+        Self::make(device, (frames.count(), None), len, usage, true)
     }
 
-    fn make(device: &Device, frames: &Frames, len: usize, usage: BufferUsage, readback: bool) -> Result<Self> {
+    fn make(
+        device: &Device,
+        (slots, only): (u32, Option<u32>),
+        len: usize,
+        usage: BufferUsage,
+        readback: bool,
+    ) -> Result<Self> {
         assert!(len > 0, "an empty mapped ring");
         assert!(align_of::<T>() <= 64, "mapped elements align to at most 64");
         let stride = (size_of::<T>() as u64 * len as u64).next_multiple_of(ALIGN);
-        let slots = frames.count();
-        let size = stride * u64::from(slots);
+        let size = stride * u64::from(if only.is_some() { 1 } else { slots });
         let gl = device.gl();
         let persistent = device.has(Capability::BufferStorage);
         // SAFETY: a fresh buffer; the mapping lives until the ring drops.
@@ -103,6 +124,7 @@ impl<T: Pod> Mapped<T> {
             len,
             stride,
             slots,
+            only,
             mapping: mapped,
             shadow: if mapped.is_none() { vec![zeroed(); len] } else { Vec::new() },
             readback,
@@ -173,9 +195,19 @@ impl<T: Pod> Mapped<T> {
     }
 
     /// Where `slot`'s region starts in the buffer.
+    ///
+    /// # Panics
+    ///
+    /// For another slot than the one a [`for_slot`](Self::for_slot) region is of.
     #[must_use]
     pub fn offset(&self, slot: Slot) -> u64 {
-        self.stride * u64::from(slot.index)
+        match self.only {
+            None => self.stride * u64::from(slot.index),
+            Some(only) => {
+                assert_eq!(slot.index, only, "a region of slot {only} reached from slot {}", slot.index);
+                0
+            }
+        }
     }
 
     #[must_use]

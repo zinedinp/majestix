@@ -2,7 +2,7 @@
 
 use numerobis::elem::Pod;
 
-use super::{Backend, Compute, Features, Graphics, Resource, Result, View};
+use super::{Backend, Compute, Features, Graphics, Resource, Result, Slot, View};
 use crate::desc::{
     BufferDesc, BufferUsage, Format, LayoutEntry, Memory, PassDesc, Priority, SamplerDesc, TextureDesc,
     TextureUsage,
@@ -93,6 +93,15 @@ pub trait Device<B: Backend>: Clone {
         len: usize,
         usage: BufferUsage,
     ) -> Result<B::Mapped<T>, B>;
+
+    /// `len` `T`s that only frames of `slot` reach, written by the CPU: a
+    /// ring of one region, for what grows slot by slot. Its
+    /// [`offset`](super::Mapped::offset) is 0.
+    ///
+    /// # Errors
+    ///
+    /// Out of memory.
+    fn create_mapped_for<T: Pod>(&self, slot: Slot, len: usize, usage: BufferUsage) -> Result<B::Mapped<T>, B>;
 
     /// A ring of `len` `T`s per slot of `frames` that the GPU writes
     /// (copies, storage) and the CPU reads once the frame has finished.

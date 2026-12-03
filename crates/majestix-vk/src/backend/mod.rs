@@ -271,6 +271,15 @@ impl b::Device<Vulkan> for Device {
         Mapped::new(self, frames, len, convert::buffer_usage(usage), MemoryUse::Upload)
     }
 
+    fn create_mapped_for<T: Pod>(&self, slot: Slot, len: usize, usage: BufferUsage) -> Result<Mapped<T>> {
+        let slot = crate::Slot {
+            device: self.shared.id,
+            index: slot.index,
+            count: slot.count,
+        };
+        Mapped::for_slot(self, slot, len, convert::buffer_usage(usage), MemoryUse::Upload)
+    }
+
     fn create_readback<T: Pod>(&self, frames: &Frames, len: usize, usage: BufferUsage) -> Result<Mapped<T>> {
         Mapped::new(self, frames, len, convert::buffer_usage(usage), MemoryUse::Readback)
     }
