@@ -5,7 +5,7 @@
 use numerobis::elem::{Pod, as_bytes};
 
 use super::{Backend, Barrier, Result};
-use crate::desc::{Access, BufferCopy, Filter, IndexType, PassDesc, Rect, Region, Viewport};
+use crate::desc::{Access, BufferCopy, ClearValue, Filter, IndexType, PassDesc, Rect, Region, Viewport};
 
 /// What is recorded inside and outside passes alike.
 pub trait Commands<B: Backend> {
@@ -88,6 +88,11 @@ pub trait Recording<'a, B: Backend>: Commands<B> + Sized {
         dst_region: Region,
         filter: Filter,
     );
+
+    /// Every mip and layer of `texture` (in [`Access::COPY_WRITE`], made
+    /// with [`TextureUsage::COPY_DST`](crate::desc::TextureUsage)) set to
+    /// `value`: a colour for colour formats, a depth for depth ones.
+    fn clear_texture(&mut self, texture: B::Texture, value: ClearValue);
 
     /// Makes mips `1..` of `texture` from mip 0, which was last used as
     /// `before`; every mip leaves for `after`.

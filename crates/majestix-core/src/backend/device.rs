@@ -20,6 +20,18 @@ pub trait Device<B: Backend>: Clone {
     /// into each other with `filter`.
     fn can_blit(&self, format: Format, filter: Filter) -> bool;
 
+    /// Whether textures of `format` sample with [`Filter::Linear`].
+    fn can_filter(&self, format: Format) -> bool;
+
+    /// Whether drawing into `format` blends.
+    fn can_blend(&self, format: Format) -> bool;
+
+    /// Names `pipeline` for debuggers and crash dumps; nothing where the
+    /// backend has no names.
+    fn name_pipeline(&self, pipeline: B::Pipeline, name: &str) {
+        let _ = (pipeline, name);
+    }
+
     /// A buffer, undefined until written.
     ///
     /// # Errors

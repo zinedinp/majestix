@@ -10,7 +10,7 @@ use majestix_core::backend::{
     Mapped, Recording, Resource, Shader, Slot, Staging, View,
 };
 use majestix_core::desc::{
-    Access, BindingKind, BufferCopy, BufferDesc, BufferUsage, ColorTarget, Compare, DepthTest,
+    Access, BindingKind, BufferCopy, BufferDesc, BufferUsage, ClearValue, ColorTarget, Compare, DepthTest,
     Extent, Filter, Format, IndexType, LayoutEntry, Load, Memory, PassDesc, Priority, Rate, Region,
     SamplerDesc, Store, TextureDesc, TextureUsage, VertexAttribute, VertexBinding,
 };
@@ -49,7 +49,7 @@ fn shader<B: Shaders>(name: Name) -> Shader<'static, B> {
 /// A case: `false` when the device lacks what it needs.
 type Case<B> = (&'static str, fn(&<B as Backend>::Device, &mut <B as Backend>::Frames) -> bool);
 
-fn cases<B: Shaders>() -> [Case<B>; 9] {
+fn cases<B: Shaders>() -> [Case<B>; 10] {
     [
         ("rows and push constants", rows_and_push_constants::<B>),
         ("textures through sets", textures_through_sets::<B>),
@@ -60,6 +60,7 @@ fn cases<B: Shaders>() -> [Case<B>; 9] {
         ("compute fills storage", compute_fills_storage::<B>),
         ("arena ranges", arena_ranges::<B>),
         ("a mapped region of one slot", mapped_region_of_a_slot::<B>),
+        ("textures cleared outside passes", textures_cleared::<B>),
     ]
 }
 
@@ -621,6 +622,108 @@ fn arena_ranges<B: Shaders>(device: &B::Device, frames: &mut B::Frames) -> bool 
         arena.free(b);
         run_frame::<B, _>(frames, |_, _| {}, |_| ());
         assert!(arena.is_unused(), "{memory:?}: every range back");
+    }
+    true
+}
+
+/// A depth texture cleared to 0.7 outside a pass hides a far red quad
+/// below a near green one (at either depth range: 0.25 and 0.75 land at
+/// 0.625 and 0.875 where depth runs from -1); colour, unsigned and signed
+/// textures cleared read back their values.
+fn textures_cleared<B: Shaders>(device: &B::Device, frames: &mut B::Frames) -> bool {
+    assert!(device.can_filter(Format::Rgba8Unorm) && !device.can_filter(Format::R32Uint));
+    assert!(device.can_blend(Format::Rgba8Unorm) && !device.can_blend(Format::R32Sint));
+    let Some(format) = [Format::D32Sfloat, Format::D24UnormS8Uint, Format::D16Unorm]
+        .into_iter()
+        .find(|&f| device.supports(f, TextureUsage::DEPTH_TARGET))
+    else {
+        return false;
+    };
+    let depth_texture = device
+        .create_texture(&TextureDesc::d2(
+            format,
+            SIZE,
+            SIZE,
+            TextureUsage::DEPTH_TARGET | TextureUsage::COPY_DST,
+        ))
+        .expect("a depth texture");
+    let (drawn, target) = color_target::<B>(device, Some(depth_texture));
+    let pipeline = quad_pipeline::<B>(device, Some(format));
+    let usage = TextureUsage::COPY_SRC | TextureUsage::COPY_DST;
+    let cleared: Vec<(B::Texture, [f32; 4])> = [
+        (Format::Rgba8Unorm, [1.0, 0.0, 0.0, 1.0]),
+        (Format::R32Uint, [7.0, 0.0, 0.0, 0.0]),
+        (Format::R32Sint, [-5.0, 0.0, 0.0, 0.0]),
+    ]
+    .into_iter()
+    .map(|(f, value)| {
+        let texture = device
+            .create_texture(&TextureDesc::d2(f, SIZE, SIZE, usage))
+            .expect("a texture");
+        (texture, value)
+    })
+    .collect();
+    let mut readback = device
+        .create_readback::<[u8; 4]>(frames, 4 * TEXELS, BufferUsage::COPY_DST)
+        .expect("a readback ring");
+    let (to, at) = (readback.buffer(), readback.offset(SLOT));
+    let whole = Region::whole(Extent::new(SIZE, SIZE));
+    let read = run_frame::<B, _>(
+        frames,
+        |_, rec| {
+            let mut first: Vec<Barrier<B>> = cleared
+                .iter()
+                .map(|&(t, _)| Barrier::discard(t, Access::NONE, Access::COPY_WRITE))
+                .collect();
+            first.push(Barrier::discard(depth_texture, Access::NONE, Access::COPY_WRITE));
+            first.push(Barrier::texture(drawn, Access::NONE, Access::COLOR_WRITE));
+            rec.barrier(&first);
+            rec.clear_texture(depth_texture, ClearValue::Depth(0.7));
+            for &(texture, value) in &cleared {
+                rec.clear_texture(texture, ClearValue::Color(value));
+            }
+            let mut next: Vec<Barrier<B>> = cleared
+                .iter()
+                .map(|&(t, _)| Barrier::texture(t, Access::COPY_WRITE, Access::COPY_READ))
+                .collect();
+            next.push(Barrier::texture(depth_texture, Access::COPY_WRITE, Access::DEPTH_WRITE));
+            rec.barrier(&next);
+            {
+                let desc = PassDesc {
+                    colors: &[(Load::ClearColor([0.0, 0.0, 0.0, 1.0]), Store::Keep)],
+                    depth: Some((Load::Keep, Store::DontCare)),
+                };
+                let mut pass = rec.begin_pass(&target, &desc);
+                pass.bind_pipeline(pipeline);
+                pass.push(0, &quad([-1.0, -1.0, 1.0, 0.0], [0.0, 1.0, 0.0, 1.0], 0.25));
+                pass.draw(6, 1, 0, 0);
+                pass.push(0, &quad([-1.0, 0.0, 1.0, 1.0], [1.0, 0.0, 0.0, 1.0], 0.75));
+                pass.draw(6, 1, 0, 0);
+            }
+            rec.barrier(&[Barrier::texture(drawn, Access::COLOR_WRITE, Access::COPY_READ)]);
+            let bytes = u64::from(SIZE * SIZE * 4);
+            rec.copy_texture_to_buffer(drawn, whole, to, at);
+            for (i, &(texture, _)) in (1u64..).zip(&cleared) {
+                rec.copy_texture_to_buffer(texture, whole, to, at + i * bytes);
+            }
+            rec.barrier(&[Barrier::buffer(to, Access::COPY_WRITE, Access::HOST_READ)]);
+        },
+        |frame| readback.read(frame).to_vec(),
+    );
+    for y in 0..SIZE {
+        let want = if y < SIZE / 2 { GREEN } else { BLACK };
+        assert!(row(&read, y).iter().all(|&t| t == want), "row {y}: {:?}", row(&read, y));
+    }
+    let part = |i: usize| &read[i * TEXELS..(i + 1) * TEXELS];
+    assert!(part(1).iter().all(|&t| t == RED), "colour: {:?}", part(1));
+    assert!(part(2).iter().all(|&t| u32::from_le_bytes(t) == 7), "unsigned: {:?}", part(2));
+    assert!(part(3).iter().all(|&t| i32::from_le_bytes(t) == -5), "signed: {:?}", part(3));
+    device.retire_pipeline(pipeline);
+    device.retire_target(target);
+    device.retire_texture(drawn);
+    device.retire_texture(depth_texture);
+    for (texture, _) in cleared {
+        device.retire_texture(texture);
     }
     true
 }

@@ -57,24 +57,31 @@ const fn ops(load: Load, store: Store) -> (vk::AttachmentLoadOp, vk::AttachmentS
 
 fn clear(load: Load, format: Format) -> vk::ClearValue {
     match load {
-        Load::ClearColor(c) if format.class() == Class::Uint => {
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "integer clear values"
-            )]
-            let uint32 = c.map(|v| v as u32);
-            vk::ClearValue {
-                color: vk::ClearColorValue { uint32 },
-            }
-        }
-        Load::ClearColor(float32) => vk::ClearValue {
-            color: vk::ClearColorValue { float32 },
+        Load::ClearColor(c) => vk::ClearValue {
+            color: clear_color(c, format),
         },
         Load::ClearDepth(depth) => vk::ClearValue {
             depth_stencil: vk::ClearDepthStencilValue { depth, stencil: 0 },
         },
         Load::Keep | Load::DontCare => vk::ClearValue::default(),
+    }
+}
+
+/// `c` as a clear colour of `format`'s class: integers saturating.
+pub(crate) fn clear_color(c: [f32; 4], format: Format) -> vk::ClearColorValue {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "integer clear values, saturating"
+    )]
+    match format.class() {
+        Class::Uint => vk::ClearColorValue {
+            uint32: c.map(|v| v as u32),
+        },
+        Class::Sint => vk::ClearColorValue {
+            int32: c.map(|v| v as i32),
+        },
+        Class::Float | Class::Depth | Class::DepthStencil => vk::ClearColorValue { float32: c },
     }
 }
 

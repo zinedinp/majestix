@@ -5,7 +5,7 @@
 use majestix_core::backend::{self as b, Backend, Barrier, Features, Slot};
 use majestix_core::arena::Range;
 use majestix_core::desc::{
-    Access, BufferCopy, BufferDesc, BufferUsage, Class, Extent, Filter, Format, IndexType, LayoutEntry,
+    Access, BufferCopy, BufferDesc, BufferUsage, Class, ClearValue, Extent, Filter, Format, IndexType, LayoutEntry,
     Memory, PassDesc, Priority, Rect, Region, SamplerDesc, TextureDesc, TextureUsage, Transition,
     Viewport,
 };
@@ -116,9 +116,83 @@ impl Device {
     pub fn can_blit(&self, format: Format, filter: Filter) -> bool {
         match format.class() {
             Class::Depth | Class::DepthStencil => filter == Filter::Nearest,
-            Class::Uint => filter == Filter::Nearest && self.supports(format, TextureUsage::COLOR_TARGET),
+            Class::Uint | Class::Sint => {
+                filter == Filter::Nearest && self.supports(format, TextureUsage::COLOR_TARGET)
+            }
             Class::Float => self.supports(format, TextureUsage::COLOR_TARGET),
         }
+    }
+
+    /// Whether textures of `format` sample linearly: not integers, nor
+    /// 32-bit floats and depth on GLES 3.0.
+    #[must_use]
+    pub fn can_filter(&self, format: Format) -> bool {
+        let es = self.plan().offer.info.version.api == Api::Es;
+        let float32 = matches!(
+            format,
+            Format::R32Sfloat | Format::Rg32Sfloat | Format::Rgb32Sfloat | Format::Rgba32Sfloat
+        );
+        !format.is_integer() && !(es && (float32 || format.is_depth())) && self.supports(format, TextureUsage::SAMPLED)
+    }
+
+    /// Whether drawing into `format` blends: colour that can be drawn into
+    /// and isn't read as integers.
+    #[must_use]
+    pub fn can_blend(&self, format: Format) -> bool {
+        !format.is_integer() && self.supports(format, TextureUsage::COLOR_TARGET)
+    }
+
+    /// Whether `format` can be drawn into: what GL 3.3 and GLES 3.0 require
+    /// of every driver (GLES draws into floats only with an extension).
+    fn renderable(format: Format, es: bool) -> bool {
+        use Format as F;
+        match format {
+            F::R16Sfloat
+            | F::Rg16Sfloat
+            | F::Rgba16Sfloat
+            | F::R32Sfloat
+            | F::Rg32Sfloat
+            | F::Rgba32Sfloat
+            | F::B10g11r11Ufloat
+            | F::R16Unorm
+            | F::Rg16Unorm
+            | F::Rgba16Unorm => !es,
+            F::Rgb8Unorm | F::R4g4b4a4Unorm => es,
+            F::R8Snorm
+            | F::Rg8Snorm
+            | F::Rgb8Snorm
+            | F::Rgba8Snorm
+            | F::R16Snorm
+            | F::Rg16Snorm
+            | F::Rgb16Snorm
+            | F::Rgba16Snorm
+            | F::Rgb16Unorm
+            | F::Rgb16Sfloat
+            | F::Rgb32Uint
+            | F::Rgb32Sint
+            | F::Rgb32Sfloat
+            | F::E5b9g9r9Ufloat
+            | F::A1r5g5b5Unorm => false,
+            _ => true,
+        }
+    }
+
+    /// Whether GLES 3.0 has `format` at all: not the 16-bit normalised
+    /// ones, nor GL's `RGB5_A1` layout.
+    fn in_es(format: Format) -> bool {
+        use Format as F;
+        !matches!(
+            format,
+            F::R16Unorm
+                | F::Rg16Unorm
+                | F::Rgb16Unorm
+                | F::Rgba16Unorm
+                | F::R16Snorm
+                | F::Rg16Snorm
+                | F::Rgb16Snorm
+                | F::Rgba16Snorm
+                | F::A1r5g5b5Unorm
+        )
     }
 
     /// Whether textures of `format` can be made for `usage`: what GL 3.3
@@ -133,20 +207,11 @@ impl Device {
         if depth {
             return !usage.intersects(TextureUsage::COLOR_TARGET.with(TextureUsage::STORAGE));
         }
-        if usage.contains(TextureUsage::COLOR_TARGET) {
-            let float = matches!(
-                format,
-                Format::R16Sfloat
-                    | Format::Rg16Sfloat
-                    | Format::Rgba16Sfloat
-                    | Format::R32Sfloat
-                    | Format::Rg32Sfloat
-                    | Format::Rgba32Sfloat
-                    | Format::Rgba16Unorm
-            );
-            if format == Format::Rgb32Sfloat || (es && float) {
-                return false;
-            }
+        if es && !Self::in_es(format) {
+            return false;
+        }
+        if usage.contains(TextureUsage::COLOR_TARGET) && !Self::renderable(format, es) {
+            return false;
         }
         if usage.contains(TextureUsage::STORAGE) {
             let image = matches!(
@@ -165,7 +230,7 @@ impl Device {
                 return false;
             }
         }
-        !(es && format == Format::Rgba16Unorm)
+        true
     }
 }
 
@@ -180,6 +245,14 @@ impl b::Device<OpenGl> for Device {
 
     fn can_blit(&self, format: Format, filter: Filter) -> bool {
         Self::can_blit(self, format, filter)
+    }
+
+    fn can_filter(&self, format: Format) -> bool {
+        Self::can_filter(self, format)
+    }
+
+    fn can_blend(&self, format: Format) -> bool {
+        Self::can_blend(self, format)
     }
 
     fn create_buffer(&self, desc: &BufferDesc) -> crate::Result<Buffer> {
@@ -390,6 +463,10 @@ impl<'a> b::Recording<'a, OpenGl> for Recording<'a> {
 
     fn blit_texture(&mut self, src: Texture, src_region: Region, dst: Texture, dst_region: Region, filter: Filter) {
         Self::blit_texture(self, src, src_region, dst, dst_region, filter);
+    }
+
+    fn clear_texture(&mut self, texture: Texture, value: ClearValue) {
+        Self::clear_texture(self, texture, value);
     }
 
     fn generate_mips(&mut self, texture: Texture, before: Access, _after: Access) {

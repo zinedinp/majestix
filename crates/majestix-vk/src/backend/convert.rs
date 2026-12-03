@@ -135,6 +135,7 @@ const fn factor(f: Factor) -> vk::BlendFactor {
         Factor::OneMinusDstAlpha => vk::BlendFactor::ONE_MINUS_DST_ALPHA,
         Factor::ConstantColor => vk::BlendFactor::CONSTANT_COLOR,
         Factor::OneMinusConstantColor => vk::BlendFactor::ONE_MINUS_CONSTANT_COLOR,
+        Factor::SrcAlphaSaturate => vk::BlendFactor::SRC_ALPHA_SATURATE,
     }
 }
 

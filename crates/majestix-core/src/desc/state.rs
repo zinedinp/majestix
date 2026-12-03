@@ -73,6 +73,8 @@ pub enum Factor {
     OneMinusDstAlpha,
     ConstantColor,
     OneMinusConstantColor,
+    /// `min(src.a, 1 - dst.a)` for colour, 1 for alpha.
+    SrcAlphaSaturate,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]

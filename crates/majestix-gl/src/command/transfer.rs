@@ -1,7 +1,9 @@
 //! Copies and fills, run in order with the frame's other commands.
 
 use glow::HasContext;
-use majestix_core::desc::{BufferCopy, BufferUsage, Class, Dimension, Filter, Region, TextureUsage};
+use majestix_core::desc::{
+    BufferCopy, BufferUsage, Class, ClearValue, Dimension, Filter, Format, Region, TextureUsage,
+};
 use numerobis::elem::{Pod, as_bytes};
 
 use super::Recording;
@@ -179,7 +181,7 @@ impl Recording<'_> {
                 glow::DEPTH_STENCIL_ATTACHMENT,
             ),
             Class::Depth => (glow::DEPTH_BUFFER_BIT, glow::DEPTH_ATTACHMENT),
-            Class::Float | Class::Uint => (glow::COLOR_BUFFER_BIT, glow::COLOR_ATTACHMENT0),
+            Class::Float | Class::Uint | Class::Sint => (glow::COLOR_BUFFER_BIT, glow::COLOR_ATTACHMENT0),
         };
         let gl = device.gl();
         let desktop = device.plan().offer.info.version.api == numerobis::gl::Api::Gl;
@@ -218,6 +220,69 @@ impl Recording<'_> {
     }
 
 
+    /// Every mip and layer (or slice) of `texture` set to `value`, through
+    /// a framebuffer of its own.
+    ///
+    /// # Panics
+    ///
+    /// For a stale texture, one without `COPY_DST`, or a colour for depth
+    /// and the other way round.
+    pub fn clear_texture(&mut self, texture: Texture, value: ClearValue) {
+        let device = self.0.device;
+        device.check(texture.id, "texture");
+        assert!(texture.usage.contains(TextureUsage::COPY_DST), "a clear of a texture without COPY_DST");
+        let class = texture.format.class();
+        assert_eq!(
+            matches!(value, ClearValue::Depth(_)),
+            texture.format.is_depth(),
+            "a depth clear for depth alone"
+        );
+        let point = match class {
+            Class::DepthStencil => glow::DEPTH_STENCIL_ATTACHMENT,
+            Class::Depth => glow::DEPTH_ATTACHMENT,
+            Class::Float | Class::Uint | Class::Sint => glow::COLOR_ATTACHMENT0,
+        };
+        let gl = device.gl();
+        // SAFETY: a temporary framebuffer over a live texture, deleted
+        // here; the write masks opened and no scissor, which passes and
+        // pipelines set again.
+        unsafe {
+            let fbo = gl.create_framebuffer().expect("a framebuffer name");
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(fbo));
+            if point == glow::COLOR_ATTACHMENT0 {
+                gl.draw_buffers(&[glow::COLOR_ATTACHMENT0]);
+            }
+            gl.disable(glow::SCISSOR_TEST);
+            gl.color_mask(true, true, true, true);
+            gl.depth_mask(true);
+            for mip in 0..texture.mips {
+                let layers = if texture.dimension == Dimension::D3 {
+                    (texture.extent.depth >> mip).max(1)
+                } else {
+                    texture.layers
+                };
+                for layer in 0..layers {
+                    let region = Region {
+                        mip,
+                        layer,
+                        z: layer,
+                        ..Region::whole(texture.extent)
+                    };
+                    attach(gl, glow::DRAW_FRAMEBUFFER, point, texture, region);
+                    match value {
+                        ClearValue::Color(c) => clear_color(gl, 0, c, texture.format),
+                        ClearValue::Depth(d) if class == Class::DepthStencil => {
+                            gl.clear_buffer_depth_stencil(glow::DEPTH_STENCIL, 0, d, 0);
+                        }
+                        ClearValue::Depth(d) => gl.clear_buffer_f32_slice(glow::DEPTH, 0, &[d]),
+                    }
+                }
+            }
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
+            gl.delete_framebuffer(fbo);
+        }
+    }
+
     /// Fills mips 1.. of `texture` from mip 0, filtered.
     ///
     /// # Panics
@@ -232,6 +297,30 @@ impl Recording<'_> {
             gl.bind_texture(target, Some(texture.raw));
             gl.generate_mipmap(target);
             gl.bind_texture(target, None);
+        }
+    }
+}
+
+/// Clears colour attachment `index` of the bound draw framebuffer to `c`,
+/// as `format`'s class takes it: integers saturating.
+///
+/// # Safety
+///
+/// A draw framebuffer with that attachment is bound.
+pub(crate) unsafe fn clear_color(gl: &glow::Context, index: u32, c: [f32; 4], format: Format) {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "integer clear values, saturating"
+    )]
+    // SAFETY: the caller's promise.
+    unsafe {
+        match format.class() {
+            Class::Uint => gl.clear_buffer_u32_slice(glow::COLOR, index, &c.map(|v| v as u32)),
+            Class::Sint => gl.clear_buffer_i32_slice(glow::COLOR, index, &c.map(|v| v as i32)),
+            Class::Float | Class::Depth | Class::DepthStencil => {
+                gl.clear_buffer_f32_slice(glow::COLOR, index, &c);
+            }
         }
     }
 }

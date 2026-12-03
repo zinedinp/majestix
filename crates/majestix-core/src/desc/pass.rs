@@ -22,6 +22,15 @@ pub enum Store {
     DontCare,
 }
 
+/// What a texture is cleared to outside a pass.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ClearValue {
+    /// A colour; integer formats take it converted, saturating.
+    Color([f32; 4]),
+    /// A depth (and stencil 0).
+    Depth(f32),
+}
+
 /// What a pass does with its attachments.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PassDesc<'a> {

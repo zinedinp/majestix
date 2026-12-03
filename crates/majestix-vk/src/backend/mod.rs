@@ -21,7 +21,7 @@ use ash::vk;
 use majestix_core::backend::{self as b, Backend, Barrier, Features, Slot, View};
 use majestix_core::arena::Range;
 use majestix_core::desc::{
-    Access, BufferCopy, BufferDesc, BufferUsage, Extent, Filter, Format, IndexType, LayoutEntry,
+    Access, BufferCopy, BufferDesc, BufferUsage, ClearValue, Extent, Filter, Format, IndexType, LayoutEntry,
     Memory, PassDesc, Priority, Rect, Region, SamplerDesc, TextureDesc, TextureUsage, Transition,
     Viewport,
 };
@@ -175,6 +175,22 @@ impl Device {
             .contains(needs)
     }
 
+    /// Whether optimal-tiling images of `format` sample linearly.
+    #[must_use]
+    pub fn can_filter(&self, format: Format) -> bool {
+        self.format_properties(crate::format::from_desc(format))
+            .optimal_tiling_features
+            .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR)
+    }
+
+    /// Whether drawing into optimal-tiling images of `format` blends.
+    #[must_use]
+    pub fn can_blend(&self, format: Format) -> bool {
+        self.format_properties(crate::format::from_desc(format))
+            .optimal_tiling_features
+            .contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND)
+    }
+
     /// Whether optimal-tiling images of `format` can be made for `usage`
     /// (copies are taken as always possible, as on 1.0).
     #[must_use]
@@ -233,6 +249,19 @@ impl b::Device<Vulkan> for Device {
 
     fn can_blit(&self, format: Format, filter: Filter) -> bool {
         Self::can_blit(self, format, filter)
+    }
+
+    fn can_filter(&self, format: Format) -> bool {
+        Self::can_filter(self, format)
+    }
+
+    fn can_blend(&self, format: Format) -> bool {
+        Self::can_blend(self, format)
+    }
+
+    fn name_pipeline(&self, pipeline: Pipeline, name: &str) {
+        // A name is for debuggers: one the driver refuses is left out.
+        let _ = self.name(&pipeline, name);
     }
 
     fn create_buffer(&self, desc: &BufferDesc) -> Result<Buffer> {
@@ -634,6 +663,21 @@ impl<'a> b::Recording<'a, Vulkan> for Recording<'a> {
             &[blit],
             convert::filter(filter),
         );
+    }
+
+    fn clear_texture(&mut self, texture: Texture, value: ClearValue) {
+        let layout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+        let range = texture.image.whole();
+        match value {
+            ClearValue::Color(c) => {
+                let color = target::clear_color(c, texture.format);
+                self.clear_color_image(texture.image, layout, color, &[range]);
+            }
+            ClearValue::Depth(depth) => {
+                let value = vk::ClearDepthStencilValue { depth, stencil: 0 };
+                self.clear_depth_stencil_image(texture.image, layout, value, &[range]);
+            }
+        }
     }
 
     fn generate_mips(&mut self, texture: Texture, before: Access, after: Access) {

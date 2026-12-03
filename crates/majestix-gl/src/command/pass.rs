@@ -46,13 +46,7 @@ impl<'a> Recording<'a> {
                 let point = glow::COLOR_ATTACHMENT0 + i;
                 match load {
                     Load::ClearColor(c) => {
-                        if format.class() == Class::Uint {
-                            #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "integer clear values")]
-                            let u = c.map(|v| v as u32);
-                            gl.clear_buffer_u32_slice(glow::COLOR, i, &u);
-                        } else {
-                            gl.clear_buffer_f32_slice(glow::COLOR, i, &c);
-                        }
+                        super::transfer::clear_color(gl, i, c, *format);
                     }
                     Load::DontCare => invalidate.push(point),
                     Load::Keep | Load::ClearDepth(_) => {}
