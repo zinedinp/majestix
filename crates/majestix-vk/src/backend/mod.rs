@@ -844,16 +844,39 @@ impl b::Acquired<Vulkan> for Acquired {
     }
 }
 
+/// The stages that may be the first to touch an acquired image of `usage`:
+/// the submit waits for the image there, so a frame's uploads start earlier
+/// unless a copy may write the image too.
+fn first_stages(usage: vk::ImageUsageFlags) -> vk::PipelineStageFlags {
+    let mut stages = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT;
+    if usage.contains(vk::ImageUsageFlags::TRANSFER_DST) {
+        stages |= vk::PipelineStageFlags::TRANSFER;
+    }
+    if usage.contains(vk::ImageUsageFlags::STORAGE) {
+        stages |= vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::COMPUTE_SHADER;
+    }
+    stages
+}
+
 impl b::Presenter<Vulkan> for Presenter {
     fn acquire(&mut self, frame: &Frame<'_>, window: Extent) -> Result<Option<Acquired>> {
         let window = numerobis::vulkan::swapchain::Extent::new(window.width, window.height);
         Self::acquire(self, frame, window)
     }
 
-    fn present(&mut self, frame: Frame<'_>, recorded: Recorded, acquired: Acquired) -> Result<()> {
+    fn textures(&self) -> Vec<Texture> {
+        let views = self.views();
+        self.images().iter().zip(views).map(|(&i, &v)| Texture::of_swapchain(i, v)).collect()
+    }
+
+    fn submit(&mut self, frame: Frame<'_>, recorded: Recorded, acquired: &Acquired) -> Result<()> {
         let queue = frame.queue();
-        let stages = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT | vk::PipelineStageFlags::TRANSFER;
-        frame.submit(&queue, [recorded], &[(acquired.wait, stages)], &[acquired.signal])?;
+        let stages = first_stages(acquired.image.usage());
+        frame.submit(&queue, [recorded], &[(acquired.wait, stages)], &[acquired.signal])
+    }
+
+    fn show(&mut self, acquired: Acquired) -> Result<()> {
+        let queue = self.queue.clone();
         Self::present(self, &queue, acquired)
     }
 

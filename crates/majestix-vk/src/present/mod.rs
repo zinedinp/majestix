@@ -106,6 +106,8 @@ pub struct Acquired {
 /// The swapchain of one surface.
 pub struct Presenter {
     device: Device,
+    /// The frames' queue, which the backend traits present on.
+    pub(crate) queue: Queue,
     surface_fns: ash::khr::surface::Instance,
     fns: Arc<ash::khr::swapchain::Device>,
     surface: vk::SurfaceKHR,
@@ -191,6 +193,7 @@ impl Presenter {
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             device: device.clone(),
+            queue: frames.queue.clone(),
             surface_fns: ash::khr::surface::Instance::new(entry, &s.instance),
             fns,
             surface,
@@ -269,6 +272,16 @@ impl Presenter {
             return &c.images;
         }
         self.chain.as_ref().map_or(&[], |c| &c.images)
+    }
+
+    /// [`images`](Self::images)' views, the presenter's own.
+    #[must_use]
+    pub fn views(&self) -> &[ImageView] {
+        #[cfg(windows)]
+        if let Some(c) = &self.dxgi.chain {
+            return &c.views;
+        }
+        self.chain.as_ref().map_or(&[], |c| &c.views)
     }
 
     /// Lets [`PresentConfig::dynamic_hdr`] present through DXGI on window

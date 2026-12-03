@@ -7,8 +7,10 @@
 mod common;
 
 use std::ptr;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use common::{ERRORS, LEGACY, MODERN, gpu_with};
+use majestix_core::backend;
 use majestix_vk::numerobis::vulkan::Capability as Cap;
 use majestix_vk::ash::{self, vk};
 use majestix_vk::numerobis::keinbonus::cicp::ColourPrimaries;
@@ -23,6 +25,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos,
     WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
+
+/// One test at a time: an Intel driver (Arc, 101.9175) crashes or hangs now
+/// and then when one thread makes a swapchain while another goes through DXGI.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn serial() -> MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// A hidden 256 x 256 window of a class registered once.
 fn window() -> (HWND, isize) {
@@ -59,6 +69,7 @@ fn window() -> (HWND, isize) {
 
 #[test]
 fn present_and_recreate() {
+    let _serial = serial();
     // Both routes, each asking for HDR metadata too (taken where offered).
     let modern: Vec<Cap> = MODERN.iter().copied().chain([Cap::HdrMetadata]).collect();
     let legacy: Vec<Cap> = LEGACY.iter().copied().chain([Cap::HdrMetadata]).collect();
@@ -173,15 +184,23 @@ fn present_and_recreate() {
                 ..Barriers::default()
             });
             let recorded = rec.finish().unwrap();
-            frame
-                .submit(
-                    gpu.queue(),
-                    [recorded],
-                    &[(acquired.wait, vk::PipelineStageFlags::TRANSFER)],
-                    &[acquired.signal],
-                )
-                .unwrap();
-            presenter.present(gpu.queue(), acquired).unwrap();
+            if n % 2 == 0 {
+                frame
+                    .submit(
+                        gpu.queue(),
+                        [recorded],
+                        &[(acquired.wait, vk::PipelineStageFlags::TRANSFER)],
+                        &[acquired.signal],
+                    )
+                    .unwrap();
+                presenter.present(gpu.queue(), acquired).unwrap();
+            } else {
+                // As a renderer generic over the backend does it.
+                let textures = backend::Presenter::textures(&presenter);
+                assert_eq!(textures[acquired.index as usize], backend::Acquired::texture(&acquired));
+                backend::Presenter::submit(&mut presenter, frame, recorded, &acquired).unwrap();
+                backend::Presenter::show(&mut presenter, acquired).unwrap();
+            }
             shown += 1;
         }
         assert!(shown >= 10, "only {shown} frames presented");
@@ -208,6 +227,7 @@ fn present_and_recreate() {
 #[test]
 fn dynamic_hdr_through_dxgi() {
     use majestix_vk::numerobis::vulkan::swapchain::{Encoding, Output, Precision};
+    let _serial = serial();
     let wanted: Vec<Cap> = MODERN
         .iter()
         .copied()

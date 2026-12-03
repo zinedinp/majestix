@@ -570,8 +570,16 @@ impl b::Presenter<OpenGl> for Presenter {
         Self::acquire(self, frame, window)
     }
 
-    fn present(&mut self, frame: Frame<'_>, recorded: Recorded, acquired: Acquired) -> crate::Result<()> {
-        Self::present(self, frame, recorded, acquired)
+    fn textures(&self) -> Vec<Texture> {
+        self.texture().into_iter().collect()
+    }
+
+    fn submit(&mut self, frame: Frame<'_>, recorded: Recorded, acquired: &Acquired) -> crate::Result<()> {
+        Self::submit(self, frame, recorded, acquired)
+    }
+
+    fn show(&mut self, acquired: Acquired) -> crate::Result<()> {
+        Self::show(self, acquired)
     }
 
     fn invalidate(&mut self) {}

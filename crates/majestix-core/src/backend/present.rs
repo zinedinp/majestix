@@ -25,13 +25,35 @@ pub trait Presenter<B: Backend> {
     /// The window or device was lost.
     fn acquire(&mut self, frame: &B::Frame<'_>, window: Extent) -> Result<Option<B::Acquired>, B>;
 
+    /// The window's images, by [`Acquired::index`]; none before the first
+    /// [`acquire`](Self::acquire).
+    fn textures(&self) -> Vec<B::Texture>;
+
     /// Submits `frame` with `recorded`, which leaves the image in
-    /// [`Access::PRESENT`](crate::desc::Access::PRESENT), and shows it.
+    /// [`Access::PRESENT`](crate::desc::Access::PRESENT);
+    /// [`show`](Self::show) comes next.
+    ///
+    /// # Errors
+    ///
+    /// The device was lost; the image isn't to be shown then.
+    fn submit(&mut self, frame: B::Frame<'_>, recorded: B::Recorded, acquired: &B::Acquired) -> Result<(), B>;
+
+    /// Shows `acquired`, whose frame was [submitted](Self::submit).
     ///
     /// # Errors
     ///
     /// The window or device was lost.
-    fn present(&mut self, frame: B::Frame<'_>, recorded: B::Recorded, acquired: B::Acquired) -> Result<(), B>;
+    fn show(&mut self, acquired: B::Acquired) -> Result<(), B>;
+
+    /// [`submit`](Self::submit), then [`show`](Self::show).
+    ///
+    /// # Errors
+    ///
+    /// As theirs.
+    fn present(&mut self, frame: B::Frame<'_>, recorded: B::Recorded, acquired: B::Acquired) -> Result<(), B> {
+        self.submit(frame, recorded, &acquired)?;
+        self.show(acquired)
+    }
 
     /// The next acquire makes new images (the window changed).
     fn invalidate(&mut self);

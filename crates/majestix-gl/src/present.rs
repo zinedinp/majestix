@@ -86,16 +86,43 @@ impl Presenter {
         Ok(Some(Acquired { texture, extent }))
     }
 
-    /// Shows `acquired` once `frame` is submitted with `recorded`.
+    /// The texture frames draw into; none before the first
+    /// [`acquire`](Self::acquire).
+    #[must_use]
+    pub fn texture(&self) -> Option<Texture> {
+        self.texture
+    }
+
+    /// Blits `acquired` into the window's framebuffer and submits `frame`
+    /// with `recorded`; [`show`](Self::show) swaps it in.
     ///
     /// # Errors
     ///
-    /// When the swap fails or the frame can't be fenced.
-    #[expect(clippy::needless_pass_by_value, reason = "taken, so an image is presented once")]
-    pub fn present(&mut self, frame: Frame<'_>, recorded: Recorded, acquired: Acquired) -> Result<()> {
+    /// When the frame can't be fenced.
+    pub fn submit(&mut self, frame: Frame<'_>, recorded: Recorded, acquired: &Acquired) -> Result<()> {
         blit_to_window(&self.device, acquired.texture, acquired.extent.width, acquired.extent.height);
-        frame.submit(recorded)?;
+        frame.submit(recorded)
+    }
+
+    /// Swaps the window's buffers, showing `acquired`.
+    ///
+    /// # Errors
+    ///
+    /// When the swap fails.
+    #[expect(clippy::needless_pass_by_value, reason = "taken, so an image is presented once")]
+    pub fn show(&mut self, acquired: Acquired) -> Result<()> {
+        let _ = acquired;
         (self.swap)()
+    }
+
+    /// [`submit`](Self::submit), then [`show`](Self::show).
+    ///
+    /// # Errors
+    ///
+    /// As theirs.
+    pub fn present(&mut self, frame: Frame<'_>, recorded: Recorded, acquired: Acquired) -> Result<()> {
+        self.submit(frame, recorded, &acquired)?;
+        self.show(acquired)
     }
 }
 
