@@ -82,6 +82,20 @@ impl<T: Pod> Mapped<T> {
         Self::make(device, (frames.count(), None), len, usage, true)
     }
 
+    /// One region of `len` elements that only frames of `slot` reach,
+    /// written by the GPU and [read](Self::read) back.
+    ///
+    /// # Errors
+    ///
+    /// As [`new`](Self::new).
+    ///
+    /// # Panics
+    ///
+    /// As [`new`](Self::new).
+    pub fn readback_for_slot(device: &Device, slot: Slot, len: usize, usage: BufferUsage) -> Result<Self> {
+        Self::make(device, (slot.count, Some(slot.index)), len, usage, true)
+    }
+
     fn make(
         device: &Device,
         (slots, only): (u32, Option<u32>),

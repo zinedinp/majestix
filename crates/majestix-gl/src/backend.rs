@@ -5,7 +5,7 @@
 use majestix_core::backend::{self as b, Backend, Barrier, Features, Slot};
 use majestix_core::arena::Range;
 use majestix_core::desc::{
-    Access, BufferCopy, BufferDesc, BufferUsage, Extent, Filter, Format, IndexType, LayoutEntry,
+    Access, BufferCopy, BufferDesc, BufferUsage, Class, Extent, Filter, Format, IndexType, LayoutEntry,
     Memory, PassDesc, Priority, Rect, Region, SamplerDesc, TextureDesc, TextureUsage, Transition,
     Viewport,
 };
@@ -109,6 +109,18 @@ impl Device {
         f
     }
 
+    /// Whether textures of `format` can be blitted into each other with
+    /// `filter`: depth and colour that can be drawn into, linearly only
+    /// between normalised or float colour.
+    #[must_use]
+    pub fn can_blit(&self, format: Format, filter: Filter) -> bool {
+        match format.class() {
+            Class::Depth | Class::DepthStencil => filter == Filter::Nearest,
+            Class::Uint => filter == Filter::Nearest && self.supports(format, TextureUsage::COLOR_TARGET),
+            Class::Float => self.supports(format, TextureUsage::COLOR_TARGET),
+        }
+    }
+
     /// Whether textures of `format` can be made for `usage`: what GL 3.3
     /// and GLES 3.0 require of every driver.
     #[must_use]
@@ -164,6 +176,10 @@ impl b::Device<OpenGl> for Device {
 
     fn supports(&self, format: Format, usage: TextureUsage) -> bool {
         Self::supports(self, format, usage)
+    }
+
+    fn can_blit(&self, format: Format, filter: Filter) -> bool {
+        Self::can_blit(self, format, filter)
     }
 
     fn create_buffer(&self, desc: &BufferDesc) -> crate::Result<Buffer> {
@@ -227,6 +243,15 @@ impl b::Device<OpenGl> for Device {
         usage: BufferUsage,
     ) -> crate::Result<Mapped<T>> {
         Mapped::readback(self, frames, len, usage)
+    }
+
+    fn create_readback_for<T: Pod>(
+        &self,
+        slot: majestix_core::backend::Slot,
+        len: usize,
+        usage: BufferUsage,
+    ) -> crate::Result<Mapped<T>> {
+        Mapped::readback_for_slot(self, slot, len, usage)
     }
 
     fn create_staging(&self, frames: &Frames, keep: usize, min: usize) -> Staging {

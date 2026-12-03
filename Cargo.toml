@@ -10,7 +10,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/zinedinp/majestix"
 
 [workspace.dependencies]
-majestix-core = { version = "0.2.1", path = "crates/majestix-core" }
+majestix-core = { version = "^0.3.0", path = "crates/majestix-core" }
 ash = "0.38.0"
 glow = "0.18.0"
 numerobis = { version = "^0.9.1", default-features = false }

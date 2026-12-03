@@ -161,6 +161,20 @@ impl Device {
         f
     }
 
+    /// Whether optimal-tiling images of `format` can be blitted into each
+    /// other with `filter`.
+    #[must_use]
+    pub fn can_blit(&self, format: Format, filter: Filter) -> bool {
+        use vk::FormatFeatureFlags as F;
+        let mut needs = F::BLIT_SRC | F::BLIT_DST;
+        if filter == Filter::Linear {
+            needs |= F::SAMPLED_IMAGE_FILTER_LINEAR;
+        }
+        self.format_properties(crate::format::from_desc(format))
+            .optimal_tiling_features
+            .contains(needs)
+    }
+
     /// Whether optimal-tiling images of `format` can be made for `usage`
     /// (copies are taken as always possible, as on 1.0).
     #[must_use]
@@ -215,6 +229,10 @@ impl b::Device<Vulkan> for Device {
 
     fn supports(&self, format: Format, usage: TextureUsage) -> bool {
         Self::supports(self, format, usage)
+    }
+
+    fn can_blit(&self, format: Format, filter: Filter) -> bool {
+        Self::can_blit(self, format, filter)
     }
 
     fn create_buffer(&self, desc: &BufferDesc) -> Result<Buffer> {
@@ -282,6 +300,15 @@ impl b::Device<Vulkan> for Device {
 
     fn create_readback<T: Pod>(&self, frames: &Frames, len: usize, usage: BufferUsage) -> Result<Mapped<T>> {
         Mapped::new(self, frames, len, convert::buffer_usage(usage), MemoryUse::Readback)
+    }
+
+    fn create_readback_for<T: Pod>(&self, slot: Slot, len: usize, usage: BufferUsage) -> Result<Mapped<T>> {
+        let slot = crate::Slot {
+            device: self.shared.id,
+            index: slot.index,
+            count: slot.count,
+        };
+        Mapped::for_slot(self, slot, len, convert::buffer_usage(usage), MemoryUse::Readback)
     }
 
     fn create_staging(&self, frames: &Frames, keep: usize, min: usize) -> Staging {

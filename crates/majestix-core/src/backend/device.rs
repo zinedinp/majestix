@@ -4,8 +4,8 @@ use numerobis::elem::Pod;
 
 use super::{Backend, Compute, Features, Graphics, Resource, Result, Slot, View};
 use crate::desc::{
-    BufferDesc, BufferUsage, Format, LayoutEntry, Memory, PassDesc, Priority, SamplerDesc, TextureDesc,
-    TextureUsage,
+    BufferDesc, BufferUsage, Filter, Format, LayoutEntry, Memory, PassDesc, Priority, SamplerDesc,
+    TextureDesc, TextureUsage,
 };
 
 /// What makes a backend's resources. Cheap to clone; every clone is the
@@ -15,6 +15,10 @@ pub trait Device<B: Backend>: Clone {
 
     /// Whether textures of `format` can be made for `usage`.
     fn supports(&self, format: Format, usage: TextureUsage) -> bool;
+
+    /// Whether textures of `format` can be [blitted](super::Recording::blit_texture)
+    /// into each other with `filter`.
+    fn can_blit(&self, format: Format, filter: Filter) -> bool;
 
     /// A buffer, undefined until written.
     ///
@@ -115,6 +119,16 @@ pub trait Device<B: Backend>: Clone {
         len: usize,
         usage: BufferUsage,
     ) -> Result<B::Mapped<T>, B>;
+
+    /// `len` `T`s that only frames of `slot` reach, written by the GPU and
+    /// read back as for [`create_readback`](Self::create_readback): a
+    /// ring of one region, for a copy made once. Its
+    /// [`offset`](super::Mapped::offset) is 0.
+    ///
+    /// # Errors
+    ///
+    /// Out of memory.
+    fn create_readback_for<T: Pod>(&self, slot: Slot, len: usize, usage: BufferUsage) -> Result<B::Mapped<T>, B>;
 
     /// Upload space per slot of `frames`, keeping up to `keep` bytes
     /// between frames and growing by at least `min`.

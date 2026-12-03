@@ -450,6 +450,8 @@ fn depth_clears_in_a_pass<B: Shaders>(device: &B::Device, frames: &mut B::Frames
 /// texture, then blitted at half the size with linear filtering into a
 /// third: rows stay where they were.
 fn copies_and_blits<B: Shaders>(device: &B::Device, frames: &mut B::Frames) -> bool {
+    assert!(device.can_blit(Format::Rgba8Unorm, Filter::Linear), "every device blits RGBA8 linearly");
+    assert!(!device.can_blit(Format::Rg8Uint, Filter::Linear), "integers aren't filtered");
     let (drawn, target) = color_target::<B>(device, None);
     let usage = TextureUsage::COPY_SRC | TextureUsage::COPY_DST;
     let copied = device
@@ -548,17 +550,18 @@ fn compute_fills_storage<B: Shaders>(device: &B::Device, frames: &mut B::Frames)
     true
 }
 
-/// A region only one slot reaches starts its buffer; what the CPU writes
-/// there a copy reads.
+/// Regions only one slot reaches start their buffers; what the CPU writes
+/// into one a copy brings into the other, read back.
 fn mapped_region_of_a_slot<B: Shaders>(device: &B::Device, frames: &mut B::Frames) -> bool {
     let mut region = device
         .create_mapped_for::<u32>(SLOT, 64, BufferUsage::COPY_SRC)
         .expect("a mapped region");
     assert_eq!(region.offset(SLOT), 0, "a region of one slot starts its buffer");
     let mut readback = device
-        .create_readback::<u32>(frames, 64, BufferUsage::COPY_DST)
-        .expect("a readback ring");
+        .create_readback_for::<u32>(SLOT, 64, BufferUsage::COPY_DST)
+        .expect("a readback region");
     let (to, at) = (readback.buffer(), readback.offset(SLOT));
+    assert_eq!(at, 0, "a readback region of one slot starts its buffer");
     let words = run_frame::<B, _>(
         frames,
         |frame, rec| {
