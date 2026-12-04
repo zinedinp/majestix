@@ -308,6 +308,22 @@ impl Device {
         unsafe { s.instance.get_physical_device_format_properties(s.physical, format) }
     }
 
+    /// The first of numerobis's depth formats for `wish` the device
+    /// attaches (and samples, where asked) with optimal tiling, by
+    /// majestix-core's name.
+    #[must_use]
+    pub fn depth_format(&self, wish: numerobis::vulkan::format::Depth) -> Option<majestix_core::desc::Format> {
+        let optimal = |raw: u32| {
+            i32::try_from(raw).map_or(0, |raw| {
+                self.format_properties(vk::Format::from_raw(raw))
+                    .optimal_tiling_features
+                    .as_raw()
+            })
+        };
+        let raw = numerobis::vulkan::format::depth(wish, optimal)?;
+        crate::format::to_desc(vk::Format::from_raw(i32::try_from(raw).ok()?))
+    }
+
     /// The plan the device was created from.
     #[must_use]
     pub fn plan(&self) -> &Plan {

@@ -246,6 +246,20 @@ impl Presenter {
         })
     }
 
+    /// The surface's format for `encoding` by numerobis's order
+    /// ([`surface_format`](policy::surface_format)), by majestix-core's
+    /// name; `None` when it offers none or none majestix-core names.
+    ///
+    /// # Errors
+    ///
+    /// The surface is lost.
+    pub fn surface_format(&self, encoding: policy::Encoding) -> Result<Option<majestix_core::desc::Format>> {
+        let chosen = policy::surface_format(&offered(&self.surface_formats()?), encoding);
+        Ok(chosen.and_then(|f| {
+            crate::format::to_desc(vk::Format::from_raw(i32::try_from(f.format).ok()?))
+        }))
+    }
+
     /// The swapchain's extent, format, output and mode, if there is one.
     #[must_use]
     pub fn current(&self) -> Option<(vk::Extent2D, vk::Format, Output, PresentMode)> {
@@ -596,17 +610,7 @@ impl Presenter {
                     .get_physical_device_surface_present_modes(s.physical, self.surface)?,
             )
         };
-        #[expect(
-            clippy::cast_sign_loss,
-            reason = "VkFormat and VkColorSpaceKHR values are positive"
-        )]
-        let offered: Vec<SurfaceFormat> = formats
-            .iter()
-            .map(|f| SurfaceFormat {
-                format: f.format.as_raw() as u32,
-                color_space: f.color_space.as_raw() as u32,
-            })
-            .collect();
+        let offered = offered(&formats);
         #[expect(
             clippy::cast_sign_loss,
             reason = "VkPresentModeKHR values are positive"
@@ -861,4 +865,19 @@ impl Drop for Presenter {
         // than after a frame, as the host destroys the surface next.
         let _ = self.device.wait_idle();
     }
+}
+
+/// The surface's formats as numerobis reads them.
+#[expect(
+    clippy::cast_sign_loss,
+    reason = "VkFormat and VkColorSpaceKHR values are positive"
+)]
+fn offered(formats: &[vk::SurfaceFormatKHR]) -> Vec<SurfaceFormat> {
+    formats
+        .iter()
+        .map(|f| SurfaceFormat {
+            format: f.format.as_raw() as u32,
+            color_space: f.color_space.as_raw() as u32,
+        })
+        .collect()
 }

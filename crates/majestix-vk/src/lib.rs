@@ -96,7 +96,7 @@ pub use base::handle::{
 pub use command::{Commands, InPass, Recorded, Recording};
 pub use device::{Binding, BufferDesc, Device, ImageDesc, Queue, ViewDesc};
 pub use error::{Error, Result};
-pub use instance::{Gpu, Instance, InstanceDesc, OnMessage, Severity, Surface};
+pub use instance::{Gpu, GpuLimits, Instance, InstanceDesc, OnMessage, Severity, Surface};
 pub use memory::{Arena, BLOCK_CAP, Mapped, MemoryUse, Priority, Range, Staging, Warning};
 pub use present::{Acquired, PresentConfig, Presenter};
 pub use render::{

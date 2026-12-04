@@ -132,6 +132,24 @@ impl Drop for SurfaceCore {
     }
 }
 
+/// What a GPU allows of what renderers size by, from its
+/// `VkPhysicalDeviceLimits`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GpuLimits {
+    /// `maxImageDimension2D`.
+    pub max_texture_side: u32,
+    /// The lower of `maxPerStageDescriptorSamplers` and
+    /// `maxPerStageDescriptorSampledImages`.
+    pub max_stage_samplers: u32,
+    /// `maxColorAttachments`.
+    pub max_color_attachments: u32,
+    /// `timestampComputeAndGraphics`: every graphics and compute queue
+    /// writes timestamps.
+    pub timestamps: bool,
+    /// `timestampPeriod`: nanoseconds per timestamp tick.
+    pub timestamp_period: f32,
+}
+
 /// A GPU, with what numerobis made of it.
 #[derive(Clone)]
 pub struct Gpu {
@@ -150,6 +168,21 @@ pub struct Gpu {
 }
 
 impl Gpu {
+    /// Its limits, without Vulkan's types.
+    #[must_use]
+    pub fn limits(&self) -> GpuLimits {
+        let l = &self.properties.limits;
+        GpuLimits {
+            max_texture_side: l.max_image_dimension2_d,
+            max_stage_samplers: l
+                .max_per_stage_descriptor_samplers
+                .min(l.max_per_stage_descriptor_sampled_images),
+            max_color_attachments: l.max_color_attachments,
+            timestamps: l.timestamp_compute_and_graphics == vk::TRUE,
+            timestamp_period: l.timestamp_period,
+        }
+    }
+
     /// What the device says about itself.
     #[must_use]
     pub fn info(&self) -> Option<&DeviceInfo> {
