@@ -52,6 +52,8 @@ struct Bound {
     /// for; `None` when they need setting.
     applied: Option<(i64, u32)>,
     push: Vec<u8>,
+    /// The push constants changed since the last draw or dispatch.
+    push_dirty: bool,
 }
 
 /// What [`Recording`] and [`InPass`] share.
@@ -163,7 +165,17 @@ impl Commands<'_> {
             push.resize(rows, 0);
         }
         push[at..end].copy_from_slice(bytes);
+        self.bound.push_dirty = true;
+    }
+
+    /// Before a draw or dispatch: the push constants into the stream and
+    /// bound, once however many pushes changed them.
+    pub(crate) fn flush_push(&mut self) {
+        if !std::mem::take(&mut self.bound.push_dirty) {
+            return;
+        }
         let device = self.device;
+        let push = &self.bound.push;
         let align = u64::from(device.limits().uniform_offset_alignment.max(16));
         let persistent = device.has(Capability::BufferStorage);
         let (buffer, offset) = self.stream.borrow_mut().push(device.gl(), persistent, push, align);

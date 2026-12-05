@@ -146,6 +146,7 @@ impl InPass<'_, '_> {
 
     /// `vertices` vertices, `instances` times.
     pub fn draw(&mut self, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) {
+        self.rec.0.flush_push();
         let data = self.pipeline();
         let mode = data.fixed.as_ref().map_or(glow::TRIANGLES, |f| f.topology);
         let native = self.rec.0.device.has(Capability::BaseInstance);
@@ -178,6 +179,7 @@ impl InPass<'_, '_> {
         vertex_offset: i32,
         first_instance: u32,
     ) {
+        self.rec.0.flush_push();
         let data = self.pipeline();
         let (_, offset, ty) = self.rec.0.bound.index.expect("an indexed draw without indices");
         let mode = data.fixed.as_ref().map_or(glow::TRIANGLES, |f| f.topology);
@@ -364,6 +366,7 @@ impl InPass<'_, '_> {
         if count > 0 {
             buffer.check_range(offset, u64::from(count - 1) * u64::from(stride) + bytes, "draw");
         }
+        self.rec.0.flush_push();
         let data = self.pipeline();
         self.apply_vertices(0, 0);
         self.set_base_instance(&data, 0);

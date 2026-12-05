@@ -31,6 +31,7 @@ impl Recording<'_> {
     /// Without a compute pipeline bound.
     pub fn dispatch(&mut self, x: u32, y: u32, z: u32) {
         self.require_compute();
+        self.0.flush_push();
         // SAFETY: a compute program is in use.
         unsafe { self.0.device.gl().dispatch_compute(x, y, z) };
     }
@@ -43,6 +44,7 @@ impl Recording<'_> {
     /// [`BufferUsage::INDIRECT`], or a range past its end.
     pub fn dispatch_indirect(&mut self, buffer: Buffer, offset: u64) {
         self.require_compute();
+        self.0.flush_push();
         self.0.device.check(buffer.id, "buffer");
         buffer.require(BufferUsage::INDIRECT, "dispatch from");
         buffer.check_range(offset, 12, "dispatch");

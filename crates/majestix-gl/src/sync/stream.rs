@@ -1,8 +1,9 @@
 //! A frame slot's stream of small uniform data (push constants): chunks of
 //! a uniform buffer filled front to back, taken back when the slot comes
 //! round again, so a write never lands where a frame in flight reads.
-//! Persistently mapped where buffer storage is granted: a write is a copy,
-//! not a `glBufferSubData` per draw.
+//! Persistently mapped where buffer storage is granted: a write is a copy.
+//! Without it each write maps its range unsynchronized (the range is free),
+//! which drivers take far faster than a `glBufferSubData` per draw.
 
 use std::ptr::NonNull;
 
@@ -70,10 +71,18 @@ impl Stream {
                 std::ptr::copy_nonoverlapping(bytes.as_ptr(), to, bytes.len());
             }
         } else {
-            // SAFETY: the chunk is this stream's, its range free since reset.
+            // SAFETY: the chunk is this stream's, its range free since reset:
+            // no frame in flight reads it, so the write needs no sync.
             unsafe {
                 gl.bind_buffer(glow::COPY_WRITE_BUFFER, Some(chunk.buffer));
-                gl.buffer_sub_data_u8_slice(glow::COPY_WRITE_BUFFER, int(at), bytes);
+                let flags = glow::MAP_WRITE_BIT | glow::MAP_UNSYNCHRONIZED_BIT | glow::MAP_INVALIDATE_RANGE_BIT;
+                let p = gl.map_buffer_range(glow::COPY_WRITE_BUFFER, int(at), int(len), flags);
+                if p.is_null() {
+                    gl.buffer_sub_data_u8_slice(glow::COPY_WRITE_BUFFER, int(at), bytes);
+                } else {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+                    gl.unmap_buffer(glow::COPY_WRITE_BUFFER);
+                }
                 gl.bind_buffer(glow::COPY_WRITE_BUFFER, None);
             }
         }
