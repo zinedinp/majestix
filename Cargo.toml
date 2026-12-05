@@ -23,7 +23,3 @@ pedantic = { level = "warn", priority = -1 }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
-
-# Work against the sibling checkouts; ignored when the crates are published.
-[patch.crates-io]
-numerobis = { path = "../numerobis" }

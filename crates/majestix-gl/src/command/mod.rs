@@ -36,8 +36,8 @@ use crate::{Device, Result};
 
 /// Vertex buffer bindings tracked.
 const MAX_VERTEX_BUFFERS: usize = 16;
-/// Sets tracked.
-const MAX_SETS: usize = 4;
+/// Sets tracked: Vulkan guarantees four, its desktop drivers eight.
+const MAX_SETS: usize = 8;
 /// Push constant bytes, as Vulkan guarantees.
 const MAX_PUSH: usize = 128;
 
@@ -165,7 +165,8 @@ impl Commands<'_> {
         push[at..end].copy_from_slice(bytes);
         let device = self.device;
         let align = u64::from(device.limits().uniform_offset_alignment.max(16));
-        let (buffer, offset) = self.stream.borrow_mut().push(device.gl(), push, align);
+        let persistent = device.has(Capability::BufferStorage);
+        let (buffer, offset) = self.stream.borrow_mut().push(device.gl(), persistent, push, align);
         let size = int(push.len() as u64);
         // SAFETY: a stream chunk, the range just written.
         unsafe {
@@ -204,10 +205,10 @@ impl Commands<'_> {
     ///
     /// # Panics
     ///
-    /// For an index past 3, a stale handle in the set, the wrong number of
+    /// For an index past 7, a stale handle in the set, the wrong number of
     /// dynamic offsets, or an offset past its alignment.
     pub fn bind_set(&mut self, index: u32, set: &BindSet, dynamic_offsets: &[u32]) {
-        assert!((index as usize) < MAX_SETS, "set {index} past the four tracked");
+        assert!((index as usize) < MAX_SETS, "set {index} past the eight tracked");
         assert_eq!(
             dynamic_offsets.len(),
             set.dynamic_count(),
