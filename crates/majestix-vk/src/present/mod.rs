@@ -81,6 +81,10 @@ struct Chain {
     mode: PresentMode,
     extent: vk::Extent2D,
     usage: vk::ImageUsageFlags,
+    /// The window it was made for, where the surface leaves the size to the
+    /// window (`currentExtent` 0xFFFFFFFF, as on Wayland): such a driver never
+    /// reports the chain out of date, so a new window size must replace it.
+    window: Option<(u32, u32)>,
 }
 
 /// One acquired swapchain image: draw into it in the frame it was acquired
@@ -459,7 +463,9 @@ impl Presenter {
             self.stale = true;
         }
         for _ in 0..2 {
-            if (!self.has_chain() || self.stale || self.dxgi_resized(window)) && !self.recreate(window)? {
+            if (!self.has_chain() || self.stale || self.dxgi_resized(window) || self.window_resized(window))
+                && !self.recreate(window)?
+            {
                 return Ok(None);
             }
             #[cfg(windows)]
@@ -601,6 +607,7 @@ impl Presenter {
         let Some(extent) = caps.extent(window) else {
             return Ok(false);
         };
+        let sized_by_window = caps.current().is_none().then_some((window.width, window.height));
         // SAFETY: a live surface of the instance.
         let (formats, modes) = unsafe {
             (
@@ -710,6 +717,7 @@ impl Presenter {
             mode,
             extent,
             usage,
+            window: sized_by_window,
         });
         self.stale = false;
         self.send_hdr();
@@ -736,6 +744,15 @@ impl Presenter {
     #[expect(clippy::unused_self, reason = "the Windows one reads the DXGI chain")]
     fn dxgi_resized(&self, _window: Extent) -> bool {
         false
+    }
+
+    /// The window changed size under a chain whose surface leaves the size
+    /// to the window (Wayland): nothing else would tell.
+    fn window_resized(&self, window: Extent) -> bool {
+        self.chain
+            .as_ref()
+            .and_then(|c| c.window)
+            .is_some_and(|made| made != (window.width, window.height))
     }
 
     /// A DXGI chain instead of Vulkan's, when the config asks for one, the
@@ -801,12 +818,11 @@ impl Presenter {
     }
 
     /// Destroys `chain` at once instead of after the frame, so another
-    /// API can take the window now.
+    /// API or presenter can take the window now.
     ///
     /// # Safety
     ///
     /// The device is idle and nothing recorded since names the chain's images.
-    #[cfg(windows)]
     unsafe fn destroy_now(&self, chain: Chain) {
         let s = &*self.device.shared;
         let Chain { handle, images, views, ready, .. } = chain;
@@ -852,17 +868,27 @@ impl Presenter {
 
 impl Drop for Presenter {
     fn drop(&mut self) {
-        let _ = self.device.wait_idle();
+        let idle = self.device.wait_idle().is_ok();
         #[cfg(windows)]
         drop(self.dxgi.chain.take());
+        // The surface must outlive the swapchain, and the host destroys it
+        // or makes the next presenter on it right after: the chain goes now.
+        // Retired, it waited for the next frame's collection (`wait_idle`
+        // collects only up to the epoch before), and a second presenter on
+        // the surface failed: NVIDIA on Wayland with a protocol error
+        // (`wp_surface_tearing_control_v1` twice), which ends the connection.
         if let Some(chain) = self.chain.take() {
-            self.retire(chain);
+            if idle {
+                // SAFETY: the device is idle, and a presenter is dropped
+                // between frames: nothing recorded names its images.
+                unsafe { self.destroy_now(chain) };
+            } else {
+                self.retire(chain);
+            }
         }
         for semaphore in self.acquire.drain(..) {
             self.device.retire(semaphore);
         }
-        // The surface must outlive the swapchain: destroy it now rather
-        // than after a frame, as the host destroys the surface next.
         let _ = self.device.wait_idle();
     }
 }
