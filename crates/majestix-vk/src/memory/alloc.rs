@@ -2,7 +2,7 @@
 //! `alloc` logic; see the [module](super) docs.
 
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -123,6 +123,10 @@ pub(crate) struct Allocator {
     policy: Mutex<MemoryPolicy>,
     /// Bytes of `vkAllocateMemory` live per heap, this device's.
     used: Vec<AtomicU64>,
+    /// Treats every type as not coherent, so host access flushes and
+    /// invalidates (legal on coherent memory): for tests on GPUs that
+    /// only have coherent memory.
+    flush_always: AtomicBool,
 }
 
 // SAFETY: block mappings are reached only under their type's lock or
@@ -188,6 +192,7 @@ impl Allocator {
             hook: Mutex::new(None),
             policy: Mutex::new(MemoryPolicy::default()),
             used: (0..memory.heaps.len()).map(|_| AtomicU64::new(0)).collect(),
+            flush_always: AtomicBool::new(false),
             memory,
         }
     }
@@ -411,8 +416,7 @@ impl Allocator {
         let near_limit = u64::from(self.count.live()) * 4 >= u64::from(self.count.limit()) * 3;
         let dedicated = requires || alloc::dedicated(req.size, block_size, prefers && !near_limit);
         let pool_index = pool_of(ty, request.priority);
-        let coherent =
-            self.memory.types[ty as usize].has(flags::HOST_VISIBLE | flags::HOST_COHERENT);
+        let coherent = self.coherent(ty as usize);
         let mut pool = lock(&self.pools[pool_index]);
         if !dedicated {
             for (index, block) in pool.blocks.iter_mut().enumerate() {
@@ -566,8 +570,19 @@ impl Allocator {
             memory: block.memory,
             offset,
             block: block.size,
-            coherent: self.memory.types[ty].has(flags::HOST_COHERENT),
+            coherent: self.coherent(ty),
         })
+    }
+
+    /// Whether host access to type `ty` needs no flush or invalidate.
+    fn coherent(&self, ty: usize) -> bool {
+        self.memory.types[ty].has(flags::HOST_VISIBLE | flags::HOST_COHERENT)
+            && !self.flush_always.load(Relaxed)
+    }
+
+    /// See the field.
+    pub fn set_flush_always(&self, on: bool) {
+        self.flush_always.store(on, Relaxed);
     }
 
     /// Frees every block, for a device that goes.

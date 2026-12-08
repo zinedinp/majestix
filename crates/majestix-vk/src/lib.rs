@@ -31,8 +31,9 @@
 //!   `vkAllocateMemory` blocks per memory type ([`MemoryUse`]), host memory
 //!   first past the VRAM budget; host-visible blocks stay mapped.
 //! - **Mapped memory as slices.** A [`Mapped`] ring (or one slot's buffer)
-//!   hands out the `&mut [T]` of the frame being recorded only, `T:`
-//!   [`Pod`](numerobis::elem::Pod).
+//!   hands out the slice of the frame being recorded only, `T:`
+//!   [`Pod`](numerobis::elem::Pod), flushed and invalidated where the
+//!   memory isn't coherent.
 //! - **Descriptor sets written once** ([`Device::create_descriptor_set`])
 //!   from the layer's handles, checked against their layout, bound with
 //!   their dynamic offsets checked.
@@ -45,8 +46,12 @@
 //!   command pool and fence of its own, waited for with a timeout
 //!   ([`Submission::wait`]), any number in flight from any number of
 //!   threads; they pin the retire queue while they run, so compute work
-//!   needs no frame ring. [`Device::read`] and [`Device::write`] reach
-//!   mapped buffers outside the frames.
+//!   needs no frame ring. [`Device::submit_after`] and [`Frame::after`]
+//!   chain them on the GPU (timeline semaphores where the plan grants
+//!   them). [`Device::read`] and [`Device::write`] reach mapped buffers
+//!   outside the frames.
+//! - **GPU time.** [`Commands::write_timestamp2`],
+//!   [`Device::reset_queries`] from the host, [`Queue::elapsed`].
 //! - **Loss and limits as errors.** A lost device fails every call that
 //!   reaches the GPU with [`Error::DeviceLost`] ([`Device::is_lost`]); a
 //!   [`MemoryPolicy`] can cap a device's share of VRAM and fail instead of
@@ -96,6 +101,16 @@
 //!   ([`Vulkan`]).
 //!
 //! The types used everywhere are re-exported here.
+//!
+//! # Features
+//!
+//! All on by default; without them the crate still computes, draws and
+//! presents (on [`Instance::headless_surface`]):
+//!
+//! - `window`: `Instance::surface` from raw window handles.
+//! - `display`: `present::display`, what a monitor says about itself.
+//! - `wayland`: what a Wayland compositor shows an output as (Linux).
+//! - `dxgi`: HDR10+ through a DXGI swapchain (Windows).
 
 pub mod backend;
 mod base;
@@ -119,7 +134,7 @@ pub use base::handle::{
     Sampler, Semaphore, ShaderModule, Simple, Swapchain, TexelView,
 };
 pub use command::{Commands, InPass, Recorded, Recording};
-pub use device::{Binding, BufferDesc, Device, ImageDesc, Queue, Submission, ViewDesc};
+pub use device::{Binding, BufferDesc, Device, ImageDesc, Queue, Submission, SubmitSync, ViewDesc};
 pub use error::{Error, Result};
 pub use instance::{
     DeviceDesc, Gpu, GpuLimits, Instance, InstanceDesc, OnMessage, QueueDesc, Severity, Surface,

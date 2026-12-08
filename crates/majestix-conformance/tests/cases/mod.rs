@@ -3,11 +3,13 @@
 //! reads back. Every backend's test binary runs them with its own shaders,
 //! so passing everywhere means drawing alike.
 
+#![allow(clippy::too_many_lines, reason = "a case records a whole scene")]
+
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use majestix_core::backend::{
     Arena, Backend, Barrier, Commands, Compute, Device, Features, Frame, Frames, Graphics, InPass,
-    Mapped, Recording, Resource, Shader, Slot, Staging, View,
+    Mapped, Recording, Resource, Shader, Slot, Staging, Submission, View,
 };
 use majestix_core::desc::{
     Access, BindingKind, BufferCopy, BufferDesc, BufferUsage, ClearValue, ColorTarget, Compare,
@@ -52,7 +54,7 @@ type Case<B> = (
     fn(&<B as Backend>::Device, &mut <B as Backend>::Frames) -> bool,
 );
 
-fn cases<B: Shaders>() -> [Case<B>; 10] {
+fn cases<B: Shaders>() -> [Case<B>; 11] {
     [
         ("rows and push constants", rows_and_push_constants::<B>),
         ("textures through sets", textures_through_sets::<B>),
@@ -67,6 +69,10 @@ fn cases<B: Shaders>() -> [Case<B>; 10] {
         ("arena ranges", arena_ranges::<B>),
         ("a mapped region of one slot", mapped_region_of_a_slot::<B>),
         ("textures cleared outside passes", textures_cleared::<B>),
+        (
+            "submissions outside the frames",
+            submissions_outside_frames::<B>,
+        ),
     ]
 }
 
@@ -743,6 +749,147 @@ fn compute_fills_storage<B: Shaders>(device: &B::Device, frames: &mut B::Frames)
     device.retire_pipeline(pipeline);
     device.retire_bind_set(set);
     device.retire_buffer(storage);
+    true
+}
+
+/// Work outside the frames: a dispatch, a copy of its result after it,
+/// read back without a frame; a CPU write copied and read back; a frame
+/// that copies what a submission wrote.
+fn submissions_outside_frames<B: Shaders>(device: &B::Device, frames: &mut B::Frames) -> bool {
+    if !device.features().contains(Features::COMPUTE) {
+        return false;
+    }
+    let timeout = std::time::Duration::from_secs(30);
+    let storage = device
+        .create_buffer(&BufferDesc::new(
+            1024,
+            BufferUsage::STORAGE | BufferUsage::COPY_SRC,
+        ))
+        .expect("a buffer");
+    let back = device
+        .create_buffer(&BufferDesc {
+            memory: Memory::Readback,
+            ..BufferDesc::new(1024, BufferUsage::COPY_DST)
+        })
+        .expect("a readback buffer");
+    let up = device
+        .create_buffer(&BufferDesc {
+            memory: Memory::Upload,
+            ..BufferDesc::new(64, BufferUsage::COPY_SRC)
+        })
+        .expect("an upload buffer");
+    let layout = [LayoutEntry {
+        binding: 0,
+        kind: BindingKind::Storage,
+    }];
+    let set = device
+        .create_bind_set(
+            &layout,
+            &[(
+                0,
+                Resource::Storage {
+                    buffer: storage,
+                    offset: 0,
+                    size: 1024,
+                },
+            )],
+        )
+        .expect("a set");
+    let pipeline = device
+        .create_compute_pipeline(&Compute {
+            shader: shader::<B>(Name::FillComp),
+            sets: &[&layout],
+            push: 16,
+        })
+        .expect("a pipeline");
+    let fill = |factor: u32| {
+        device
+            .submit(&[], |rec| {
+                rec.bind_compute_pipeline(pipeline);
+                rec.bind_set(0, &set, &[]);
+                rec.push(0, &[factor, 0, 0, 0]);
+                rec.dispatch(4, 1, 1);
+                Ok(())
+            })
+            .expect("submitted")
+    };
+    let copy = |rec: &mut B::Recording<'_>, from, size| {
+        rec.copy_buffer(
+            from,
+            back,
+            &[BufferCopy {
+                src_offset: 0,
+                dst_offset: 0,
+                size,
+            }],
+        );
+        rec.barrier(&[Barrier::buffer(back, Access::COPY_WRITE, Access::HOST_READ)]);
+    };
+
+    // The copy names the dispatch: no barrier of its own.
+    let first = fill(5);
+    let second = device
+        .submit(&[&first], |rec| {
+            copy(rec, storage, 1024);
+            Ok(())
+        })
+        .expect("submitted");
+    assert!(second.wait(timeout).expect("waited"), "finished in time");
+    assert!(second.is_done().expect("asked"));
+    let mut words = [0u32; 256];
+    device
+        .read(&second, back, 0, &mut words)
+        .expect("read back");
+    for (i, &w) in (0u32..).zip(&words) {
+        assert_eq!(w, i * 5, "word {i}");
+    }
+
+    let written = [7u32, 8, 9, 10];
+    device.write(up, 16, &written).expect("written");
+    let third = device
+        .submit(&[], |rec| {
+            copy(rec, up, 64);
+            Ok(())
+        })
+        .expect("submitted");
+    let mut got = [0u32; 4];
+    device.read(&third, back, 16, &mut got).expect("read back");
+    assert_eq!(got, written);
+    drop((first, second, third));
+
+    // A frame after a dispatch, copying its result into a readback ring.
+    let mut ring = device
+        .create_readback::<u32>(frames, 256, BufferUsage::COPY_DST)
+        .expect("a readback ring");
+    let (to, at) = (ring.buffer(), ring.offset(SLOT));
+    let job = fill(6);
+    let words = run_frame::<B, _>(
+        frames,
+        |frame, rec| {
+            frame.after(&job).expect("after the job");
+            rec.copy_buffer(
+                storage,
+                to,
+                &[BufferCopy {
+                    src_offset: 0,
+                    dst_offset: at,
+                    size: 1024,
+                }],
+            );
+            rec.barrier(&[Barrier::buffer(to, Access::COPY_WRITE, Access::HOST_READ)]);
+        },
+        |frame| ring.read(frame).to_vec(),
+    );
+    for (i, &w) in (0u32..).zip(&words) {
+        assert_eq!(w, i * 6, "word {i} in the frame");
+    }
+    drop(job);
+    device.collect();
+    device.retire_pipeline(pipeline);
+    device.retire_bind_set(set);
+    for buffer in [storage, back, up] {
+        device.retire_buffer(buffer);
+    }
     true
 }
 

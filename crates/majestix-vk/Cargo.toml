@@ -11,23 +11,41 @@ repository.workspace = true
 # `record_cost` loads majestix-conformance's shaders, which aren't packaged.
 exclude = ["examples/record_cost.rs"]
 
+# What a build without a window leaves out: a compute host takes
+# `default-features = false` and gets neither the window handle crates
+# nor `windows` nor Wayland's. Swapchains themselves (`Presenter`) need
+# none of them and stay: on `Instance::headless_surface` without `window`.
+[features]
+default = ["window", "display", "wayland", "dxgi"]
+# Surfaces from a window's raw handles (`Instance::surface`,
+# `InstanceDesc::display`).
+window = ["dep:ash-window", "dep:raw-window-handle"]
+# What a monitor says about itself (`present::display`): its EDID and
+# HDR range, how the compositor shows it, the GPU driving it.
+display = ["dep:keinbonus", "dep:windows", "dep:windows-sys"]
+# What a Wayland compositor shows an output as, in `present::display` on
+# Linux (else the EDID from sysfs only).
+wayland = ["display", "dep:wayland-client", "dep:wayland-protocols"]
+# HDR10+ through a DXGI swapchain on Windows (`present::dxgi`).
+dxgi = ["dep:windows"]
+
 [dependencies]
 # The handle registry, retire queue and SPIR-V shared with the other backends.
 majestix-core.workspace = true
 ash.workspace = true
 # Surfaces from a window's handles (`instance`).
-ash-window = "0.13.0"
-raw-window-handle = "0.6.2"
+ash-window = { version = "0.13.0", optional = true }
+raw-window-handle = { version = "0.6.2", optional = true }
 # The waterfall (`Plan`), `Pod`, memory types per use.
 numerobis = { workspace = true, features = ["vulkan"] }
-# Colour: the HDR metadata's types and the display's EDID (`present::display`).
-keinbonus = { workspace = true, features = ["display"] }
+# Colour: the display's EDID and mastering data (`present::display`).
+keinbonus = { workspace = true, features = ["display"], optional = true }
 
 # What Windows says about a display's HDR (`present::display`), and the
 # DXGI swapchain HDR10+ goes through (`present::dxgi`).
 [target.'cfg(windows)'.dependencies]
 numerobis = { workspace = true, features = ["vulkan", "directx"] }
-windows = { version = "0.62.2", default-features = false, features = [
+windows = { version = "0.62.2", default-features = false, optional = true, features = [
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D12",
     "Win32_Graphics_Dxgi",
@@ -36,7 +54,7 @@ windows = { version = "0.62.2", default-features = false, features = [
     "Win32_Security",
     "Win32_System_Threading",
 ] }
-windows-sys = { version = "0.61.2", features = [
+windows-sys = { version = "0.61.2", optional = true, features = [
     "Win32_Devices_Display",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
@@ -45,8 +63,8 @@ windows-sys = { version = "0.61.2", features = [
 
 # What a Wayland compositor shows an output as (`present::display`).
 [target.'cfg(target_os = "linux")'.dependencies]
-wayland-client = "0.31.15"
-wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
+wayland-client = { version = "0.31.15", optional = true }
+wayland-protocols = { version = "0.32.13", features = ["client", "staging"], optional = true }
 
 # The swapchain test opens a Win32 window.
 [target.'cfg(windows)'.dev-dependencies]
@@ -56,6 +74,11 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_System_LibraryLoader",
 ] }
+
+# What a monitor says needs `display`.
+[[test]]
+name = "display"
+required-features = ["display"]
 
 [lints]
 workspace = true

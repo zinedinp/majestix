@@ -47,7 +47,8 @@ impl Device {
         queue: &Queue,
         record: impl FnOnce(&mut Recording<'_>) -> R,
     ) -> Result<R> {
-        let (submission, out) = self.submit_with(queue, |rec| Ok(record(rec)))?;
+        let (submission, out) =
+            self.submit_with(queue, &super::SubmitSync::default(), |rec| Ok(record(rec)))?;
         submission.wait(Duration::MAX)?;
         Ok(out)
     }

@@ -27,3 +27,5 @@ pub(crate) type Sync2 = Via<ash::khr::synchronization2::Device>;
 pub(crate) type Rendering = Via<ash::khr::dynamic_rendering::Device>;
 /// `vkCmdDrawIndexedIndirectCount`.
 pub(crate) type DrawCount = Via<ash::khr::draw_indirect_count::Device>;
+/// `vkResetQueryPool`.
+pub(crate) type HostReset = Via<ash::ext::host_query_reset::Device>;

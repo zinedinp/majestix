@@ -17,6 +17,17 @@
 //! - **Loss is an error.** A lost device fails every submit and wait with
 //!   [`Error::DeviceLost`]; a wait past its timeout with
 //!   [`Error::Timeout`]. Nothing panics on either.
+//! - **Submissions wait for submissions on the GPU.**
+//!   [`Device::submit_after`] (and [`Frame::after`](crate::Frame::after))
+//!   make the GPU wait for earlier submissions, on any queue, without the
+//!   CPU waiting: each kit has a timeline semaphore its submissions signal
+//!   with rising values (`timelineSemaphore`, core 1.2, when the plan
+//!   grants [`Capability::TimelineSemaphore`]). Without it a submission on
+//!   the same queue waits behind a barrier, one on another queue on the
+//!   CPU first. Binary semaphores (swapchain images, interop) are waited
+//!   for and signalled as frames do.
+//!
+//! [`Capability::TimelineSemaphore`]: numerobis::vulkan::Capability::TimelineSemaphore
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
@@ -24,24 +35,54 @@ use std::time::Duration;
 
 use ash::vk;
 
+use numerobis::vulkan::Capability;
+
 use super::{Device, IMMEDIATE, Queue, Shared, lock};
+use crate::base::handle::Semaphore;
 use crate::command::Recording;
 use crate::error::{Error, Result};
 
-/// A command pool with one primary buffer, and a fence: what a submission
-/// records into and is waited for with, reused once it has finished.
+/// A command pool with one primary buffer, a fence, and a timeline
+/// semaphore where the device has them: what a submission records into
+/// and is waited for with, reused once it has finished.
 #[derive(Debug, Clone, Copy)]
 struct Kit {
     family: u32,
     pool: vk::CommandPool,
     cmd: vk::CommandBuffer,
     fence: vk::Fence,
+    /// Signalled with [`value`](Self::value) by each submission; null
+    /// without timeline semaphores.
+    timeline: vk::Semaphore,
+    /// The value the kit's last submission signals: rising, as a kit is
+    /// reused only once its last submission finished.
+    value: u64,
+}
+
+impl Kit {
+    /// Destroys its objects.
+    ///
+    /// # Safety
+    ///
+    /// Nothing runs on or waits for them.
+    unsafe fn destroy(self, raw: &ash::Device) {
+        // SAFETY: the caller's promise.
+        unsafe {
+            raw.destroy_command_pool(self.pool, None);
+            raw.destroy_fence(self.fence, None);
+            if self.timeline != vk::Semaphore::null() {
+                raw.destroy_semaphore(self.timeline, None);
+            }
+        }
+    }
 }
 
 /// One submission in flight, shared by its [`Submission`] and the
 /// device's list until both are done with it.
 struct Ticket {
     kit: Kit,
+    /// The queue it went to (an index into the device's queues).
+    queue: usize,
     /// The epoch pinned while it may run.
     epoch: u64,
     /// Seen finished (or the device lost): unpinned, its kit free to go
@@ -55,6 +96,9 @@ struct Ticket {
 pub(crate) struct Submissions {
     in_flight: Vec<Arc<Ticket>>,
     free: Vec<Kit>,
+    /// Kits that failed to reset: destroyed with the device, as a
+    /// submission still pending may wait for their semaphore.
+    dead: Vec<Kit>,
 }
 
 impl Submissions {
@@ -69,13 +113,11 @@ impl Submissions {
             .in_flight
             .drain(..)
             .map(|t| t.kit)
-            .chain(self.free.drain(..));
+            .chain(self.free.drain(..))
+            .chain(self.dead.drain(..));
         for kit in kits {
             // SAFETY: the caller's promise: nothing runs, nothing waits.
-            unsafe {
-                raw.destroy_command_pool(kit.pool, None);
-                raw.destroy_fence(kit.fence, None);
-            }
+            unsafe { kit.destroy(raw) };
         }
     }
 
@@ -186,6 +228,61 @@ impl Submission {
     pub(crate) fn seen_done(&self) -> bool {
         self.ticket().done.load(SeqCst)
     }
+
+    /// The timeline semaphore it signals when it finishes, and the value:
+    /// for a host that submits on its own (through
+    /// [`Device::raw`](crate::Device::raw)) and waits for it there. The
+    /// semaphore lives as long as the device; a later submission signals a
+    /// higher value, which a wait for this one's accepts too. `None`
+    /// without timeline semaphores.
+    #[must_use]
+    pub fn timeline(&self) -> Option<(vk::Semaphore, u64)> {
+        let kit = self.ticket().kit;
+        (kit.timeline != vk::Semaphore::null()).then_some((kit.timeline, kit.value))
+    }
+
+    /// How a submission on queue `queue` (an index into the device's
+    /// queues) waits for this one before `stage`.
+    pub(crate) fn wait_from(&self, queue: usize) -> Wait {
+        let ticket = self.ticket();
+        if ticket.done.load(SeqCst) {
+            Wait::None
+        } else if let Some(point) = self.timeline() {
+            Wait::Timeline(point)
+        } else if ticket.queue == queue {
+            Wait::Barrier
+        } else {
+            Wait::Cpu
+        }
+    }
+}
+
+/// How a submission waits for an earlier one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Wait {
+    /// Finished already.
+    None,
+    /// On the GPU, for the timeline semaphore to reach the value.
+    Timeline((vk::Semaphore, u64)),
+    /// Behind a barrier on all earlier commands of the same queue.
+    Barrier,
+    /// On the CPU, before submitting.
+    Cpu,
+}
+
+/// What a submission waits for and signals besides its own fence, for
+/// [`Device::submit_after`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SubmitSync<'a> {
+    /// Earlier submissions (on any queue of the device) whose work
+    /// finishes, and whose writes are visible, before this one's commands
+    /// reach the stage.
+    pub after: &'a [(&'a Submission, vk::PipelineStageFlags)],
+    /// Binary semaphores waited for before the stage (a swapchain image
+    /// acquired, an interop signal).
+    pub waits: &'a [(Semaphore, vk::PipelineStageFlags)],
+    /// Binary semaphores signalled when it finishes.
+    pub signals: &'a [Semaphore],
 }
 
 impl Drop for Submission {
@@ -220,14 +317,53 @@ impl Device {
         queue: &Queue,
         record: impl FnOnce(&mut Recording<'_>) -> Result<()>,
     ) -> Result<Submission> {
-        self.submit_with(queue, record)
+        self.submit_with(queue, &SubmitSync::default(), record)
             .map(|(submission, ())| submission)
     }
 
-    /// [`submit`](Self::submit), handing back what `record` returned.
+    /// [`submit`](Self::submit) after earlier submissions and binary
+    /// semaphores, signalling semaphores when done, as `sync` says: a
+    /// chain of jobs, or a job that waits for an upload on another queue,
+    /// without the CPU waiting in between.
+    ///
+    /// With timeline semaphores the GPU waits. Without, a submission of
+    /// `after` on the same queue is waited for behind a barrier at the
+    /// start of this one (the queue runs its submissions in order), one on
+    /// another queue on the CPU before this is submitted.
+    ///
+    /// # Errors
+    ///
+    /// As [`submit`](Self::submit); [`Error::Invalid`] for a submission of
+    /// another device, [`Error::Stale`] for a stale semaphore; what the
+    /// CPU's wait for a submission on another queue returns.
+    ///
+    /// # Panics
+    ///
+    /// When `queue` is another device's.
+    pub fn submit_after(
+        &self,
+        queue: &Queue,
+        sync: &SubmitSync<'_>,
+        record: impl FnOnce(&mut Recording<'_>) -> Result<()>,
+    ) -> Result<Submission> {
+        self.submit_with(queue, sync, record)
+            .map(|(submission, ())| submission)
+    }
+
+    /// Whether submissions wait for each other with timeline semaphores
+    /// (the plan granted [`Capability::TimelineSemaphore`]).
+    #[must_use]
+    pub fn has_timeline_semaphores(&self) -> bool {
+        self.shared.timelines()
+    }
+
+    /// [`submit_after`](Self::submit_after), handing back what `record`
+    /// returned.
+    #[expect(clippy::too_many_lines, reason = "one submit, start to end")]
     pub(crate) fn submit_with<R>(
         &self,
         queue: &Queue,
+        sync: &SubmitSync<'_>,
         record: impl FnOnce(&mut Recording<'_>) -> Result<R>,
     ) -> Result<(Submission, R)> {
         let s = &*self.shared;
@@ -236,7 +372,24 @@ impl Device {
             "queue of another device"
         );
         s.alive()?;
-        let kit = s.take_kit(queue.family())?;
+        for semaphore in sync.waits.iter().map(|(w, _)| w).chain(sync.signals) {
+            s.try_check(semaphore)?;
+        }
+        let mut timeline_waits = Vec::new();
+        let mut behind = vk::PipelineStageFlags::empty();
+        for &(earlier, stage) in sync.after {
+            if earlier.device_id() != s.id {
+                return Err(Error::Invalid("a submission of another device"));
+            }
+            match earlier.wait_from(queue.index) {
+                Wait::None => {}
+                Wait::Timeline(point) => timeline_waits.push((point, stage)),
+                Wait::Barrier => behind |= stage,
+                Wait::Cpu => earlier.wait(Duration::MAX)?,
+            }
+        }
+        let mut kit = s.take_kit(queue.family())?;
+        kit.value += 1;
         let epoch = s.pin_submission();
         // Whatever goes wrong from here gives the kit back unsubmitted.
         let fail = |e: Error| {
@@ -251,6 +404,26 @@ impl Device {
         if let Err(e) = unsafe { s.raw.begin_command_buffer(kit.cmd, &begin) } {
             return fail(s.note(e));
         }
+        if !behind.is_empty() {
+            // Everything submitted to the queue before (the earlier
+            // submissions among it) finishes, and its writes are visible,
+            // before `behind`.
+            let all = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+            // SAFETY: the kit's buffer, begun; a global barrier.
+            unsafe {
+                s.raw.cmd_pipeline_barrier(
+                    kit.cmd,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    behind,
+                    vk::DependencyFlags::empty(),
+                    &[all],
+                    &[],
+                    &[],
+                );
+            }
+        }
         let mut recording = Recording::new(s, kit.cmd, IMMEDIATE, None);
         let out = match record(&mut recording) {
             Ok(out) => out,
@@ -264,18 +437,31 @@ impl Device {
             Err(e) => return fail(e),
         };
         let cmds = [cmd];
-        let info = vk::SubmitInfo::default().command_buffers(&cmds);
+        let batch = Batch::new(
+            &timeline_waits,
+            sync.waits,
+            (kit.timeline != vk::Semaphore::null()).then_some((kit.timeline, kit.value)),
+            sync.signals,
+        );
+        let mut values = batch.values();
+        let mut info = batch.info().command_buffers(&cmds);
+        if batch.timelines {
+            info = info.push_next(&mut values);
+        }
         // The ticket is listed before the submit so that a concurrent
         // `wait_idle` + poll can't miss it; a failed submit takes it out.
         let ticket = Arc::new(Ticket {
             kit,
+            queue: queue.index,
             epoch,
             done: AtomicBool::new(false),
         });
         lock(&s.submissions).in_flight.push(ticket.clone());
         let submitted = queue.with_raw(|q| {
             // SAFETY: a recorded buffer of this device, its fence unsignalled
-            // and not in use; the queue is locked.
+            // and not in use; live semaphores (checked), the timeline
+            // values in a chain that lives across the call; the queue is
+            // locked.
             unsafe { s.raw.queue_submit(q, &[info], kit.fence) }
         });
         if let Err(e) = submitted {
@@ -307,7 +493,78 @@ impl Device {
     }
 }
 
+/// The semaphores of one `vkQueueSubmit` batch, with the values of the
+/// timeline ones (0 for binary ones, which ignore it).
+pub(crate) struct Batch {
+    waits: Vec<vk::Semaphore>,
+    stages: Vec<vk::PipelineStageFlags>,
+    wait_values: Vec<u64>,
+    signals: Vec<vk::Semaphore>,
+    signal_values: Vec<u64>,
+    /// A timeline semaphore is among them: the values go in the chain.
+    pub timelines: bool,
+}
+
+impl Batch {
+    /// Waits for `timelines` and `binary`, signals `own` (a timeline) and
+    /// `signals`.
+    pub fn new(
+        timelines: &[((vk::Semaphore, u64), vk::PipelineStageFlags)],
+        binary: &[(Semaphore, vk::PipelineStageFlags)],
+        own: Option<(vk::Semaphore, u64)>,
+        signals: &[Semaphore],
+    ) -> Self {
+        let mut batch = Self {
+            waits: Vec::new(),
+            stages: Vec::new(),
+            wait_values: Vec::new(),
+            signals: Vec::new(),
+            signal_values: Vec::new(),
+            timelines: !timelines.is_empty() || own.is_some(),
+        };
+        for &((semaphore, value), stage) in timelines {
+            batch.waits.push(semaphore);
+            batch.stages.push(stage);
+            batch.wait_values.push(value);
+        }
+        for &(semaphore, stage) in binary {
+            batch.waits.push(semaphore.raw);
+            batch.stages.push(stage);
+            batch.wait_values.push(0);
+        }
+        if let Some((semaphore, value)) = own {
+            batch.signals.push(semaphore);
+            batch.signal_values.push(value);
+        }
+        for semaphore in signals {
+            batch.signals.push(semaphore.raw);
+            batch.signal_values.push(0);
+        }
+        batch
+    }
+
+    /// The batch, without command buffers.
+    pub fn info(&self) -> vk::SubmitInfo<'_> {
+        vk::SubmitInfo::default()
+            .wait_semaphores(&self.waits)
+            .wait_dst_stage_mask(&self.stages)
+            .signal_semaphores(&self.signals)
+    }
+
+    /// The timeline values, to chain when [`timelines`](Self::timelines).
+    pub fn values(&self) -> vk::TimelineSemaphoreSubmitInfo<'_> {
+        vk::TimelineSemaphoreSubmitInfo::default()
+            .wait_semaphore_values(&self.wait_values)
+            .signal_semaphore_values(&self.signal_values)
+    }
+}
+
 impl Shared {
+    /// Whether the device has timeline semaphores.
+    pub(crate) fn timelines(&self) -> bool {
+        self.plan.has(Capability::TimelineSemaphore)
+    }
+
     /// A free kit of `family`, or a new one.
     fn take_kit(&self, family: u32) -> Result<Kit> {
         {
@@ -332,19 +589,39 @@ impl Shared {
             let fence = unsafe { self.raw.create_fence(&vk::FenceCreateInfo::default(), None) }?;
             Ok((cmds[0], fence))
         });
-        match made {
-            Ok((cmd, fence)) => Ok(Kit {
-                family,
-                pool,
-                cmd,
-                fence,
-            }),
+        let (cmd, fence) = match made {
+            Ok(made) => made,
             Err(e) => {
                 // SAFETY: unused.
                 unsafe { self.raw.destroy_command_pool(pool, None) };
-                Err(self.note(e))
+                return Err(self.note(e));
+            }
+        };
+        let mut kit = Kit {
+            family,
+            pool,
+            cmd,
+            fence,
+            timeline: vk::Semaphore::null(),
+            value: 0,
+        };
+        if self.timelines() {
+            let mut ty = vk::SemaphoreTypeCreateInfo::default()
+                .semaphore_type(vk::SemaphoreType::TIMELINE)
+                .initial_value(0);
+            let info = vk::SemaphoreCreateInfo::default().push_next(&mut ty);
+            // SAFETY: a timeline semaphore of a device that has them; the
+            // chain lives across the call.
+            match unsafe { self.raw.create_semaphore(&info, None) } {
+                Ok(semaphore) => kit.timeline = semaphore,
+                Err(e) => {
+                    // SAFETY: unused.
+                    unsafe { kit.destroy(&self.raw) };
+                    return Err(self.note(e));
+                }
             }
         }
+        Ok(kit)
     }
 
     /// Puts back a kit that was never submitted (or whose submit failed):
@@ -359,11 +636,7 @@ impl Shared {
             };
             if let Err(e) = reset {
                 self.note(e);
-                // SAFETY: as above; nothing waits on the fence.
-                unsafe {
-                    self.raw.destroy_command_pool(kit.pool, None);
-                    self.raw.destroy_fence(kit.fence, None);
-                }
+                lock(&self.submissions).dead.push(kit);
                 return;
             }
         }
@@ -430,11 +703,9 @@ impl Shared {
                 Ok(()) => list.free.push(kit),
                 Err(e) => {
                     self.note(e);
-                    // SAFETY: as above; not reused.
-                    unsafe {
-                        self.raw.destroy_command_pool(kit.pool, None);
-                        self.raw.destroy_fence(kit.fence, None);
-                    }
+                    // Not reused; a submission still pending may wait for
+                    // its semaphore, so it goes with the device.
+                    list.dead.push(kit);
                 }
             }
         }

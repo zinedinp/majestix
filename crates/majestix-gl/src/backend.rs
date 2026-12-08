@@ -16,7 +16,7 @@ use crate::command::{InPass, Recorded, Recording};
 use crate::handle::{Buffer, Pipeline, Sampler, TexelView, Texture};
 use crate::present::{Acquired, Presenter};
 use crate::render::{BindSet, Compute, Graphics, Resource, Target, View};
-use crate::sync::{Arena, Frame, Frames, Mapped, Staging, Write};
+use crate::sync::{Arena, Frame, Frames, Mapped, Staging, Submission, Write};
 use crate::{Device, Error};
 
 /// OpenGL 3.3+ and OpenGL ES 3.0+.
@@ -48,6 +48,7 @@ impl Backend for OpenGl {
     type Arena<T: Pod> = Arena<T>;
     type Presenter = Presenter;
     type Acquired = Acquired;
+    type Submission = Submission;
 }
 
 impl b::Buffer for Buffer {
@@ -402,6 +403,39 @@ impl b::Device<OpenGl> for Device {
         unsafe { glow::HasContext::finish(self.gl()) };
         Ok(())
     }
+
+    fn submit(
+        &self,
+        after: &[&Submission],
+        record: impl FnOnce(&mut Recording<'_>) -> crate::Result<()>,
+    ) -> crate::Result<Submission> {
+        Self::submit(self, after, record)
+    }
+
+    fn read<T: Pod>(
+        &self,
+        after: &Submission,
+        buffer: Buffer,
+        offset: u64,
+        out: &mut [T],
+    ) -> crate::Result<()> {
+        Self::read(self, after, buffer, offset, out)
+    }
+
+    fn write<T: Pod>(&self, buffer: Buffer, offset: u64, data: &[T]) -> crate::Result<()> {
+        Self::write(self, buffer, offset, data);
+        Ok(())
+    }
+}
+
+impl b::Submission<OpenGl> for Submission {
+    fn wait(&self, timeout: std::time::Duration) -> crate::Result<bool> {
+        Self::wait(self, timeout)
+    }
+
+    fn is_done(&self) -> crate::Result<bool> {
+        Self::is_done(self)
+    }
 }
 
 /// [`b::Commands`] for a recording and a pass, through their `Commands`.
@@ -600,6 +634,11 @@ impl<'a> b::Frame<'a, OpenGl> for Frame<'a> {
 
     fn submit(self, recorded: Recorded) -> crate::Result<()> {
         Self::submit(self, recorded)
+    }
+
+    fn after(&self, earlier: &Submission) -> crate::Result<()> {
+        Self::after(self, earlier);
+        Ok(())
     }
 }
 

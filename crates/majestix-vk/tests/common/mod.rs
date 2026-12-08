@@ -258,7 +258,14 @@ pub fn gpu_with(wanted: &[Cap], surface: bool) -> Option<Gpu> {
     Some(gpu)
 }
 
-pub const MODERN: &[Cap] = &[Cap::DynamicRendering, Cap::Synchronization2];
+/// The modern route: also timeline semaphores and host query resets,
+/// which the legacy one goes without (its fallbacks).
+pub const MODERN: &[Cap] = &[
+    Cap::DynamicRendering,
+    Cap::Synchronization2,
+    Cap::TimelineSemaphore,
+    Cap::HostQueryReset,
+];
 pub const LEGACY: &[Cap] = &[];
 
 /// Runs `test` on both routes.

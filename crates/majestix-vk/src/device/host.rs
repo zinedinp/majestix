@@ -9,7 +9,6 @@
 //! isn't coherent is invalidated before a read and flushed after a write,
 //! in whole `nonCoherentAtomSize` blocks.
 
-use ash::vk;
 use numerobis::elem::{Pod, as_bytes};
 
 use super::{Device, Submission};
@@ -46,12 +45,7 @@ impl Device {
         }
         let len = std::mem::size_of_val(out);
         let map = self.mapping(buffer, offset, len)?;
-        if !map.coherent {
-            let range = atoms(&map, len as u64, s.limits.atom);
-            // SAFETY: a live mapped range of this device's memory, inside
-            // its block, aligned to the atom size.
-            unsafe { s.raw.invalidate_mapped_memory_ranges(&[range]) }.map_err(|e| s.note(e))?;
-        }
+        s.invalidate(&map, len as u64)?;
         // SAFETY: `len` bytes of the live buffer's mapping (checked against
         // its size) into `out`'s own bytes; any bit pattern is a `T`. The
         // GPU is done writing (`after` finished); a later submission that
@@ -85,12 +79,18 @@ impl Device {
                 .as_ptr()
                 .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
         }
-        if !map.coherent {
-            let range = atoms(&map, bytes.len() as u64, s.limits.atom);
-            // SAFETY: as in `read`.
-            unsafe { s.raw.flush_mapped_memory_ranges(&[range]) }.map_err(|e| s.note(e))?;
-        }
-        Ok(())
+        s.flush(&map, bytes.len() as u64)
+    }
+
+    /// From now on treats host-visible memory as if it weren't coherent:
+    /// what is made after flushes and invalidates on every host access
+    /// ([`Mapped`](crate::Mapped), [`read`](Self::read),
+    /// [`write`](Self::write)), which Vulkan allows on coherent memory
+    /// too. For tests of that path on GPUs whose host-visible memory is
+    /// all coherent; it only costs time.
+    #[doc(hidden)]
+    pub fn assume_non_coherent(&self, on: bool) {
+        self.shared.allocator.set_flush_always(on);
     }
 
     /// Where `len` bytes at `offset` of `buffer` are mapped.
@@ -108,49 +108,8 @@ impl Device {
             .ok_or(Error::Invalid("the buffer's memory isn't host-visible"))?;
         let skip =
             usize::try_from(offset).map_err(|_| Error::Invalid("offset past the address space"))?;
-        Ok(Mapping {
-            // SAFETY: inside the buffer's range of the mapping (checked
-            // against its size above).
-            ptr: unsafe { at.ptr.add(skip) },
-            offset: at.offset + offset,
-            ..at
-        })
-    }
-}
-
-/// The atom-aligned range of `memory` covering `len` bytes at `map`,
-/// inside its block.
-fn atoms(map: &Mapping, len: u64, atom: u64) -> vk::MappedMemoryRange<'static> {
-    let (offset, size) = atom_range(map.offset, len, atom, map.block);
-    vk::MappedMemoryRange::default()
-        .memory(map.memory)
-        .offset(offset)
-        .size(size)
-}
-
-/// `[at, at + len)` widened to `atom` boundaries, the end capped at `block`
-/// (a range that ends the block needn't be aligned).
-fn atom_range(at: u64, len: u64, atom: u64, block: u64) -> (u64, u64) {
-    let atom = atom.max(1);
-    let start = at - at % atom;
-    let end = (at + len).next_multiple_of(atom).min(block);
-    (start, end.saturating_sub(start))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::atom_range;
-
-    #[test]
-    fn ranges_widen_to_atoms_inside_the_block() {
-        assert_eq!(atom_range(0, 4, 64, 1024), (0, 64));
-        assert_eq!(atom_range(70, 10, 64, 1024), (64, 64));
-        assert_eq!(atom_range(60, 10, 64, 1024), (0, 128));
-        assert_eq!(
-            atom_range(1000, 24, 64, 1024),
-            (960, 64),
-            "capped at the block"
-        );
-        assert_eq!(atom_range(5, 3, 1, 1024), (5, 3), "coherent-sized atoms");
+        // SAFETY: inside the buffer's range of the mapping (checked against
+        // its size above).
+        Ok(unsafe { at.at(skip) })
     }
 }

@@ -44,6 +44,16 @@ pub trait Frame<'a, B: Backend>: Sized {
     ///
     /// The device was lost.
     fn submit(self, recorded: B::Recorded) -> Result<(), B>;
+
+    /// Makes the frame's commands wait for `earlier` and see its writes:
+    /// a frame that draws what a compute job made. Called before
+    /// [`submit`](Self::submit); a backend that can't order them on the
+    /// GPU waits on the CPU here.
+    ///
+    /// # Errors
+    ///
+    /// The device was lost.
+    fn after(&self, earlier: &B::Submission) -> Result<(), B>;
 }
 
 /// A ring of `len` `T`s per frame slot: written by the CPU each frame, or

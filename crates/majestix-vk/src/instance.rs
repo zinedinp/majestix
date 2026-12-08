@@ -22,6 +22,7 @@ use numerobis::vulkan::priority::{self, GlobalPriority, QueueFamilyQuery};
 use numerobis::vulkan::{
     self as nv, ApiVersion, Capability, DeviceInfo, Offer, Plan, Probe, Quirk,
 };
+#[cfg(feature = "window")]
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 
 use crate::device::Device;
@@ -49,7 +50,8 @@ pub struct InstanceDesc<'a> {
     /// The newest version to ask for; the loader may cap it lower.
     pub ceiling: ApiVersion,
     /// The window system whose surfaces the instance makes; `None` for no
-    /// surfaces (compute, tests).
+    /// surfaces (compute, tests). With the `window` feature.
+    #[cfg(feature = "window")]
     pub display: Option<RawDisplayHandle>,
     /// `VK_LAYER_KHRONOS_validation`, where installed.
     pub validation: bool,
@@ -75,6 +77,7 @@ impl Default for InstanceDesc<'_> {
         Self {
             app: c"majestix",
             ceiling: ApiVersion::NEWEST,
+            #[cfg(feature = "window")]
             display: None,
             validation: false,
             sync_validation: false,
@@ -218,6 +221,9 @@ pub struct Gpu {
     pub timestamp_bits: u32,
     /// `VkPhysicalDeviceProperties`: its limits above all.
     pub properties: vk::PhysicalDeviceProperties,
+    /// Every queue family: what it runs, how many queues, the timestamp
+    /// bits.
+    pub families: Vec<vk::QueueFamilyProperties>,
 }
 
 impl Gpu {
@@ -244,10 +250,19 @@ impl Gpu {
 
     /// The adapter's LUID (`deviceLUID`, Windows, Vulkan 1.1): what DXGI
     /// and the display configuration name a GPU by, so two identical
-    /// cards are told apart ([`present::display::gpu_for_monitor`](crate::present::display::gpu_for_monitor)).
+    /// cards are told apart (`present::display::gpu_for_monitor`, with the `display` feature).
     #[must_use]
     pub fn luid(&self) -> Option<[u8; 8]> {
         self.info().and_then(|i| i.luid)
+    }
+
+    /// How many queues `family` has (0 for no such family): what
+    /// [`QueueDesc::priorities`] may ask for at most.
+    #[must_use]
+    pub fn queue_count(&self, family: u32) -> u32 {
+        self.families
+            .get(family as usize)
+            .map_or(0, |f| f.queue_count)
     }
 
     /// Whether it can be drawn with (and present, where a surface was
@@ -353,6 +368,7 @@ impl Instance {
             plan = plan.with_color_spaces(offered.iter().copied());
         }
         let mut extensions: Vec<&'static CStr> = plan.extensions().to_vec();
+        #[cfg(feature = "window")]
         if let Some(display) = desc.display {
             for &name in ash_window::enumerate_required_extensions(display)? {
                 // SAFETY: ash_window's names are NUL-terminated statics.
@@ -553,7 +569,7 @@ impl Instance {
         &self.core.entry
     }
 
-    /// `window`'s surface.
+    /// `window`'s surface. With the `window` feature.
     ///
     /// # Errors
     ///
@@ -563,6 +579,7 @@ impl Instance {
     ///
     /// `display` and `window` are live and outlive the surface (and every
     /// device presenting to it).
+    #[cfg(feature = "window")]
     pub unsafe fn surface(
         &self,
         display: RawDisplayHandle,
@@ -646,6 +663,7 @@ impl Instance {
                     swapchain,
                     timestamp_bits,
                     properties,
+                    families,
                 })
             })
             .collect()

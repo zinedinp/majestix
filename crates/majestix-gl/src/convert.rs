@@ -28,6 +28,7 @@ pub struct TexelFormat {
 }
 
 #[must_use]
+#[expect(clippy::too_many_lines, reason = "one arm per format")]
 pub const fn texel(format: Format) -> TexelFormat {
     let (internal, format, ty) = match format {
         Format::R8Unorm => (glow::R8, glow::RED, glow::UNSIGNED_BYTE),

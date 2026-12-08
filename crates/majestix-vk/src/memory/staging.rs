@@ -123,7 +123,7 @@ impl Staging {
         if end > mapped.len() {
             return None;
         }
-        mapped.get_mut(frame)[at..end].copy_from_slice(bytes);
+        mapped.write_slice(frame, at, bytes);
         self.at = end;
         Some((mapped.buffer(), mapped.offset(slot) + at as u64))
     }

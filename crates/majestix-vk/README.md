@@ -39,8 +39,15 @@ counting:
   without waiting; the `Submission` it returns is waited for with a
   timeout or polled. Each has a command pool and fence of its own, so any
   number are in flight from any number of threads, and they pin the retire
-  queue while they run: compute needs no frame ring. `Device::read` and
-  `Device::write` reach mapped buffers outside the frames, coherent or not.
+  queue while they run: compute needs no frame ring. `Device::submit_after`
+  and `Frame::after` chain submissions and frames on the GPU (timeline
+  semaphores where granted; else a barrier on the same queue, the CPU
+  across queues). `Device::read` and `Device::write` reach mapped buffers
+  outside the frames, and `Mapped` rings too live in memory that isn't
+  coherent (flushed and invalidated for them).
+- **GPU time.** `write_timestamp2`, `Device::reset_queries` from the host
+  (`hostQueryReset`), `Queue::elapsed` turning two timestamps into a
+  `Duration` across the counter's wrap.
 - **Loss and limits as errors.** A lost device fails every call that
   reaches the GPU with `Error::DeviceLost`; a `MemoryPolicy` caps a
   device's share of VRAM and fails instead of spilling to host memory;
@@ -54,6 +61,22 @@ What stays the host's job: image layouts and barriers between passes
 (correctness, not memory safety), what shaders read, and the calls the
 layer doesn't wrap yet, through `Device::raw` and `Commands::raw`, which
 stay `unsafe`.
+
+## Features
+
+All on by default; a compute host without a window takes
+`default-features = false` and leaves out the window handle crates,
+`windows` and Wayland's:
+
+| Feature | What | Pulls in |
+|---|---|---|
+| `window` | `Instance::surface` from raw window handles | `ash-window`, `raw-window-handle` |
+| `display` | `present::display`: EDID, HDR range, the GPU driving a monitor | `keinbonus`, `windows`/`windows-sys` (Windows) |
+| `wayland` | how a Wayland compositor shows an output (with `display`) | `wayland-client`, `wayland-protocols` (Linux) |
+| `dxgi` | HDR10+ through a DXGI swapchain | `windows` (Windows) |
+
+Swapchains (`Presenter`) stay without any of them, on
+`Instance::headless_surface` or a surface from `window`.
 
 ## Use
 

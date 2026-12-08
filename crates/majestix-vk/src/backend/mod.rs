@@ -34,7 +34,7 @@ use crate::base::handle::{
     Buffer, DescriptorSet, ImageView, Pipeline, PipelineLayout, Sampler, TexelView,
 };
 use crate::command::{InPass, Recorded, Recording};
-use crate::device::Device;
+use crate::device::{Device, Submission, SubmitSync};
 use crate::error::{Error, Result};
 use crate::memory::{Arena, Mapped, MemoryUse, Staging};
 use crate::present::{Acquired, Presenter};
@@ -94,6 +94,7 @@ impl Backend for Vulkan {
     type Arena<T: Pod> = Arena<T>;
     type Presenter = Presenter;
     type Acquired = Acquired;
+    type Submission = Submission;
 }
 
 impl b::Buffer for Buffer {
@@ -455,6 +456,60 @@ impl b::Device<Vulkan> for Device {
 
     fn wait_idle(&self) -> Result<()> {
         Self::wait_idle(self)
+    }
+
+    fn submit(
+        &self,
+        after: &[&Submission],
+        record: impl FnOnce(&mut Recording<'_>) -> Result<()>,
+    ) -> Result<Submission> {
+        let queue = self
+            .first_queue()
+            .ok_or(Error::Invalid("a device without queues"))?;
+        // Neutral code names no stage: everything waits.
+        let after: Small<_, 8> = Small::collect(
+            after
+                .iter()
+                .map(|&s| (s, vk::PipelineStageFlags::ALL_COMMANDS)),
+        );
+        let sync = SubmitSync {
+            after: &after,
+            ..SubmitSync::default()
+        };
+        Self::submit_after(self, &queue, &sync, record)
+    }
+
+    fn read<T: Pod>(
+        &self,
+        after: &Submission,
+        buffer: Buffer,
+        offset: u64,
+        out: &mut [T],
+    ) -> Result<()> {
+        after.wait(std::time::Duration::MAX)?;
+        Self::read(self, after, buffer, offset, out)
+    }
+
+    fn write<T: Pod>(&self, buffer: Buffer, offset: u64, data: &[T]) -> Result<()> {
+        Self::write(self, buffer, offset, data)
+    }
+
+    fn collect(&self) {
+        Self::collect(self);
+    }
+}
+
+impl b::Submission<Vulkan> for Submission {
+    fn wait(&self, timeout: std::time::Duration) -> Result<bool> {
+        match Self::wait(self, timeout) {
+            Ok(()) => Ok(true),
+            Err(Error::Timeout) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn is_done(&self) -> Result<bool> {
+        Self::is_done(self)
     }
 }
 
@@ -917,11 +972,15 @@ impl<'a> b::Frame<'a, Vulkan> for Frame<'a> {
         let queue = self.queue();
         Self::submit(self, &queue, [recorded], &[], &[])
     }
+
+    fn after(&self, earlier: &Submission) -> Result<()> {
+        Self::after(self, earlier, vk::PipelineStageFlags::ALL_COMMANDS)
+    }
 }
 
 impl<T: Pod> b::Mapped<T, Vulkan> for Mapped<T> {
     type Write<'f>
-        = &'f mut [T]
+        = crate::memory::mapped::Write<'f, T>
     where
         Self: 'f;
     type Read<'f>
@@ -929,7 +988,7 @@ impl<T: Pod> b::Mapped<T, Vulkan> for Mapped<T> {
     where
         Self: 'f;
 
-    fn write<'f>(&'f mut self, frame: &'f Frame<'_>) -> &'f mut [T] {
+    fn write<'f>(&'f mut self, frame: &'f Frame<'_>) -> crate::memory::mapped::Write<'f, T> {
         self.get_mut(frame)
     }
 

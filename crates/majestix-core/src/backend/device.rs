@@ -195,4 +195,51 @@ pub trait Device<B: Backend>: Clone {
     ///
     /// The device was lost.
     fn wait_idle(&self) -> Result<(), B>;
+
+    /// Records with `record` and submits it outside the frames, after
+    /// `after` (whose writes it then sees), without waiting: on the
+    /// device's first queue in Vulkan. The closure's `Err` calls it off:
+    /// nothing is submitted, and the error comes back.
+    ///
+    /// # Errors
+    ///
+    /// The closure's error; out of memory; the device was lost.
+    fn submit(
+        &self,
+        after: &[&B::Submission],
+        record: impl FnOnce(&mut B::Recording<'_>) -> Result<(), B>,
+    ) -> Result<B::Submission, B>;
+
+    /// Copies `out.len()` `T`s from byte `offset` of `buffer`, as the GPU
+    /// left them once `after` finished (waiting for it first). The
+    /// submission makes its writes visible to the host with a barrier to
+    /// [`Access::HOST_READ`](crate::desc::Access::HOST_READ) after them;
+    /// `buffer` is in [`Memory::Readback`] (or another memory the CPU
+    /// maps).
+    ///
+    /// # Errors
+    ///
+    /// The device was lost. A backend may refuse a stale buffer, or a
+    /// range past it, with an error instead of panicking.
+    fn read<T: Pod>(
+        &self,
+        after: &B::Submission,
+        buffer: B::Buffer,
+        offset: u64,
+        out: &mut [T],
+    ) -> Result<(), B>;
+
+    /// Copies `data` to byte `offset` of `buffer` (in memory the CPU
+    /// maps), for submissions made after; what one in flight reads of the
+    /// range is the host's to keep apart.
+    ///
+    /// # Errors
+    ///
+    /// As [`read`](Self::read).
+    fn write<T: Pod>(&self, buffer: B::Buffer, offset: u64, data: &[T]) -> Result<(), B>;
+
+    /// Frees what retired resources finished submissions no longer use,
+    /// without waiting: what a host without a frame ring calls now and
+    /// then. Nothing where the backend frees at once.
+    fn collect(&self) {}
 }

@@ -460,7 +460,7 @@ impl InPass<'_, '_> {
         unsafe {
             device
                 .gl()
-                .bind_buffer(glow::DRAW_INDIRECT_BUFFER, Some(buffer.raw))
+                .bind_buffer(glow::DRAW_INDIRECT_BUFFER, Some(buffer.raw));
         };
         data.fixed.as_ref().map_or(glow::TRIANGLES, |f| f.topology)
     }

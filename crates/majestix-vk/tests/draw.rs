@@ -576,6 +576,7 @@ fn uploads_and_byte_writes() {
                 let bytes = uniforms.get_mut(frame);
                 assert_eq!(&bytes[3..7], 0xAABB_CCDDu32.to_le_bytes());
                 assert_eq!(&bytes[256..260], 1.0f32.to_le_bytes());
+                drop(bytes);
                 let past = catch_unwind(AssertUnwindSafe(|| uniforms.write(frame, 510, &0u32)));
                 assert!(past.is_err(), "a write past the range");
 

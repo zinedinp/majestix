@@ -35,6 +35,7 @@ use numerobis::vulkan::alloc::Usage;
 
 mod alloc;
 pub mod arena;
+mod coherence;
 pub mod mapped;
 pub mod policy;
 pub mod staging;

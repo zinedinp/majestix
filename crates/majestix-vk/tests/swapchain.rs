@@ -22,8 +22,7 @@ use majestix_vk::{Barriers, Frames, PresentConfig, Presenter};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SWP_NOMOVE, SWP_NOZORDER,
-    SetWindowPos, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
 /// One test at a time: an Intel driver (Arc, 101.9175) crashes or hangs now
@@ -230,9 +229,11 @@ fn present_and_recreate() {
     );
 }
 
+#[cfg(feature = "dxgi")]
 #[test]
 fn dynamic_hdr_through_dxgi() {
     use majestix_vk::numerobis::vulkan::swapchain::{Encoding, Output, Precision};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SWP_NOMOVE, SWP_NOZORDER, SetWindowPos};
     let _serial = serial();
     let wanted: Vec<Cap> = MODERN
         .iter()

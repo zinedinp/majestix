@@ -9,8 +9,9 @@
 //! before a recreate, as a present has no fence to say when the
 //! presentation engine is done with its semaphore.
 
+#[cfg(feature = "display")]
 pub mod display;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "dxgi"))]
 mod dxgi;
 
 use std::sync::Arc;
@@ -155,12 +156,12 @@ pub struct Presenter {
     /// device when the presenter goes, to be dropped once the swapchains
     /// on it are destroyed (not kept until the device goes).
     owned_surface: Option<crate::Surface>,
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "dxgi"))]
     dxgi: Dxgi,
 }
 
 /// The DXGI side of a presenter (Windows).
-#[cfg(windows)]
+#[cfg(all(windows, feature = "dxgi"))]
 #[derive(Default)]
 struct Dxgi {
     target: Option<dxgi::Target>,
@@ -248,7 +249,7 @@ impl Presenter {
             stale: false,
             suboptimal: Suboptimal::Settled,
             owned_surface: None,
-            #[cfg(windows)]
+            #[cfg(all(windows, feature = "dxgi"))]
             dxgi: Dxgi::default(),
         })
     }
@@ -302,7 +303,7 @@ impl Presenter {
     /// The swapchain's extent, format, output and mode, if there is one.
     #[must_use]
     pub fn current(&self) -> Option<(vk::Extent2D, vk::Format, Output, PresentMode)> {
-        #[cfg(windows)]
+        #[cfg(all(windows, feature = "dxgi"))]
         if let Some(c) = &self.dxgi.chain {
             return Some((c.extent, dxgi::FORMAT, dxgi::OUTPUT, c.mode));
         }
@@ -320,7 +321,7 @@ impl Presenter {
     /// own. Stale after the next recreate.
     #[must_use]
     pub fn images(&self) -> &[Image] {
-        #[cfg(windows)]
+        #[cfg(all(windows, feature = "dxgi"))]
         if let Some(c) = &self.dxgi.chain {
             return &c.images;
         }
@@ -330,7 +331,7 @@ impl Presenter {
     /// [`images`](Self::images)' views, the presenter's own.
     #[must_use]
     pub fn views(&self) -> &[ImageView] {
-        #[cfg(windows)]
+        #[cfg(all(windows, feature = "dxgi"))]
         if let Some(c) = &self.dxgi.chain {
             return &c.views;
         }
@@ -345,7 +346,7 @@ impl Presenter {
     ///
     /// `hwnd` is the window of the presenter's surface and outlives the
     /// presenter.
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "dxgi"))]
     pub unsafe fn set_dxgi_window(&mut self, hwnd: isize, queue: &Queue) {
         self.dxgi.target = Some(dxgi::Target {
             hwnd,
@@ -358,18 +359,18 @@ impl Presenter {
     /// Whether frames go through DXGI now, so HDR10+ reaches the display.
     #[must_use]
     pub fn dynamic_hdr(&self) -> bool {
-        #[cfg(windows)]
+        #[cfg(all(windows, feature = "dxgi"))]
         return self.dxgi.chain.is_some();
-        #[cfg(not(windows))]
+        #[cfg(not(all(windows, feature = "dxgi")))]
         false
     }
 
     /// Why frames don't go through DXGI though asked to, if a chain failed.
     #[must_use]
     pub fn dynamic_hdr_error(&self) -> Option<&str> {
-        #[cfg(windows)]
+        #[cfg(all(windows, feature = "dxgi"))]
         return self.dxgi.error.as_deref();
-        #[cfg(not(windows))]
+        #[cfg(not(all(windows, feature = "dxgi")))]
         None
     }
 
@@ -377,7 +378,7 @@ impl Presenter {
     /// next present. Returns whether it will reach the display: only
     /// through DXGI ([`dynamic_hdr`](Self::dynamic_hdr)).
     pub fn set_hdr10_plus(&mut self, payload: &[u8]) -> bool {
-        #[cfg(windows)]
+        #[cfg(all(windows, feature = "dxgi"))]
         if let Some(chain) = &mut self.dxgi.chain
             && payload.len() <= 72
         {
@@ -430,7 +431,7 @@ impl Presenter {
     /// before the first acquire.
     pub fn set_hdr_metadata(&mut self, metadata: Option<Hdr10>) -> bool {
         self.hdr = metadata;
-        #[cfg(windows)]
+        #[cfg(all(windows, feature = "dxgi"))]
         if self.dxgi.chain.is_some() {
             self.dxgi.hdr_pending = self.hdr.is_some();
             return self.dxgi.hdr_pending;
@@ -463,7 +464,7 @@ impl Presenter {
     pub fn set_config(&mut self, config: PresentConfig) {
         self.config = config;
         self.stale = true;
-        #[cfg(windows)]
+        #[cfg(all(windows, feature = "dxgi"))]
         {
             self.dxgi.error = None;
         }
@@ -508,7 +509,7 @@ impl Presenter {
             {
                 return Ok(None);
             }
-            #[cfg(windows)]
+            #[cfg(all(windows, feature = "dxgi"))]
             if let Some(chain) = &mut self.dxgi.chain {
                 let semaphore = self.acquire[slot];
                 let index = chain.acquire(semaphore.raw)?;
@@ -599,7 +600,7 @@ impl Presenter {
     )]
     pub fn present(&mut self, queue: &Queue, acquired: Acquired) -> Result<()> {
         self.outstanding[acquired.slot] = false;
-        #[cfg(windows)]
+        #[cfg(all(windows, feature = "dxgi"))]
         if let Some(chain) = &mut self.dxgi.chain {
             assert!(acquired.swapchain.is_none(), "image of an old swapchain");
             let hdr = std::mem::take(&mut self.dxgi.hdr_pending)
@@ -692,7 +693,7 @@ impl Presenter {
                     .map(|f| (Output::Sdr(policy::Encoding::Srgb), f))
             })
             .ok_or(Error::Vulkan(vk::Result::ERROR_FORMAT_NOT_SUPPORTED))?;
-        #[cfg(windows)]
+        #[cfg(all(windows, feature = "dxgi"))]
         if self.recreate_dxgi(output, &caps, window, extent)? {
             return Ok(true);
         }
@@ -715,7 +716,7 @@ impl Presenter {
         // semaphores, and nothing says when it is done but an idle device.
         self.device.wait_idle()?;
         // A DXGI chain leaves the window before Vulkan's comes.
-        #[cfg(windows)]
+        #[cfg(all(windows, feature = "dxgi"))]
         drop(self.dxgi.chain.take());
         let old = self.chain.take();
         // FreeSync 2's local dimming, only where the display has it.
@@ -794,7 +795,7 @@ impl Presenter {
 
     /// Whether there is a swapchain (Vulkan's or DXGI's).
     fn has_chain(&self) -> bool {
-        #[cfg(windows)]
+        #[cfg(all(windows, feature = "dxgi"))]
         if self.dxgi.chain.is_some() {
             return true;
         }
@@ -803,12 +804,12 @@ impl Presenter {
 
     /// Whether the window's size left the DXGI chain's (DXGI says nothing
     /// as Vulkan's `OUT_OF_DATE` does).
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "dxgi"))]
     fn dxgi_resized(&self, window: Extent) -> bool {
         self.dxgi.chain.is_some() && self.dxgi.window != (window.width, window.height)
     }
 
-    #[cfg(not(windows))]
+    #[cfg(not(all(windows, feature = "dxgi")))]
     #[expect(clippy::unused_self, reason = "the Windows one reads the DXGI chain")]
     fn dxgi_resized(&self, _window: Extent) -> bool {
         false
@@ -845,7 +846,7 @@ impl Presenter {
     /// A DXGI chain instead of Vulkan's, when the config asks for one, the
     /// output is HDR10 and the window and device allow it; `false` (and
     /// the reason kept) otherwise.
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "dxgi"))]
     fn recreate_dxgi(
         &mut self,
         output: Output,
@@ -953,7 +954,7 @@ impl Presenter {
     /// The image usage the swapchain was made with.
     #[must_use]
     pub fn usage(&self) -> vk::ImageUsageFlags {
-        #[cfg(windows)]
+        #[cfg(all(windows, feature = "dxgi"))]
         if let Some(c) = &self.dxgi.chain {
             return c
                 .images
@@ -969,7 +970,7 @@ impl Presenter {
 impl Drop for Presenter {
     fn drop(&mut self) {
         let idle = self.device.wait_idle().is_ok();
-        #[cfg(windows)]
+        #[cfg(all(windows, feature = "dxgi"))]
         drop(self.dxgi.chain.take());
         // The surface must outlive the swapchain, and the host destroys it
         // or makes the next presenter on it right after: the chain goes now.

@@ -6,6 +6,7 @@
 //! - [`device`]: making resources and pipelines, retiring them.
 //! - [`command`]: recording outside and inside passes.
 //! - [`frame`]: frames in flight, and what the CPU writes per frame.
+//! - [`submit`]: work outside the frames, waited for or polled.
 //! - [`present`]: the window's images.
 //! - [`desc`](mod@desc): descriptions naming a backend's handles.
 //!
@@ -44,6 +45,7 @@ pub mod desc;
 pub mod device;
 pub mod frame;
 pub mod present;
+pub mod submit;
 
 pub use arena::Arena;
 pub use command::{Commands, InPass, Recording};
@@ -51,6 +53,7 @@ pub use desc::{Barrier, Compute, Graphics, Resource, Shader, View};
 pub use device::Device;
 pub use frame::{Frame, Frames, Mapped, Slot, Staging};
 pub use present::{Acquired, Presenter};
+pub use submit::Submission;
 
 /// The graphics API a backend drives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -119,6 +122,8 @@ pub trait Backend: Copy + Eq + Hash + Debug + Send + Sync + 'static {
     type Arena<T: Pod>: Arena<T, Self>;
     type Presenter: Presenter<Self>;
     type Acquired: Acquired<Self>;
+    /// Work submitted outside the frames ([`Device::submit`]).
+    type Submission: Submission<Self>;
 }
 
 /// What a buffer handle tells.

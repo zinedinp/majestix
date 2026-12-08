@@ -712,14 +712,14 @@ dependencies = [
 
 [[package]]
 name = "majestix-core"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "numerobis",
 ]
 
 [[package]]
 name = "majestix-gl"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "glow",
  "glutin",

@@ -94,6 +94,18 @@ impl<'a> Recording<'a> {
         })
     }
 
+    /// A recording outside the frames, pushing into `stream`.
+    pub(crate) fn outside(device: &'a Device, stream: &'a RefCell<Stream>) -> Self {
+        Self(Commands {
+            device,
+            stream,
+            bound: Bound::default(),
+            labels: 0,
+            in_pass: None,
+            frame: crate::sync::submit::OUTSIDE,
+        })
+    }
+
     /// Ends recording.
     ///
     /// # Errors
@@ -253,7 +265,7 @@ impl Commands<'_> {
             // SAFETY: plain debug call.
             unsafe {
                 self.gl()
-                    .push_debug_group(glow::DEBUG_SOURCE_APPLICATION, 0, name)
+                    .push_debug_group(glow::DEBUG_SOURCE_APPLICATION, 0, name);
             };
         }
     }

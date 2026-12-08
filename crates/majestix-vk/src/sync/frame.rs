@@ -10,7 +10,7 @@ use ash::vk;
 
 use crate::base::handle::Semaphore;
 use crate::command::{Recorded, Recording};
-use crate::device::{Device, Queue, Shared};
+use crate::device::{Batch, Device, Queue, Shared, Submission, Wait};
 use crate::error::{Error, Result};
 
 struct SlotState {
@@ -203,6 +203,7 @@ impl Frames {
             epoch,
             index,
             recording: Cell::new(false),
+            after: RefCell::new(Vec::new()),
         })
     }
 }
@@ -240,6 +241,9 @@ pub struct Frame<'a> {
     index: usize,
     slot: Slot,
     recording: Cell<bool>,
+    /// Timeline points [`submit`](Self::submit) waits for, from
+    /// [`after`](Self::after).
+    after: RefCell<Vec<((vk::Semaphore, u64), vk::PipelineStageFlags)>>,
 }
 
 impl Frame<'_> {
@@ -258,6 +262,36 @@ impl Frame<'_> {
     /// The queue its ring submits to.
     pub(crate) fn queue(&self) -> Queue {
         self.frames.borrow().queue.clone()
+    }
+
+    /// Makes the frame's [`submit`](Self::submit) wait for `earlier`
+    /// before its commands reach `stage`, with its writes visible: a
+    /// frame that draws what a compute job made. With timeline semaphores
+    /// the GPU waits (any queue); without, this waits on the CPU, up to
+    /// the ring's [timeout](Frames::set_timeout).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a submission of another device; what the
+    /// CPU's wait returns ([`Error::Timeout`], [`Error::DeviceLost`]).
+    pub fn after(&self, earlier: &Submission, stage: vk::PipelineStageFlags) -> Result<()> {
+        if earlier.device_id() != self.shared.id {
+            return Err(Error::Invalid("a submission of another device"));
+        }
+        let (queue, timeout) = {
+            let frames = self.frames.borrow();
+            (frames.queue.index, frames.timeout)
+        };
+        match earlier.wait_from(queue) {
+            Wait::None => Ok(()),
+            Wait::Timeline(point) => {
+                self.after.borrow_mut().push((point, stage));
+                Ok(())
+            }
+            // The frame's command buffers are the host's: no barrier goes
+            // in front of them.
+            Wait::Barrier | Wait::Cpu => earlier.wait(Duration::from_nanos(timeout)),
+        }
     }
 
     /// A primary command buffer to record. One at a time: finish or drop
@@ -357,20 +391,20 @@ impl Frame<'_> {
         for semaphore in signals {
             s.check(semaphore);
         }
-        let wait_raw: Vec<_> = waits.iter().map(|(w, _)| w.raw).collect();
-        let stages: Vec<_> = waits.iter().map(|&(_, st)| st).collect();
-        let signal_raw: Vec<_> = signals.iter().map(|w| w.raw).collect();
-        let submit = vk::SubmitInfo::default()
-            .wait_semaphores(&wait_raw)
-            .wait_dst_stage_mask(&stages)
-            .command_buffers(&cmds)
-            .signal_semaphores(&signal_raw);
+        let after = std::mem::take(&mut *self.after.borrow_mut());
+        let batch = Batch::new(&after, waits, None, signals);
+        let mut values = batch.values();
+        let mut submit = batch.info().command_buffers(&cmds);
+        if batch.timelines {
+            submit = submit.push_next(&mut values);
+        }
         let slot = &mut frames.slots[self.index];
         // SAFETY: the slot's fence, waited for when the frame began.
         unsafe { s.raw.reset_fences(&[slot.fence])? };
         let submitted = queue.with_raw(|q| {
             // SAFETY: buffers of this frame, recorded and ended; live
-            // semaphores; the queue is locked.
+            // semaphores (the timeline ones live with the device), their
+            // values chained; the queue is locked.
             unsafe { s.raw.queue_submit(q, &[submit], slot.fence) }
         });
         slot.pending = submitted.is_ok();

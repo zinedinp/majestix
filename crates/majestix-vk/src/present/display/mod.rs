@@ -12,7 +12,7 @@ pub use compositor::{CompositorColor, Transfer};
 pub mod compositor;
 #[cfg(target_os = "linux")]
 mod linux;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "wayland"))]
 mod wayland;
 #[cfg(windows)]
 mod windows;
@@ -140,6 +140,7 @@ pub fn query(monitor: &MonitorId) -> DisplayInfo {
     #[cfg(target_os = "linux")]
     {
         linux::query(monitor.name.as_deref(), &mut info);
+        #[cfg(feature = "wayland")]
         if matches!(info.compositor, Compositor::Wayland(_)) {
             info.compositor_color = wayland::query(monitor.name.as_deref());
         }

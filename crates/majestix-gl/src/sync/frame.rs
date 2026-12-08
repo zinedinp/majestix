@@ -195,6 +195,14 @@ impl Frame<'_> {
         self.state.fence = Some(fence);
         Ok(())
     }
+    /// Makes the frame see what `earlier` wrote. GL runs `earlier`'s
+    /// commands first anyway; where it hasn't finished, a memory barrier
+    /// makes its storage writes visible.
+    pub fn after(&self, earlier: &crate::Submission) {
+        if !earlier.seen_done() {
+            self.device.barrier_all();
+        }
+    }
 }
 
 impl Drop for Frame<'_> {

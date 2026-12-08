@@ -28,14 +28,16 @@ mod create;
 pub(crate) mod debug;
 mod host;
 mod immediate;
+mod query;
 mod route;
 mod submit;
 
 use majestix_core::Deps;
-pub(crate) use route::{DrawCount, Rendering, Sync2, Via};
+pub(crate) use route::{DrawCount, HostReset, Rendering, Sync2, Via};
 
 pub use create::{Binding, BufferDesc, ImageDesc, ViewDesc};
-pub use submit::Submission;
+pub(crate) use submit::{Batch, Wait};
+pub use submit::{Submission, SubmitSync};
 
 static NEXT_DEVICE: AtomicU32 = AtomicU32::new(1);
 
@@ -92,6 +94,8 @@ struct QueueSlot {
     family: u32,
     index: u32,
     raw: Mutex<vk::Queue>,
+    /// `timestampValidBits` of its family.
+    timestamp_bits: u32,
 }
 
 pub(crate) struct Shared {
@@ -103,6 +107,7 @@ pub(crate) struct Shared {
     pub sync2: Option<Sync2>,
     pub rendering: Option<Rendering>,
     pub draw_count: Option<DrawCount>,
+    pub host_reset: Option<HostReset>,
     swapchain: OnceLock<Arc<ash::khr::swapchain::Device>>,
     /// `VK_EXT_debug_utils`, once the host turns it on.
     pub debug: OnceLock<ash::ext::debug_utils::Device>,
@@ -232,6 +237,7 @@ impl Device {
                     family,
                     index,
                     raw: Mutex::new(raw),
+                    timestamp_bits: families[family as usize].timestamp_valid_bits,
                 });
             }
         }
@@ -243,6 +249,9 @@ impl Device {
         });
         let draw_count = Via::of(&plan, Capability::DrawIndirectCount, || {
             ash::khr::draw_indirect_count::Device::new(instance, &device)
+        });
+        let host_reset = Via::of(&plan, Capability::HostQueryReset, || {
+            ash::ext::host_query_reset::Device::new(instance, &device)
         });
         let l = &properties.limits;
         let allocator = Allocator::new(
@@ -262,6 +271,7 @@ impl Device {
                 sync2,
                 rendering,
                 draw_count,
+                host_reset,
                 swapchain: OnceLock::new(),
                 debug: OnceLock::new(),
                 external: Mutex::new(()),
@@ -616,6 +626,17 @@ impl<'a> Pin<'a> {
 impl Drop for Pin<'_> {
     fn drop(&mut self) {
         lock(&self.shared.retired).unpin(self.epoch);
+    }
+}
+
+impl Device {
+    /// The first queue the device was made with: where neutral code's
+    /// submissions go.
+    pub(crate) fn first_queue(&self) -> Option<Queue> {
+        (!self.shared.queues.is_empty()).then(|| Queue {
+            shared: self.shared.clone(),
+            index: 0,
+        })
     }
 }
 

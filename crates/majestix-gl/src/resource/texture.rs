@@ -185,7 +185,7 @@ impl Device {
                 texture,
                 region,
                 glow::PixelUnpackData::Slice(Some(bytes)),
-            )
+            );
         };
     }
 
@@ -214,7 +214,7 @@ impl Device {
                 texture,
                 region,
                 glow::PixelPackData::Slice(Some(out)),
-            )
+            );
         };
     }
 

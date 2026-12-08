@@ -17,11 +17,22 @@ use majestix_vk::numerobis::vulkan::{Capability as Cap, GlobalPriority};
 use majestix_vk::sync::barrier::{MemoryBarrier, Scope};
 use majestix_vk::{
     Barriers, Binding, Buffer, BufferDesc, Descriptor, Device, DeviceDesc, Error, Frames,
-    ImageDesc, Instance, InstanceDesc, MemoryPolicy, MemoryUse, OverBudget, Pipeline,
-    PipelineLayout, Queue, QueueDesc, Recording, Shader, Spirv, Write,
+    ImageDesc, Instance, InstanceDesc, Mapped, MemoryPolicy, MemoryUse, OverBudget, Pipeline,
+    PipelineLayout, Queue, QueueDesc, Recording, Shader, Spirv, SubmitSync, Write,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The tests that make several devices of their own take turns: the
+/// NVIDIA driver once failed one of them with
+/// `ERROR_INITIALIZATION_FAILED` while both made devices at once.
+static MANY_DEVICES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn many_devices() -> std::sync::MutexGuard<'static, ()> {
+    MANY_DEVICES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 const TRANSFER_WRITE: Scope = Scope::new(
     vk::PipelineStageFlags2::ALL_TRANSFER,
@@ -935,6 +946,7 @@ fn a_buffer_past_two_gib() {
 /// their own threads. A handle of one device is stale on the others.
 #[test]
 fn several_devices_in_one_process() {
+    let _turn = many_devices();
     let instance = match Instance::new(InstanceDesc {
         validation: true,
         ..InstanceDesc::default()
@@ -1026,5 +1038,353 @@ fn several_devices_in_one_process() {
                 }
             });
         }
+    });
+}
+
+/// Host access with every flush and invalidate made, as on memory that
+/// isn't coherent: a frame's upload ring copied into its readback ring
+/// (ranges that don't start on an atom), and `Device::read`/`write` at an
+/// odd offset.
+#[test]
+fn host_access_flushes_where_memory_is_not_coherent() {
+    const LEN: u32 = 37;
+    both(|gpu| {
+        let d = gpu.device();
+        let q = gpu.queue();
+        d.assume_non_coherent(true);
+        let mut frames = Frames::new(d, q, 2).unwrap();
+        frames.set_timeout(Some(TIMEOUT));
+        let mut up = Mapped::<u32>::new(
+            d,
+            &frames,
+            LEN as usize,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            MemoryUse::Upload,
+        )
+        .unwrap();
+        let back = Mapped::<u32>::new(
+            d,
+            &frames,
+            LEN as usize,
+            vk::BufferUsageFlags::TRANSFER_DST,
+            MemoryUse::Readback,
+        )
+        .unwrap();
+        for n in 0..6u32 {
+            let frame = frames.begin().unwrap();
+            if n >= 2 {
+                // What the slot's last frame, two before, copied.
+                let want: Vec<u32> = (0..LEN).map(|i| i * 3 + n - 2).collect();
+                assert_eq!(back.get(&frame), want, "frame {n}");
+            }
+            let mut write = up.get_mut(&frame);
+            assert!(format!("{write:?}").contains("flushes: true"));
+            for (i, v) in (0..).zip(write.iter_mut()) {
+                *v = i * 3 + n;
+            }
+            drop(write);
+            let slot = frame.slot();
+            let mut rec = frame.record().unwrap();
+            rec.copy_buffer(
+                up.buffer(),
+                back.buffer(),
+                &[region(
+                    up.offset(slot),
+                    back.offset(slot),
+                    u64::from(LEN) * 4,
+                )],
+            );
+            to_host(&mut rec);
+            let rec = rec.finish().unwrap();
+            frame.submit(q, [rec], &[], &[]).unwrap();
+        }
+        drop(frames);
+
+        let host = d
+            .create_buffer(&BufferDesc::new(1000, BOTH_WAYS, MemoryUse::Upload))
+            .unwrap();
+        let other = readback(d, 1000);
+        d.write(host, 4, &[1u32, 2, 3]).unwrap();
+        d.write(host, 996, &[9u32]).unwrap();
+        let sub = d
+            .submit(q, |rec| {
+                rec.copy_buffer(host, other, &[region(0, 0, 1000)]);
+                to_host(rec);
+                Ok(())
+            })
+            .unwrap();
+        sub.wait(TIMEOUT).unwrap();
+        let mut out = [0u32; 3];
+        d.read(&sub, other, 4, &mut out).unwrap();
+        assert_eq!(out, [1, 2, 3]);
+        d.read(&sub, other, 996, &mut out[..1]).unwrap();
+        assert_eq!(out[0], 9);
+        d.retire(host);
+        d.retire(other);
+    });
+}
+
+const STAGE_TRANSFER: vk::PipelineStageFlags = vk::PipelineStageFlags::TRANSFER;
+
+/// A spin, then a fill of `a` with `value` behind it: what reads `a` too
+/// early (before the job finished) sees the zeroes it was made with.
+fn slow_fill(d: &Device, q: &Queue, spin: &Spin, a: Buffer, value: u32) -> majestix_vk::Submission {
+    d.submit(q, |rec| {
+        spin.record(rec, 3_000_000);
+        barrier(
+            rec,
+            COMPUTE_WRITE,
+            Scope::new(
+                vk::PipelineStageFlags2::ALL_TRANSFER,
+                vk::AccessFlags2::TRANSFER_WRITE,
+            ),
+        );
+        rec.fill_buffer(a, 0, vk::WHOLE_SIZE, value);
+        Ok(())
+    })
+    .unwrap()
+}
+
+/// Three submissions chained with `submit_after`, each reading what the one
+/// before wrote while the first still spins, and a frame after a
+/// submission: in order on the GPU (timeline semaphores on the modern
+/// route, a barrier on the legacy one) without the CPU waiting between.
+#[test]
+fn submissions_wait_for_submissions() {
+    both(|gpu| {
+        let d = gpu.device();
+        let q = gpu.queue();
+        let modern = d.has_timeline_semaphores();
+        let (spin, spin_out) = Spin::new(d);
+        let zeroed = |size| {
+            d.create_buffer_zeroed(q, &BufferDesc::new(size, BOTH_WAYS, MemoryUse::Device))
+                .unwrap()
+        };
+        let (a, b) = (zeroed(4096), zeroed(4096));
+        let back = readback(d, 4096);
+        let first = slow_fill(d, q, &spin, a, 7);
+        assert_eq!(first.timeline().is_some(), modern);
+        let second = d
+            .submit_after(
+                q,
+                &SubmitSync {
+                    after: &[(&first, STAGE_TRANSFER)],
+                    ..SubmitSync::default()
+                },
+                |rec| {
+                    rec.copy_buffer(a, b, &[region(0, 0, 4096)]);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        let third = d
+            .submit_after(
+                q,
+                &SubmitSync {
+                    after: &[(&second, STAGE_TRANSFER)],
+                    ..SubmitSync::default()
+                },
+                |rec| {
+                    rec.copy_buffer(b, back, &[region(0, 0, 4096)]);
+                    to_host(rec);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        if modern {
+            let ((_, one), (_, two)) = (first.timeline().unwrap(), second.timeline().unwrap());
+            assert!(one > 0 && two > 0);
+        }
+        third.wait(TIMEOUT).unwrap();
+        let mut out = vec![0u32; 1024];
+        d.read(&third, back, 0, &mut out).unwrap();
+        assert!(out.iter().all(|&v| v == 7), "read before the fill");
+        drop((first, second, third));
+
+        // A frame after a submission, read back two frames on.
+        let mut frames = Frames::new(d, q, 2).unwrap();
+        frames.set_timeout(Some(TIMEOUT));
+        let ring = Mapped::<u32>::new(
+            d,
+            &frames,
+            1024,
+            vk::BufferUsageFlags::TRANSFER_DST,
+            MemoryUse::Readback,
+        )
+        .unwrap();
+        let job = slow_fill(d, q, &spin, a, 9);
+        for n in 0..3 {
+            let frame = frames.begin().unwrap();
+            let slot = frame.slot();
+            if n == 2 {
+                assert!(
+                    ring.get(&frame).iter().all(|&v| v == 9),
+                    "drew before the job"
+                );
+                break;
+            }
+            let mut rec = frame.record().unwrap();
+            if n == 0 {
+                frame.after(&job, STAGE_TRANSFER).unwrap();
+                rec.copy_buffer(a, ring.buffer(), &[region(0, ring.offset(slot), 4096)]);
+                to_host(&mut rec);
+            }
+            let rec = rec.finish().unwrap();
+            frame.submit(q, [rec], &[], &[]).unwrap();
+        }
+        drop(frames);
+        for buffer in [spin_out, a, b, back] {
+            d.retire(buffer);
+        }
+    });
+}
+
+/// Across two queues of one family: a job on one, the copy of its result
+/// on the other after it, with timeline semaphores and without (the CPU
+/// waits then); and a binary semaphore signalled by one submission and
+/// waited for by another.
+#[test]
+fn submissions_wait_across_queues() {
+    let _turn = many_devices();
+    let instance = match Instance::new(InstanceDesc {
+        validation: true,
+        ..InstanceDesc::default()
+    }) {
+        Ok(i) => i,
+        Err(e) => {
+            eprintln!("no Vulkan ({e}): skipped");
+            return;
+        }
+    };
+    for wanted in [&[Cap::TimelineSemaphore][..], &[]] {
+        let gpus = instance.gpus(wanted, &[], None).unwrap();
+        let Some((gpu, family)) = gpus.iter().find_map(|g| {
+            let family = g.family?;
+            (g.usable() && g.queue_count(family) >= 2).then_some((g, family))
+        }) else {
+            eprintln!("no GPU with two queues of a family: skipped");
+            return;
+        };
+        let two = [1.0f32, 1.0];
+        let queues = [QueueDesc {
+            family,
+            priorities: &two,
+        }];
+        let d = instance
+            .create_device_with(gpu, &DeviceDesc::new(&queues))
+            .unwrap();
+        assert_eq!(d.has_timeline_semaphores(), !wanted.is_empty());
+        let (q0, q1) = (d.queue(family, 0).unwrap(), d.queue(family, 1).unwrap());
+        let (spin, spin_out) = Spin::new(&d);
+        let a = d
+            .create_buffer_zeroed(&q0, &BufferDesc::new(4096, BOTH_WAYS, MemoryUse::Device))
+            .unwrap();
+        let back = readback(&d, 4096);
+        let copy_back = |rec: &mut Recording<'_>| {
+            rec.copy_buffer(a, back, &[region(0, 0, 4096)]);
+            to_host(rec);
+            Ok(())
+        };
+        let mut out = vec![0u32; 1024];
+
+        let first = slow_fill(&d, &q0, &spin, a, 3);
+        let second = d
+            .submit_after(
+                &q1,
+                &SubmitSync {
+                    after: &[(&first, STAGE_TRANSFER)],
+                    ..SubmitSync::default()
+                },
+                copy_back,
+            )
+            .unwrap();
+        second.wait(TIMEOUT).unwrap();
+        d.read(&second, back, 0, &mut out).unwrap();
+        assert!(out.iter().all(|&v| v == 3), "copied before the fill");
+        drop((first, second));
+
+        let signal = d.create_semaphore().unwrap();
+        let first = d
+            .submit_after(
+                &q0,
+                &SubmitSync {
+                    signals: &[signal],
+                    ..SubmitSync::default()
+                },
+                |rec| {
+                    spin.record(rec, 3_000_000);
+                    barrier(rec, COMPUTE_WRITE, TRANSFER_WRITE);
+                    rec.fill_buffer(a, 0, vk::WHOLE_SIZE, 4);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        let second = d
+            .submit_after(
+                &q1,
+                &SubmitSync {
+                    waits: &[(signal, STAGE_TRANSFER)],
+                    ..SubmitSync::default()
+                },
+                copy_back,
+            )
+            .unwrap();
+        second.wait(TIMEOUT).unwrap();
+        first.wait(TIMEOUT).unwrap();
+        d.read(&second, back, 0, &mut out).unwrap();
+        assert!(out.iter().all(|&v| v == 4), "copied before the signal");
+        drop((first, second));
+        d.retire(signal);
+        for buffer in [spin_out, a, back] {
+            d.retire(buffer);
+        }
+        d.wait_idle().unwrap();
+    }
+}
+
+/// GPU time of a dispatch: timestamps around it (`write_timestamp2`,
+/// lowered on the legacy route), the pool reset from the host where the
+/// device can (else in the command buffer), the ticks turned into time.
+/// A longer spin takes longer.
+#[test]
+fn timestamps_measure_gpu_time() {
+    both(|gpu| {
+        let d = gpu.device();
+        let q = gpu.queue();
+        if q.timestamp_bits() == 0 {
+            eprintln!("no timestamps on this queue: skipped");
+            return;
+        }
+        assert_eq!(d.has_host_query_reset(), d.has_timeline_semaphores());
+        let (spin, spin_out) = Spin::new(d);
+        let pool = d.create_query_pool(vk::QueryType::TIMESTAMP, 2).unwrap();
+        let time = |iterations| {
+            let host = d.reset_queries(pool, 0, 2).is_ok();
+            let job = d
+                .submit(q, |rec| {
+                    if !host {
+                        rec.reset_query_pool(pool, 0, 2);
+                    }
+                    rec.write_timestamp2(vk::PipelineStageFlags2::TOP_OF_PIPE, pool, 0);
+                    spin.record(rec, iterations);
+                    rec.write_timestamp2(vk::PipelineStageFlags2::COMPUTE_SHADER, pool, 1);
+                    Ok(())
+                })
+                .unwrap();
+            job.wait(TIMEOUT).unwrap();
+            let ticks = d.query_results(pool, 0, 2).unwrap().expect("finished");
+            q.elapsed(ticks[0], ticks[1]).unwrap()
+        };
+        let short = time(1_000);
+        let long = time(2_000_000);
+        eprintln!("spin of 1k: {short:?}, of 2M: {long:?}");
+        assert!(long > short, "{long:?} not above {short:?}");
+        assert!(long < TIMEOUT);
+        assert!(matches!(
+            d.reset_queries(pool, 1, 2),
+            Err(Error::Invalid(_))
+        ));
+        d.retire(pool);
+        d.retire(spin_out);
     });
 }

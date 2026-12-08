@@ -427,55 +427,6 @@ impl Device {
         })
     }
 
-    /// The 64-bit results of `count` queries from `first`, [`values`](QueryPool::values)
-    /// per query in a row; `None` while one of them isn't available yet
-    /// (its frame hasn't finished).
-    ///
-    /// # Errors
-    ///
-    /// The device is lost.
-    ///
-    /// # Panics
-    ///
-    /// When `pool` is stale or the queries run past it.
-    pub fn query_results(
-        &self,
-        pool: QueryPool,
-        first: u32,
-        count: u32,
-    ) -> Result<Option<Vec<u64>>> {
-        self.shared.check(&pool);
-        assert!(
-            pool.contains(first, count),
-            "queries {first}+{count} past the pool's {}",
-            pool.count
-        );
-        let values = pool.values as usize;
-        let mut out = vec![0_u64; count as usize * values];
-        let stride = 8 * values as u64;
-        let raw = &self.shared.raw;
-        // SAFETY: a live pool, queries inside it, `values` u64s each in
-        // `out`, which is `count * stride` bytes. ash's wrapper takes the
-        // stride from the slice's element, so the entry point is called.
-        let result = unsafe {
-            (raw.fp_v1_0().get_query_pool_results)(
-                raw.handle(),
-                pool.raw,
-                first,
-                count,
-                std::mem::size_of_val(out.as_slice()),
-                out.as_mut_ptr().cast(),
-                stride,
-                vk::QueryResultFlags::TYPE_64,
-            )
-        };
-        match result {
-            vk::Result::SUCCESS => Ok(Some(out)),
-            vk::Result::NOT_READY => Ok(None),
-            e => Err(e.into()),
-        }
-    }
-
     /// A descriptor set layout.
     ///
     /// # Errors

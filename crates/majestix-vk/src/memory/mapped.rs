@@ -3,6 +3,7 @@
 //! a single slot owns ([`Mapped::for_slot`]).
 
 use std::marker::PhantomData;
+use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
 
 use ash::vk::{self, Handle as _};
@@ -10,17 +11,20 @@ use numerobis::elem::{Pod, as_bytes};
 use numerobis::vulkan::memory::flags;
 
 use crate::base::handle::{Buffer, Kind};
-use crate::device::{Device, Limits};
-use crate::error::Result;
-use crate::memory::{MemoryUse, Priority};
+use crate::device::{Device, Limits, Shared};
+use crate::error::{Error, Result};
+use crate::memory::{Mapping, MemoryUse, Priority};
 use crate::sync::frame::{Frame, Frames, Slot};
 
 /// A buffer of `len` `T`s per frame slot it serves, in persistently
-/// mapped, `HOST_COHERENT` memory (nothing is flushed): uniforms,
-/// per-frame instances, staging, readback.
+/// mapped memory: uniforms, per-frame instances, staging, readback.
 ///
 /// [`get_mut`](Self::get_mut) hands out the slice of the frame being
-/// recorded. The GPU reads a slot's range only in frames of that slot,
+/// recorded, as a [`Write`] that makes what was written visible to the GPU
+/// when it drops; [`get`](Self::get) the slice to read back. Memory that
+/// isn't `HOST_COHERENT` (a readback in `HOST_CACHED` memory on Mali or
+/// Adreno) is flushed and invalidated for them, a range at a time; on
+/// coherent memory neither costs anything. The GPU reads a slot's range only in frames of that slot,
 /// and [`Frames::begin`] has waited for the last one, so a write can
 /// neither run past the mapping nor reach a range the GPU still reads.
 /// For readback, the slot holds what the GPU wrote into it the last time
@@ -42,6 +46,10 @@ pub struct Mapped<T: Pod> {
     count: u32,
     /// `Some` for one slot's range only.
     only: Option<u32>,
+    /// The whole buffer's mapping, for memory that isn't coherent.
+    sync: Option<Mapping>,
+    /// A readback: [`get_mut`](Self::get_mut) invalidates first too.
+    reads: bool,
     _t: PhantomData<T>,
 }
 
@@ -150,19 +158,34 @@ impl<T: Pod> Mapped<T> {
             usage,
             memory,
             priority,
-            flags::HOST_VISIBLE | flags::HOST_COHERENT,
+            flags::HOST_VISIBLE,
             align_of::<T>() as u64,
         )?;
-        let ptr = at.mapped.expect("host-visible blocks are mapped");
+        let id = s
+            .registry
+            .insert(Kind::Buffer, raw.as_raw(), at.key, at.offset);
+        let sync = if at.coherent {
+            None
+        } else {
+            s.allocator.mapping(at.key, at.offset)
+        };
+        let Some(ptr) = at.mapped.filter(|_| at.coherent || sync.is_some()) else {
+            // Asked host-visible: always mapped. Not worth a panic.
+            s.retire_id(id);
+            return Err(Error::NoMemoryType);
+        };
         #[expect(clippy::cast_possible_truncation, reason = "checked to fit above")]
         // SAFETY: the range is `size` bytes of the block's mapping, fresh,
         // which nothing else reaches.
         unsafe {
             ptr.as_ptr().write_bytes(0, size as usize);
         }
-        let id = s
-            .registry
-            .insert(Kind::Buffer, raw.as_raw(), at.key, at.offset);
+        if let Some(map) = &sync
+            && let Err(e) = s.flush(map, size)
+        {
+            s.retire_id(id);
+            return Err(e);
+        }
         Ok(Self {
             device: device.clone(),
             buffer: Buffer {
@@ -176,6 +199,8 @@ impl<T: Pod> Mapped<T> {
             stride,
             count,
             only,
+            sync,
+            reads: memory == MemoryUse::Readback,
             _t: PhantomData,
         })
     }
@@ -208,28 +233,53 @@ impl<T: Pod> Mapped<T> {
         }
     }
 
-    fn at(&self, slot: Slot) -> *mut T {
+    /// Where `slot`'s range starts, in bytes from the buffer's.
+    fn start(&self, slot: Slot) -> usize {
         let range = self.range_of(slot);
         // Retired by the host: its range is freed once its frame is done,
         // so no frame after may reach it.
         self.device.shared.check(&self.buffer);
-        let offset = usize::try_from(self.stride * range).expect("checked at creation");
-        // SAFETY: inside the mapping; aligned for `T` (blocks map at 64
-        // bytes or more, ranges and strides are aligned to `T`).
-        unsafe { self.ptr.as_ptr().add(offset).cast() }
+        usize::try_from(self.stride * range).expect("checked at creation")
     }
 
-    /// The frame's range, to write (or read back).
+    /// The mapping `start` bytes in, where the memory isn't coherent.
+    fn sync_at(&self, start: usize) -> Option<Mapping> {
+        // SAFETY: `start` is a range's start (or inside one), inside the
+        // buffer the mapping was made for.
+        self.sync.map(|m| unsafe { m.at(start) })
+    }
+
+    /// Makes what the GPU wrote into the range at `start` visible to the
+    /// CPU. A failure can only be a lost device, which the device has
+    /// noted and every later call reports; what is read is then stale,
+    /// as anything of a lost device is.
+    fn invalidate(&self, start: usize) {
+        if let Some(map) = self.sync_at(start) {
+            let _ = self.device.shared.invalidate(&map, self.bytes());
+        }
+    }
+
+    /// The frame's range, to write (or read back): written through, the
+    /// [`Write`] makes it visible to the GPU when it drops.
     ///
     /// # Panics
     ///
     /// When the frame's slot has no range here, or the buffer was retired.
-    pub fn get_mut<'f>(&'f mut self, frame: &'f Frame<'_>) -> &'f mut [T] {
-        let p = self.at(frame.slot());
-        // SAFETY: `len` `T`s of the frame's range, which the GPU is done
-        // with (`Frames::begin` waited); `&mut self` makes it the only
-        // reference, and it ends with the frame's borrow.
-        unsafe { std::slice::from_raw_parts_mut(p, self.len) }
+    pub fn get_mut<'f>(&'f mut self, frame: &'f Frame<'_>) -> Write<'f, T> {
+        let start = self.start(frame.slot());
+        if self.reads {
+            self.invalidate(start);
+        }
+        // SAFETY: inside the mapping; aligned for `T` (blocks map at 64
+        // bytes or more, ranges and strides are aligned to `T`).
+        let p = unsafe { self.ptr.as_ptr().add(start) }.cast::<T>();
+        Write {
+            // SAFETY: `len` `T`s of the frame's range, which the GPU is
+            // done with (`Frames::begin` waited); `&mut self` makes it the
+            // only reference, and it ends with the frame's borrow.
+            slice: unsafe { std::slice::from_raw_parts_mut(p, self.len) },
+            sync: self.sync_at(start).map(|m| (&*self.device.shared, m)),
+        }
     }
 
     /// The frame's range, to read back.
@@ -239,9 +289,10 @@ impl<T: Pod> Mapped<T> {
     /// As [`get_mut`](Self::get_mut).
     #[must_use]
     pub fn get<'f>(&'f self, frame: &'f Frame<'_>) -> &'f [T] {
-        let p = self.at(frame.slot());
+        let start = self.start(frame.slot());
+        self.invalidate(start);
         // SAFETY: as for `get_mut`, shared.
-        unsafe { std::slice::from_raw_parts(p, self.len) }
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr().add(start).cast::<T>(), self.len) }
     }
 
     /// The whole buffer, every range.
@@ -298,18 +349,69 @@ impl Mapped<u8> {
     /// As [`write`](Self::write).
     pub fn write_slice<V: Pod>(&mut self, frame: &Frame<'_>, offset: usize, values: &[V]) {
         let bytes = as_bytes(values);
-        let range = self.get_mut(frame);
-        let end = offset
-            .checked_add(bytes.len())
-            .filter(|&e| e <= range.len());
-        let end = end.unwrap_or_else(|| {
-            panic!(
-                "{} bytes at {offset} past a range of {}",
-                bytes.len(),
-                range.len()
-            )
-        });
-        range[offset..end].copy_from_slice(bytes);
+        let start = self.start(frame.slot());
+        let end = offset.checked_add(bytes.len()).filter(|&e| e <= self.len);
+        assert!(
+            end.is_some(),
+            "{} bytes at {offset} past a range of {}",
+            bytes.len(),
+            self.len
+        );
+        // SAFETY: `bytes` into the frame's range (checked to fit), which
+        // the GPU is done with; `&mut self` keeps every other reference
+        // out.
+        unsafe {
+            self.ptr
+                .as_ptr()
+                .add(start + offset)
+                .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+        }
+        // Only what was written: staging pushes many small pieces.
+        if let Some(map) = self.sync_at(start + offset) {
+            // A lost device, as in `invalidate`.
+            let _ = self.device.shared.flush(&map, bytes.len() as u64);
+        }
+    }
+}
+
+/// A frame's range of a [`Mapped`], from [`get_mut`](Mapped::get_mut):
+/// derefs to the slice, and makes what was written through it visible to
+/// the GPU when it drops (a flush, where the memory isn't coherent). Drop
+/// it before submitting the frame that reads it.
+pub struct Write<'f, T: Pod> {
+    slice: &'f mut [T],
+    sync: Option<(&'f Shared, Mapping)>,
+}
+
+impl<T: Pod> Deref for Write<'_, T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        self.slice
+    }
+}
+
+impl<T: Pod> DerefMut for Write<'_, T> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        self.slice
+    }
+}
+
+impl<T: Pod> std::fmt::Debug for Write<'_, T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Write")
+            .field("len", &self.slice.len())
+            .field("flushes", &self.sync.is_some())
+            .finish()
+    }
+}
+
+impl<T: Pod> Drop for Write<'_, T> {
+    fn drop(&mut self) {
+        if let Some((shared, map)) = &self.sync {
+            // A lost device, as in `Mapped::invalidate`.
+            let _ = shared.flush(map, size_of_val(self.slice) as u64);
+        }
     }
 }
 
