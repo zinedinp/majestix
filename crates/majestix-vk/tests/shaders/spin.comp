@@ -1,0 +1,13 @@
+#version 450
+// Keeps the GPU busy for a while: `iterations` steps of a chain no compiler
+// can shorten, its end written out. What the tests of work in flight wait on.
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) buffer Out { uint value; } o;
+layout(push_constant) uniform Push { uint iterations; } p;
+void main() {
+    uint x = 1u;
+    for (uint i = 0u; i < p.iterations; i++) {
+        x = x * 1664525u + 1013904223u;
+    }
+    o.value = x;
+}

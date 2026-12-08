@@ -2,7 +2,7 @@
 //! `alloc` logic; see the [module](super) docs.
 
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -13,7 +13,7 @@ use numerobis::vulkan::alloc::{self, AllocationCount, Tiling, Usage};
 use numerobis::vulkan::memory::{BudgetCache, Heap, flags};
 use numerobis::vulkan::{ApiVersion, Capability, DeviceInfo, Memory, Plan};
 
-use super::{BLOCK_CAP, MemoryUse, Priority, Warning};
+use super::{MemoryPolicy, MemoryUse, OverBudget, Priority, Warning};
 use crate::error::{Error, Result};
 
 type Hook = Box<dyn Fn(Warning) + Send + Sync>;
@@ -32,6 +32,7 @@ struct BlockState {
     mapped: Option<NonNull<u8>>,
     /// Made for one resource: freed with it, never shared.
     dedicated: bool,
+    size: u64,
 }
 
 #[derive(Default)]
@@ -52,6 +53,21 @@ pub(crate) struct Allocation {
     pub coherent: bool,
     /// The pool and block, for [`Allocator::free`].
     pub key: u64,
+}
+
+/// Where a range of a host-visible block is mapped, for the CPU to read or
+/// write a buffer outside the frames.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Mapping {
+    /// The block's mapping, at the range's offset.
+    pub ptr: NonNull<u8>,
+    pub memory: vk::DeviceMemory,
+    /// The range's offset in `memory`.
+    pub offset: u64,
+    /// The block's size: flushes and invalidates stay inside.
+    pub block: u64,
+    /// No flush or invalidate needed.
+    pub coherent: bool,
 }
 
 /// The resource a dedicated allocation is made for
@@ -104,6 +120,9 @@ pub(crate) struct Allocator {
     /// (core 1.1).
     pub dedicated_info: bool,
     hook: Mutex<Option<Hook>>,
+    policy: Mutex<MemoryPolicy>,
+    /// Bytes of `vkAllocateMemory` live per heap, this device's.
+    used: Vec<AtomicU64>,
 }
 
 // SAFETY: block mappings are reached only under their type's lock or
@@ -160,7 +179,6 @@ impl Allocator {
             pools: (0..memory.types.len() * Priority::COUNT)
                 .map(|_| Mutex::default())
                 .collect(),
-            memory,
             count,
             granularity: granularity.max(1),
             budget,
@@ -168,6 +186,59 @@ impl Allocator {
             priorities: plan.has(Capability::MemoryPriority),
             dedicated_info: plan.api >= ApiVersion::V1_1,
             hook: Mutex::new(None),
+            policy: Mutex::new(MemoryPolicy::default()),
+            used: (0..memory.heaps.len()).map(|_| AtomicU64::new(0)).collect(),
+            memory,
+        }
+    }
+
+    pub fn policy(&self) -> MemoryPolicy {
+        *lock(&self.policy)
+    }
+
+    pub fn set_policy(&self, policy: MemoryPolicy) {
+        *lock(&self.policy) = policy;
+    }
+
+    /// Bytes this device has allocated per heap.
+    pub fn used(&self) -> Vec<u64> {
+        self.used.iter().map(|u| u.load(Relaxed)).collect()
+    }
+
+    /// Whether `size` more bytes in `heap` stay under the policy's cap:
+    /// the process's usage against the heap's budget (read now, as the
+    /// cache may be a second behind), else this device's own against the
+    /// heap's size. Host heaps have no cap.
+    fn under_cap(
+        &self,
+        instance: &ash::Instance,
+        physical: vk::PhysicalDevice,
+        policy: &MemoryPolicy,
+        heap: usize,
+        size: u64,
+    ) -> bool {
+        if policy.cap_percent.is_none()
+            || !self.memory.heaps.get(heap).is_some_and(|h| h.device_local)
+        {
+            return true;
+        }
+        let own = self.used.get(heap).map_or(0, |u| u.load(Relaxed));
+        let budget = self.budget.as_ref().and_then(|cache| {
+            let mut cache = lock(cache);
+            let m = cache.refresh(|properties2| {
+                // SAFETY: as in `with_budget`.
+                unsafe {
+                    instance
+                        .get_physical_device_memory_properties2(physical, &mut *properties2.cast());
+                }
+            })?;
+            let h = m.heaps.get(heap)?;
+            Some((h.budget?, h.usage?))
+        });
+        match budget {
+            // The usage read may not hold this device's newest blocks yet.
+            Some((budget, usage)) => policy.fits(budget, usage.max(own), size),
+            None => policy.fits(self.memory.heaps[heap].size, own, size),
         }
     }
 
@@ -272,17 +343,26 @@ impl Allocator {
         if zero_copy && usage == Usage::Device && matches!(request.owner, Owner::Buffer(_)) {
             usage = Usage::DeviceMapped;
         }
-        let over = host_first
-            || (matches!(usage, Usage::Device | Usage::DeviceMapped)
-                && self
-                    .memory
-                    .types_for(bits, usage, false)
-                    .into_iter()
-                    .find(|&t| has(t))
-                    .is_some_and(|t| {
-                        let heap = self.memory.types[t as usize].heap;
-                        self.past_budget(instance, physical, heap, request.req.size)
-                    }));
+        let policy = self.policy();
+        let mut over = host_first;
+        if !over && matches!(usage, Usage::Device | Usage::DeviceMapped) {
+            let first = self
+                .memory
+                .types_for(bits, usage, false)
+                .into_iter()
+                .find(|&t| has(t));
+            if let Some(t) = first {
+                let heap = self.memory.types[t as usize].heap;
+                let size = request.req.size;
+                over = self.past_budget(instance, physical, heap, size)
+                    || !self.under_cap(instance, physical, &policy, heap, size);
+                if over && policy.over_budget == OverBudget::Fail {
+                    return Err(Error::OverBudget {
+                        heap: u32::try_from(heap).unwrap_or(u32::MAX),
+                    });
+                }
+            }
+        }
         let types = self.memory.types_for(bits, usage, over);
         let mut types = types.into_iter().filter(|&t| has(t)).peekable();
         if types.peek().is_none() {
@@ -290,7 +370,7 @@ impl Allocator {
         }
         let mut last = Error::Vulkan(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
         for ty in types {
-            match self.allocate_in(device, ty, request) {
+            match self.allocate_in(device, instance, physical, &policy, ty, request) {
                 Ok(a) => return Ok(a),
                 Err(
                     e @ Error::Vulkan(
@@ -300,17 +380,32 @@ impl Allocator {
                 ) => {
                     last = e;
                 }
+                // Past the cap: the next type (host memory) may take it.
+                Err(e @ Error::OverBudget { .. })
+                    if policy.over_budget == OverBudget::SpillToHost =>
+                {
+                    last = e;
+                }
                 Err(e) => return Err(e),
             }
         }
         Err(last)
     }
 
-    fn allocate_in(&self, device: &ash::Device, ty: u32, request: &Request) -> Result<Allocation> {
+    fn allocate_in(
+        &self,
+        device: &ash::Device,
+        instance: &ash::Instance,
+        physical: vk::PhysicalDevice,
+        policy: &MemoryPolicy,
+        ty: u32,
+        request: &Request,
+    ) -> Result<Allocation> {
         let req = request.req;
         let tiling = request.tiling;
-        let heap = self.memory.heaps[self.memory.types[ty as usize].heap].size;
-        let block_size = alloc::block_size(heap, BLOCK_CAP);
+        let heap_index = self.memory.types[ty as usize].heap;
+        let heap = self.memory.heaps[heap_index].size;
+        let block_size = alloc::block_size(heap, policy.block_cap());
         let (prefers, requires) = request.dedicated;
         // A preference is better ignored near the allocation limit.
         let near_limit = u64::from(self.count.live()) * 4 >= u64::from(self.count.limit()) * 3;
@@ -334,6 +429,11 @@ impl Allocator {
         } else {
             block_size.max(req.size)
         };
+        if !self.under_cap(instance, physical, policy, heap_index, size) {
+            return Err(Error::OverBudget {
+                heap: u32::try_from(heap_index).unwrap_or(u32::MAX),
+            });
+        }
         // What the driver asked a block of its own for names its resource;
         // one that is only large doesn't.
         let owner =
@@ -346,10 +446,12 @@ impl Allocator {
             pool.blocks.len() - 1
         };
         let block = pool.blocks[index].insert(state);
+        // A fresh block holds the resource it was made for; should the
+        // placement say otherwise, the empty block stays for the next.
         let offset = block
             .ranges
             .alloc(req.size, req.alignment.max(1), tiling)
-            .expect("a fresh block holds the resource it was made for");
+            .ok_or(Error::Vulkan(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY))?;
         Ok(range(pool_index, index, block, offset, coherent))
     }
 
@@ -405,11 +507,15 @@ impl Allocator {
         } else {
             None
         };
+        if let Some(used) = self.used.get(self.memory.types[ty as usize].heap) {
+            used.fetch_add(size, Relaxed);
+        }
         Ok(BlockState {
             memory,
             ranges: alloc::Block::new(size, self.granularity),
             mapped,
             dedicated,
+            size,
         })
     }
 
@@ -426,15 +532,42 @@ impl Allocator {
             return;
         };
         block.ranges.free(offset);
-        if block.ranges.is_empty() {
-            let block = pool.blocks[index].take().expect("checked above");
-            pool.free.push(u32::try_from(index).expect("block index"));
+        if block.ranges.is_empty()
+            && let Some(block) = pool.blocks[index].take()
+        {
+            #[expect(clippy::cast_possible_truncation, reason = "made from a u32 key")]
+            pool.free.push(index as u32);
             drop(pool);
             // SAFETY: no range of it is used (the caller's promise for the
             // last one); freeing unmaps it.
             unsafe { device.free_memory(block.memory, None) };
             self.count.freed();
+            let heap = self.memory.types[ty / Priority::COUNT].heap;
+            if let Some(used) = self.used.get(heap) {
+                used.fetch_sub(block.size, Relaxed);
+            }
         }
+    }
+
+    /// Where the range at `offset` of the block `key` names is mapped;
+    /// `None` for memory the CPU doesn't map, or a key of no live block.
+    pub fn mapping(&self, key: u64, offset: u64) -> Option<Mapping> {
+        if key == 0 {
+            return None;
+        }
+        let (pool, index) = unkey(key);
+        let ty = pool / Priority::COUNT;
+        let pool = lock(self.pools.get(pool)?);
+        let block = pool.blocks.get(index)?.as_ref()?;
+        let at = usize::try_from(offset).ok()?;
+        Some(Mapping {
+            // SAFETY: inside the block's mapping (a live range of it).
+            ptr: unsafe { block.mapped?.add(at) },
+            memory: block.memory,
+            offset,
+            block: block.size,
+            coherent: self.memory.types[ty].has(flags::HOST_COHERENT),
+        })
     }
 
     /// Frees every block, for a device that goes.
@@ -450,6 +583,9 @@ impl Allocator {
                 unsafe { device.free_memory(block.memory, None) };
                 self.count.freed();
             }
+        }
+        for used in &self.used {
+            used.store(0, Relaxed);
         }
     }
 
@@ -475,10 +611,11 @@ fn range(pool: usize, index: usize, block: &BlockState, offset: u64, coherent: b
     Allocation {
         memory: block.memory,
         offset,
-        mapped: block.mapped.map(|p| {
-            let at = usize::try_from(offset).expect("a mapped offset fits the address space");
-            // SAFETY: inside the block's mapping.
-            unsafe { p.add(at) }
+        mapped: block.mapped.and_then(|p| {
+            let at = usize::try_from(offset).ok()?;
+            // SAFETY: inside the block's mapping, which fits the address
+            // space.
+            Some(unsafe { p.add(at) })
         }),
         coherent,
         key: key(pool, index),

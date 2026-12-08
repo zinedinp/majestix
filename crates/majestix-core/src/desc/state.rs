@@ -116,6 +116,24 @@ impl Blend {
             op: BlendOp::Add,
         },
     };
+
+    /// Premultiplied alpha, the colour already multiplied by its alpha
+    /// (egui, most UI and compositing): `src + (1 - src.a) * dst`. Alpha
+    /// as `src.a * (1 - dst.a) + dst.a`, which is the same coverage as
+    /// `src.a + (1 - src.a) * dst.a` (egui-wgpu's state, so a UI renders
+    /// alike on both).
+    pub const PREMULTIPLIED: Self = Self {
+        color: BlendComponent {
+            src: Factor::One,
+            dst: Factor::OneMinusSrcAlpha,
+            op: BlendOp::Add,
+        },
+        alpha: BlendComponent {
+            src: Factor::OneMinusDstAlpha,
+            dst: Factor::One,
+            op: BlendOp::Add,
+        },
+    };
 }
 
 crate::flags! {

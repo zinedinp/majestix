@@ -14,6 +14,9 @@
 //! - `draw.rs`: passes and what is recorded in them.
 //! - `query.rs`: timestamps and query resets.
 //! - `debug.rs`: debug labels.
+//! - `upload.rs`: staged uploads recorded in place (part of an image).
+//! - `fallible.rs`: `try_*` forms of the commands whose arguments come
+//!   from data, returning errors instead of panicking.
 //! - `check.rs`: the range checks they share.
 
 use std::cell::Cell;
@@ -82,9 +85,11 @@ mod check;
 mod compute;
 mod debug;
 mod draw;
+mod fallible;
 mod mips;
 mod query;
 mod transfer;
+mod upload;
 
 impl Commands<'_> {
     /// `vkCmdPushConstants` of `data` at `offset` bytes.

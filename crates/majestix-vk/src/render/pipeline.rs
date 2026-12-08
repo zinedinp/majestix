@@ -191,6 +191,21 @@ pub const ALPHA: vk::PipelineColorBlendAttachmentState = vk::PipelineColorBlendA
     color_write_mask: vk::ColorComponentFlags::RGBA,
 };
 
+/// Premultiplied alpha (egui, compositing): `src + (1 - src.a) * dst`,
+/// alpha `src.a * (1 - dst.a) + dst.a`; majestix-core's
+/// [`Blend::PREMULTIPLIED`](majestix_core::desc::Blend::PREMULTIPLIED).
+pub const PREMULTIPLIED: vk::PipelineColorBlendAttachmentState =
+    vk::PipelineColorBlendAttachmentState {
+        blend_enable: vk::TRUE,
+        src_color_blend_factor: vk::BlendFactor::ONE,
+        dst_color_blend_factor: vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
+        color_blend_op: vk::BlendOp::ADD,
+        src_alpha_blend_factor: vk::BlendFactor::ONE_MINUS_DST_ALPHA,
+        dst_alpha_blend_factor: vk::BlendFactor::ONE,
+        alpha_blend_op: vk::BlendOp::ADD,
+        color_write_mask: vk::ColorComponentFlags::RGBA,
+    };
+
 impl Device {
     /// A graphics pipeline drawing into `pass`'s attachments.
     ///

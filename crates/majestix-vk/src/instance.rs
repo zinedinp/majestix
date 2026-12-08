@@ -18,6 +18,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use ash::vk;
+use numerobis::vulkan::priority::{self, GlobalPriority, QueueFamilyQuery};
 use numerobis::vulkan::{
     self as nv, ApiVersion, Capability, DeviceInfo, Offer, Plan, Probe, Quirk,
 };
@@ -25,6 +26,7 @@ use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 
 use crate::device::Device;
 use crate::error::{Error, Result};
+use crate::memory::MemoryPolicy;
 
 /// How bad a message of the validation layer (or the driver) is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +39,10 @@ pub enum Severity {
 pub type OnMessage = Box<dyn Fn(Severity, &str) + Send + Sync>;
 
 /// What [`Instance::new`] makes.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent switches, each its own layer or extension"
+)]
 pub struct InstanceDesc<'a> {
     /// `VkApplicationInfo`'s application and engine name.
     pub app: &'a CStr,
@@ -55,6 +61,10 @@ pub struct InstanceDesc<'a> {
     pub crash_dump: Option<(&'a Path, u64)>,
     /// `VK_EXT_swapchain_colorspace` and what HDR surfaces need besides.
     pub color_spaces: bool,
+    /// `VK_EXT_headless_surface` where offered, for
+    /// [`Instance::headless_surface`]: swapchains without a window (tests,
+    /// CI).
+    pub headless: bool,
     /// Where the messenger's warnings and errors go; the messenger is made
     /// with validation only.
     pub on_message: Option<OnMessage>,
@@ -70,7 +80,47 @@ impl Default for InstanceDesc<'_> {
             sync_validation: false,
             crash_dump: None,
             color_spaces: false,
+            headless: false,
             on_message: None,
+        }
+    }
+}
+
+/// One queue family's queues in a [`DeviceDesc`], with their priorities:
+/// the share of the device's time each gets against the device's other
+/// queues (0.0 to 1.0; Vulkan's `pQueuePriorities`).
+#[derive(Debug, Clone, Copy)]
+pub struct QueueDesc<'a> {
+    pub family: u32,
+    /// One per queue.
+    pub priorities: &'a [f32],
+}
+
+/// What [`Instance::create_device_with`] makes.
+#[derive(Debug, Clone, Copy)]
+pub struct DeviceDesc<'a> {
+    pub queues: &'a [QueueDesc<'a>],
+    /// How the GPU's scheduler weighs this device's queues against other
+    /// devices and processes on the GPU (`VK_KHR_global_priority`, which the
+    /// GPU's plan must grant: ask [`Instance::gpus`] for
+    /// [`Capability::GlobalPriority`]). Tried from this one down to
+    /// `Medium` (or just `Low`) as the driver permits, then the driver's
+    /// default; [`Device::global_priority`] says what it got. `None`: the
+    /// default. `Low` for work beside a window on the same GPU.
+    pub global_priority: Option<GlobalPriority>,
+    /// The device's [`MemoryPolicy`] from the start.
+    pub memory: MemoryPolicy,
+}
+
+impl<'a> DeviceDesc<'a> {
+    /// `queues` at priority 1.0 and the driver's defaults: what
+    /// [`Instance::create_device`] makes.
+    #[must_use]
+    pub fn new(queues: &'a [QueueDesc<'a>]) -> Self {
+        Self {
+            queues,
+            global_priority: None,
+            memory: MemoryPolicy::default(),
         }
     }
 }
@@ -158,6 +208,9 @@ pub struct Gpu {
     pub plan: Plan,
     /// A family that draws, computes and (with a surface) presents.
     pub family: Option<u32>,
+    /// A family that computes but doesn't draw (async compute), where the
+    /// GPU has one: work there doesn't queue behind the frames.
+    pub compute_family: Option<u32>,
     /// It offers `VK_KHR_swapchain`; asked with a surface only, `false`
     /// without one.
     pub swapchain: bool,
@@ -189,6 +242,14 @@ impl Gpu {
         self.plan.device_info()
     }
 
+    /// The adapter's LUID (`deviceLUID`, Windows, Vulkan 1.1): what DXGI
+    /// and the display configuration name a GPU by, so two identical
+    /// cards are told apart ([`present::display::gpu_for_monitor`](crate::present::display::gpu_for_monitor)).
+    #[must_use]
+    pub fn luid(&self) -> Option<[u8; 8]> {
+        self.info().and_then(|i| i.luid)
+    }
+
     /// Whether it can be drawn with (and present, where a surface was
     /// asked about).
     #[must_use]
@@ -198,6 +259,7 @@ impl Gpu {
 }
 
 const VALIDATION_LAYER: &CStr = c"VK_LAYER_KHRONOS_validation";
+const HEADLESS: &CStr = c"VK_EXT_headless_surface";
 const CRASH_LAYER: &CStr = c"VK_LAYER_LUNARG_crash_diagnostic";
 const LAYER_SETTINGS: &CStr = c"VK_EXT_layer_settings";
 
@@ -300,6 +362,10 @@ impl Instance {
         let labels = offers(ash::ext::debug_utils::NAME) || validated;
         if labels {
             extensions.push(ash::ext::debug_utils::NAME);
+        }
+        let headless = desc.headless && offers(HEADLESS);
+        if headless {
+            extensions.extend([ash::khr::surface::NAME, HEADLESS]);
         }
         if settings {
             extensions.push(LAYER_SETTINGS);
@@ -564,6 +630,11 @@ impl Instance {
                     (draws && presents).then_some(index)
                 });
                 let family = family.filter(|_| surface.is_none() || swapchain);
+                let compute_family = (0u32..).zip(&families).find_map(|(index, f)| {
+                    (f.queue_flags.contains(vk::QueueFlags::COMPUTE)
+                        && !f.queue_flags.contains(vk::QueueFlags::GRAPHICS))
+                    .then_some(index)
+                });
                 let timestamp_bits = family
                     .and_then(|f| families.get(f as usize))
                     .map_or(0, |f| f.timestamp_valid_bits);
@@ -571,6 +642,7 @@ impl Instance {
                     physical,
                     plan,
                     family,
+                    compute_family,
                     swapchain,
                     timestamp_bits,
                     properties,
@@ -643,46 +715,174 @@ impl Instance {
     ///
     /// When `vkCreateDevice` fails.
     pub fn create_device(&self, gpu: &Gpu, queues: &[(u32, u32)]) -> Result<Device> {
+        let priorities: Vec<Vec<f32>> =
+            queues.iter().map(|&(_, n)| vec![1.0; n as usize]).collect();
+        let descs: Vec<QueueDesc<'_>> = queues
+            .iter()
+            .zip(&priorities)
+            .map(|(&(family, _), p)| QueueDesc {
+                family,
+                priorities: p,
+            })
+            .collect();
+        self.create_device_with(gpu, &DeviceDesc::new(&descs))
+    }
+
+    /// [`create_device`](Self::create_device) with each queue's priority,
+    /// the device's global priority on the GPU and its memory policy: a
+    /// window's device at high priority, a compute device beside it at
+    /// low priority with a memory cap.
+    ///
+    /// # Errors
+    ///
+    /// When `vkCreateDevice` fails (a global priority the driver refuses
+    /// isn't an error: the next lower one is tried).
+    ///
+    /// # Panics
+    ///
+    /// When a queue has no priority, or one outside 0.0 to 1.0.
+    pub fn create_device_with(&self, gpu: &Gpu, desc: &DeviceDesc<'_>) -> Result<Device> {
         let core = &*self.core;
+        for q in desc.queues {
+            assert!(
+                !q.priorities.is_empty() && q.priorities.iter().all(|p| (0.0..=1.0).contains(p)),
+                "queue family {}: priorities {:?} empty or outside 0.0 to 1.0",
+                q.family,
+                q.priorities
+            );
+        }
         let mut extensions: Vec<&CStr> = gpu.plan.extensions().to_vec();
         if gpu.swapchain && gpu.family.is_some() && !extensions.contains(&ash::khr::swapchain::NAME)
         {
             extensions.push(ash::khr::swapchain::NAME);
         }
         let extension_ptrs = names(&extensions);
-        let priorities: Vec<Vec<f32>> =
-            queues.iter().map(|&(_, n)| vec![1.0; n as usize]).collect();
-        let queue_infos: Vec<_> = queues
+        let order = desc.global_priority.map_or_else(Vec::new, |wanted| {
+            let allowed = self.allowed_priorities(gpu, desc.queues);
+            priority::candidates(&gpu.plan, wanted, allowed.as_deref())
+        });
+        let create = |global: Option<GlobalPriority>| {
+            let chained = global.map(GlobalPriority::create_info);
+            let queue_infos: Vec<_> = desc
+                .queues
+                .iter()
+                .map(|q| {
+                    let mut info = vk::DeviceQueueCreateInfo::default()
+                        .queue_family_index(q.family)
+                        .queue_priorities(q.priorities);
+                    if let Some(c) = &chained {
+                        info.p_next = c.as_ptr();
+                    }
+                    info
+                })
+                .collect();
+            let mut chain = gpu.plan.device_chain();
+            let mut info = vk::DeviceCreateInfo::default()
+                .queue_create_infos(&queue_infos)
+                .enabled_extension_names(&extension_ptrs);
+            if gpu.plan.api < ApiVersion::V1_1 {
+                info.p_enabled_features = chain.core_features().cast();
+            } else {
+                info.p_next = chain.features2().cast_const();
+            }
+            // SAFETY: the instance's own device; the plan's chain, the
+            // priority struct and every name live until here.
+            unsafe { core.raw.create_device(gpu.physical, &info, None) }.map_err(vk::Result::as_raw)
+        };
+        let (raw, granted) = priority::create_with_fallback(&order, create)
+            .map_err(|e| Error::from(vk::Result::from_raw(e)))?;
+        let queues: Vec<(u32, u32)> = desc
+            .queues
             .iter()
-            .zip(&priorities)
-            .map(|(&(family, _), p)| {
-                vk::DeviceQueueCreateInfo::default()
-                    .queue_family_index(family)
-                    .queue_priorities(p)
+            .map(|q| {
+                (
+                    q.family,
+                    u32::try_from(q.priorities.len()).unwrap_or(u32::MAX),
+                )
             })
             .collect();
-        let mut chain = gpu.plan.device_chain();
-        let mut info = vk::DeviceCreateInfo::default()
-            .queue_create_infos(&queue_infos)
-            .enabled_extension_names(&extension_ptrs);
-        if gpu.plan.api < ApiVersion::V1_1 {
-            info.p_enabled_features = chain.core_features().cast();
-        } else {
-            info.p_next = chain.features2().cast_const();
-        }
-        // SAFETY: the instance's own device; the plan's chain and every
-        // name live until here.
-        let raw = unsafe { core.raw.create_device(gpu.physical, &info, None) }?;
         // SAFETY: made just now from this plan on this device, with these
         // queues; the device keeps the instance alive.
         let device =
-            unsafe { Device::adopt(&core.raw, gpu.physical, raw, gpu.plan.clone(), queues) }?;
+            unsafe { Device::adopt(&core.raw, gpu.physical, raw, gpu.plan.clone(), &queues) }?;
         device.keep(self.core.clone());
+        device.set_granted_priority(granted);
+        device.set_memory_policy(desc.memory);
         if core.labels {
             // SAFETY: the instance was made with `VK_EXT_debug_utils` on.
             unsafe { device.enable_debug_utils() };
         }
         Ok(device)
+    }
+
+    /// The global priorities every family of `queues` allows, where the
+    /// plan has [`Capability::GlobalPriorityQuery`] (Vulkan then requires
+    /// one of them); `None` without it.
+    fn allowed_priorities(
+        &self,
+        gpu: &Gpu,
+        queues: &[QueueDesc<'_>],
+    ) -> Option<Vec<GlobalPriority>> {
+        if !gpu.plan.has(Capability::GlobalPriorityQuery) || gpu.plan.api < ApiVersion::V1_1 {
+            return None;
+        }
+        let fns = self.core.raw.fp_v1_1();
+        let mut count = 0u32;
+        // SAFETY: the instance's own device, a count query; a 1.1 instance.
+        unsafe {
+            (fns.get_physical_device_queue_family_properties2)(
+                gpu.physical,
+                &raw mut count,
+                std::ptr::null_mut(),
+            );
+        }
+        let mut query = QueueFamilyQuery::new(count, true);
+        // SAFETY: `query` holds `count` entries with their chains, alive
+        // across the call.
+        unsafe {
+            (fns.get_physical_device_queue_family_properties2)(
+                gpu.physical,
+                &raw mut count,
+                query.as_mut_ptr().cast(),
+            );
+        }
+        let families = query.read_first(count);
+        let mut allowed = GlobalPriority::ALL.to_vec();
+        for q in queues {
+            let of = families
+                .get(q.family as usize)
+                .and_then(|f| f.priorities.clone())
+                .unwrap_or_default();
+            allowed.retain(|p| of.contains(p));
+        }
+        Some(allowed)
+    }
+
+    /// A surface without a window (`VK_EXT_headless_surface`, asked for
+    /// with [`InstanceDesc::headless`]): its swapchains present nowhere,
+    /// for tests and CI of the presenting path. Its size is the window's
+    /// the host passes to [`Presenter::acquire`](crate::Presenter::acquire).
+    ///
+    /// # Errors
+    ///
+    /// `ERROR_EXTENSION_NOT_PRESENT` when the instance lacks the
+    /// extension; else what the driver returns.
+    pub fn headless_surface(&self) -> Result<Surface> {
+        let core = &self.core;
+        if !core.extensions.contains(&HEADLESS) {
+            return Err(Error::Vulkan(vk::Result::ERROR_EXTENSION_NOT_PRESENT));
+        }
+        let fns = ash::ext::headless_surface::Instance::new(&core.entry, &core.raw);
+        // SAFETY: the instance has the extension; an empty create info.
+        let raw = unsafe {
+            fns.create_headless_surface(&vk::HeadlessSurfaceCreateInfoEXT::default(), None)
+        }?;
+        Ok(Surface {
+            core: Arc::new(SurfaceCore {
+                instance: Arc::clone(core),
+                raw,
+            }),
+        })
     }
 }
 
@@ -690,10 +890,5 @@ impl Surface {
     #[must_use]
     pub fn raw(&self) -> vk::SurfaceKHR {
         self.core.raw
-    }
-
-    /// Kept alive by `device` from now on, so its swapchains go first.
-    pub(crate) fn keep_on(&self, device: &Device) {
-        device.keep(self.core.clone());
     }
 }

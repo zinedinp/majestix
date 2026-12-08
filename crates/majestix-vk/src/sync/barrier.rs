@@ -25,6 +25,19 @@ pub struct Scope {
 impl Scope {
     pub const NONE: Self = Self::new(vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE);
 
+    /// Every write of every command before: the first scope when what came
+    /// before isn't worth naming (a hand-over to the host).
+    pub const ALL_WRITES: Self = Self::new(
+        vk::PipelineStageFlags2::ALL_COMMANDS,
+        vk::AccessFlags2::MEMORY_WRITE,
+    );
+
+    /// The host reading mapped memory after a submission's fence
+    /// ([`Device::read`](crate::Device::read)): a fence alone doesn't make
+    /// the GPU's writes visible to it.
+    pub const HOST_READ: Self =
+        Self::new(vk::PipelineStageFlags2::HOST, vk::AccessFlags2::HOST_READ);
+
     #[must_use]
     pub const fn new(stages: vk::PipelineStageFlags2, access: vk::AccessFlags2) -> Self {
         Self { stages, access }
@@ -36,6 +49,16 @@ impl Scope {
 pub struct MemoryBarrier {
     pub src: Scope,
     pub dst: Scope,
+}
+
+impl MemoryBarrier {
+    /// Everything written before, made visible to the host: the last
+    /// barrier of a submission whose results [`Device::read`](crate::Device::read)
+    /// takes.
+    pub const TO_HOST: Self = Self {
+        src: Scope::ALL_WRITES,
+        dst: Scope::HOST_READ,
+    };
 }
 
 /// A barrier on a range of a buffer. `size` may be `WHOLE_SIZE`.

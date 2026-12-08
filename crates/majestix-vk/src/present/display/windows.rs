@@ -63,6 +63,35 @@ fn dxgi_output(hmonitor: isize) -> Option<OutputDesc1> {
     None
 }
 
+/// The LUID of the adapter that scans out `hmonitor`, as Vulkan's
+/// `deviceLUID` bytes (`LowPart` then `HighPart`, little-endian).
+pub(super) fn adapter_luid(hmonitor: isize) -> Option<[u8; 8]> {
+    // SAFETY: plain COM calls; each interface is released when dropped.
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        for adapter in (0..).map_while(|i| factory.EnumAdapters1(i).ok()) {
+            for output in (0..).map_while(|i| adapter.EnumOutputs(i).ok()) {
+                let Ok(desc) = output.GetDesc() else {
+                    continue;
+                };
+                if desc.Monitor.0.addr() == hmonitor.cast_unsigned() {
+                    let luid = adapter.GetDesc1().ok()?.AdapterLuid;
+                    return Some(luid_bytes(luid.LowPart, luid.HighPart));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// A LUID as the 8 bytes Vulkan's `deviceLUID` holds.
+fn luid_bytes(low: u32, high: i32) -> [u8; 8] {
+    let mut bytes = [0; 8];
+    bytes[..4].copy_from_slice(&low.to_le_bytes());
+    bytes[4..].copy_from_slice(&high.to_le_bytes());
+    bytes
+}
+
 /// The `windows` crate's struct as numerobis's, which decodes it.
 fn output_desc(d: &DXGI_OUTPUT_DESC1) -> OutputDesc1 {
     let r = d.DesktopCoordinates;

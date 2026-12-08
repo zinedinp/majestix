@@ -35,6 +35,16 @@ counting:
   from a [numerobis](https://crates.io/crates/numerobis) `Plan`; barriers,
   passes and pipelines follow its routes (`synchronization2` or
   `vkCmdPipelineBarrier`, dynamic rendering or render passes).
+- **Work outside the frames.** `Device::submit` records and submits
+  without waiting; the `Submission` it returns is waited for with a
+  timeout or polled. Each has a command pool and fence of its own, so any
+  number are in flight from any number of threads, and they pin the retire
+  queue while they run: compute needs no frame ring. `Device::read` and
+  `Device::write` reach mapped buffers outside the frames, coherent or not.
+- **Loss and limits as errors.** A lost device fails every call that
+  reaches the GPU with `Error::DeviceLost`; a `MemoryPolicy` caps a
+  device's share of VRAM and fails instead of spilling to host memory;
+  `try_*` forms of the commands that take computed ranges return errors.
 - **Swapchains** (`Presenter`) acquire, present and recreate by numerobis's
   policy.
 - **Debug names and labels** through `VK_EXT_debug_utils`, no-ops without
@@ -66,6 +76,19 @@ let mut rec = frame.record()?;
 }
 frame.submit(&queue, [rec.finish()?], &[], &[])?;
 device.retire(old_buffer); // destroyed once this frame is done
+```
+
+Compute without a frame ring:
+
+```rust,ignore
+let job = device.submit(&queue, |rec| {
+    rec.try_fill_buffer(out, 0, vk::WHOLE_SIZE, 0)?;
+    // ... barriers, dispatches, a copy into a `MemoryUse::Readback` buffer
+    rec.barrier(&Barriers { memory: &[MemoryBarrier::TO_HOST], ..Default::default() });
+    Ok(())
+})?;
+job.wait(Duration::from_secs(60))?; // Error::Timeout or Error::DeviceLost, no panic
+device.read(&job, readback, 0, &mut results)?;
 ```
 
 [`examples/triangle.rs`](examples/triangle.rs) goes from the instance to

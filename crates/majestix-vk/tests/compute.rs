@@ -1,0 +1,1030 @@
+//! Work outside the frame ring, as a compute host does it: submissions
+//! waited for with a timeout, several in flight from several threads,
+//! readback without frames, retiring while work runs, the memory cap, a
+//! lost device, the `try_*` commands, uploads into part of an image, and
+//! more than one device in a process. Against a real device (under the
+//! validation layer when it is installed); skipped without a driver.
+
+#![allow(clippy::too_many_lines, reason = "a test records a whole job")]
+
+mod common;
+
+use std::time::Duration;
+
+use common::{ERRORS, both};
+use majestix_vk::ash::vk;
+use majestix_vk::numerobis::vulkan::{Capability as Cap, GlobalPriority};
+use majestix_vk::sync::barrier::{MemoryBarrier, Scope};
+use majestix_vk::{
+    Barriers, Binding, Buffer, BufferDesc, Descriptor, Device, DeviceDesc, Error, Frames,
+    ImageDesc, Instance, InstanceDesc, MemoryPolicy, MemoryUse, OverBudget, Pipeline,
+    PipelineLayout, Queue, QueueDesc, Recording, Shader, Spirv, Write,
+};
+
+const TIMEOUT: Duration = Duration::from_secs(30);
+
+const TRANSFER_WRITE: Scope = Scope::new(
+    vk::PipelineStageFlags2::ALL_TRANSFER,
+    vk::AccessFlags2::TRANSFER_WRITE,
+);
+const TRANSFER_READ: Scope = Scope::new(
+    vk::PipelineStageFlags2::ALL_TRANSFER,
+    vk::AccessFlags2::TRANSFER_READ,
+);
+const COMPUTE_WRITE: Scope = Scope::new(
+    vk::PipelineStageFlags2::COMPUTE_SHADER,
+    vk::AccessFlags2::SHADER_STORAGE_WRITE,
+);
+const COMPUTE_READ: Scope = Scope::new(
+    vk::PipelineStageFlags2::COMPUTE_SHADER,
+    vk::AccessFlags2::SHADER_STORAGE_READ,
+);
+
+const BOTH_WAYS: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(
+    vk::BufferUsageFlags::TRANSFER_SRC.as_raw() | vk::BufferUsageFlags::TRANSFER_DST.as_raw(),
+);
+
+fn barrier(rec: &mut Recording<'_>, src: Scope, dst: Scope) {
+    rec.barrier(&Barriers {
+        memory: &[MemoryBarrier { src, dst }],
+        ..Barriers::default()
+    });
+}
+
+fn to_host(rec: &mut Recording<'_>) {
+    rec.barrier(&Barriers {
+        memory: &[MemoryBarrier::TO_HOST],
+        ..Barriers::default()
+    });
+}
+
+fn readback(device: &Device, size: u64) -> Buffer {
+    device
+        .create_buffer(&BufferDesc::new(
+            size,
+            vk::BufferUsageFlags::TRANSFER_DST,
+            MemoryUse::Readback,
+        ))
+        .unwrap()
+}
+
+fn region(src: u64, dst: u64, size: u64) -> vk::BufferCopy {
+    vk::BufferCopy {
+        src_offset: src,
+        dst_offset: dst,
+        size,
+    }
+}
+
+fn module(device: &Device, spv: &[u8]) -> majestix_vk::ShaderModule {
+    // SAFETY: glslc's output for Vulkan 1.0 (`tests/shaders`).
+    let spirv = unsafe { Spirv::from_bytes(spv) };
+    device.create_shader(&spirv).unwrap()
+}
+
+/// The spin shader's pipeline: one invocation counting `iterations` steps
+/// into a storage buffer, keeping its submission in flight meanwhile.
+struct Spin {
+    pipeline: Pipeline,
+    layout: PipelineLayout,
+    set: majestix_vk::DescriptorSet,
+}
+
+impl Spin {
+    fn new(device: &Device) -> (Self, Buffer) {
+        let set_layout = device
+            .create_descriptor_set_layout(&[Binding {
+                binding: 0,
+                ty: vk::DescriptorType::STORAGE_BUFFER,
+                count: 1,
+                stages: vk::ShaderStageFlags::COMPUTE,
+            }])
+            .unwrap();
+        let push = vk::PushConstantRange {
+            stage_flags: vk::ShaderStageFlags::COMPUTE,
+            offset: 0,
+            size: 4,
+        };
+        let layout = device
+            .create_pipeline_layout(&[set_layout], &[push])
+            .unwrap();
+        let spin = module(device, include_bytes!("shaders/spin.comp.spv"));
+        let pipeline = device
+            .create_compute_pipeline(layout, Shader::main(spin), None)
+            .unwrap();
+        let out = device
+            .create_buffer(&BufferDesc::new(
+                16,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+                MemoryUse::Device,
+            ))
+            .unwrap();
+        let set = device
+            .create_descriptor_set(
+                set_layout,
+                &[Write::new(
+                    0,
+                    Descriptor::Buffer {
+                        buffer: out,
+                        offset: 0,
+                        range: 16,
+                    },
+                )],
+            )
+            .unwrap();
+        (
+            Self {
+                pipeline,
+                layout,
+                set,
+            },
+            out,
+        )
+    }
+
+    fn record(&self, rec: &mut Recording<'_>, iterations: u32) {
+        rec.bind_compute_pipeline(self.pipeline);
+        rec.bind_descriptor_sets(
+            vk::PipelineBindPoint::COMPUTE,
+            self.layout,
+            0,
+            &[self.set],
+            &[],
+        );
+        rec.push_constants(self.layout, vk::ShaderStageFlags::COMPUTE, 0, &[iterations]);
+        rec.dispatch(1, 1, 1);
+    }
+}
+
+/// A fill copied into a readback buffer and read without a frame ring, on
+/// both routes; what a read refuses.
+#[test]
+fn submit_and_read_back_without_frames() {
+    both(|gpu| {
+        let d = gpu.device();
+        let q = gpu.queue();
+        let work = d
+            .create_buffer(&BufferDesc::new(4096, BOTH_WAYS, MemoryUse::Device))
+            .unwrap();
+        let back = readback(d, 4096);
+        let sub = d
+            .submit(q, |rec| {
+                rec.fill_buffer(work, 0, vk::WHOLE_SIZE, 0x1234_5678);
+                barrier(rec, TRANSFER_WRITE, TRANSFER_READ);
+                rec.copy_buffer(work, back, &[region(0, 0, 4096)]);
+                to_host(rec);
+                Ok(())
+            })
+            .unwrap();
+        sub.wait(TIMEOUT).unwrap();
+        assert!(sub.is_done().unwrap());
+        let mut out = vec![0u32; 1024];
+        d.read(&sub, back, 0, &mut out).unwrap();
+        assert!(out.iter().all(|&v| v == 0x1234_5678));
+        assert!(matches!(
+            d.read(&sub, back, 4092, &mut out[..2]),
+            Err(Error::Invalid(_))
+        ));
+        // A buffer written by the CPU, read back the same way.
+        d.write(back, 8, &[7u32, 8]).unwrap();
+        d.read(&sub, back, 8, &mut out[..2]).unwrap();
+        assert_eq!(out[..2], [7, 8]);
+        d.retire(work);
+        assert!(d.retire(back));
+        assert_eq!(d.read(&sub, back, 0, &mut out), Err(Error::Stale("Buffer")));
+        drop(sub);
+        d.collect();
+        assert_eq!(d.submissions_in_flight(), 0, "finished kits given back");
+    });
+}
+
+/// Two threads with three submissions each in flight on one queue, waited
+/// for in reverse; then the same kits serve again.
+#[test]
+fn two_threads_three_in_flight_on_one_queue() {
+    const PER: u64 = 8 << 20;
+    const TAIL: u64 = 4096;
+    let Some(gpu) = common::gpu(common::MODERN) else {
+        eprintln!("no Vulkan device: skipped");
+        return;
+    };
+    let d = gpu.device();
+    let q = gpu.queue();
+    let work = d
+        .create_buffer(&BufferDesc::new(6 * PER, BOTH_WAYS, MemoryUse::Device))
+        .unwrap();
+    let back = readback(d, 6 * TAIL);
+    for round in 0..2u32 {
+        std::thread::scope(|scope| {
+            for t in 0..2u64 {
+                let (d, q) = (d.clone(), q.clone());
+                scope.spawn(move || {
+                    let subs: Vec<_> = (0..3u64)
+                        .map(|j| {
+                            let k = t * 3 + j;
+                            let value = u32::try_from(k).unwrap() + 1 + round * 100;
+                            d.submit(&q, |rec| {
+                                rec.fill_buffer(work, k * PER, PER, value);
+                                barrier(rec, TRANSFER_WRITE, TRANSFER_READ);
+                                rec.copy_buffer(
+                                    work,
+                                    back,
+                                    &[region(k * PER + PER - TAIL, k * TAIL, TAIL)],
+                                );
+                                to_host(rec);
+                                Ok(())
+                            })
+                            .map(|s| (k, value, s))
+                            .unwrap()
+                        })
+                        .collect();
+                    for (k, value, sub) in subs.iter().rev() {
+                        sub.wait(TIMEOUT).unwrap();
+                        let mut out = vec![0u32; 1024];
+                        d.read(sub, back, k * TAIL, &mut out).unwrap();
+                        assert!(out.iter().all(|v| v == value), "job {k}");
+                    }
+                });
+            }
+        });
+        d.collect();
+        assert_eq!(d.submissions_in_flight(), 0);
+    }
+    d.wait_idle().unwrap();
+}
+
+/// A buffer retired while a submission naming it runs is destroyed only
+/// once the submission is seen finished; one retired after the last
+/// submission goes at the next collect.
+#[test]
+fn retired_while_in_flight_waits_for_the_submission() {
+    let Some(gpu) = common::gpu(common::MODERN) else {
+        eprintln!("no Vulkan device: skipped");
+        return;
+    };
+    let d = gpu.device();
+    let q = gpu.queue();
+    let (spin, spin_out) = Spin::new(d);
+    // Larger than half a block: a dedicated allocation, counted on its own.
+    let big = d
+        .create_buffer(&BufferDesc::new(96 << 20, BOTH_WAYS, MemoryUse::Device))
+        .unwrap();
+    let (_, dedicated) = d.memory_blocks();
+    let sub = d
+        .submit(q, |rec| {
+            spin.record(rec, 40_000_000);
+            rec.fill_buffer(big, 0, vk::WHOLE_SIZE, 3);
+            Ok(())
+        })
+        .unwrap();
+    assert!(d.retire(big));
+    assert!(!d.is_live(&big));
+    let running = !sub.is_done().unwrap();
+    d.collect();
+    if running {
+        assert_eq!(
+            d.memory_blocks().1,
+            dedicated,
+            "destroyed while its submission ran"
+        );
+    } else {
+        eprintln!("the spin finished before the check: nothing to compare");
+    }
+    sub.wait(TIMEOUT).unwrap();
+    assert_eq!(d.memory_blocks().1, dedicated - 1, "gone once it finished");
+
+    // Retired with nothing in flight: the next collect takes it.
+    let late = d
+        .create_buffer(&BufferDesc::new(96 << 20, BOTH_WAYS, MemoryUse::Device))
+        .unwrap();
+    assert_eq!(d.memory_blocks().1, dedicated);
+    d.retire(late);
+    d.collect();
+    assert_eq!(d.memory_blocks().1, dedicated - 1);
+    drop(sub);
+    d.retire(spin_out);
+}
+
+/// Submissions next to a frame ring: what they pin holds back the frames'
+/// collection, not the other way round.
+#[test]
+fn submissions_beside_a_frame_ring() {
+    both(|gpu| {
+        let d = gpu.device();
+        let q = gpu.queue();
+        let mut frames = Frames::new(d, q, 2).unwrap();
+        frames.set_timeout(Some(TIMEOUT));
+        let (spin, spin_out) = Spin::new(d);
+        let big = d
+            .create_buffer(&BufferDesc::new(96 << 20, BOTH_WAYS, MemoryUse::Device))
+            .unwrap();
+        let (_, dedicated) = d.memory_blocks();
+        let sub = d
+            .submit(q, |rec| {
+                spin.record(rec, 20_000_000);
+                rec.fill_buffer(big, 0, vk::WHOLE_SIZE, 3);
+                Ok(())
+            })
+            .unwrap();
+        d.retire(big);
+        let mut running = !sub.is_done().unwrap();
+        for _ in 0..4 {
+            let frame = frames.begin().unwrap();
+            running &= !sub.is_done().unwrap();
+            if running {
+                assert_eq!(d.memory_blocks().1, dedicated, "pinned by the submission");
+            }
+            let rec = frame.record().unwrap().finish().unwrap();
+            frame.submit(q, [rec], &[], &[]).unwrap();
+        }
+        sub.wait(TIMEOUT).unwrap();
+        for _ in 0..3 {
+            let frame = frames.begin().unwrap();
+            let rec = frame.record().unwrap().finish().unwrap();
+            frame.submit(q, [rec], &[], &[]).unwrap();
+        }
+        assert_eq!(d.memory_blocks().1, dedicated - 1);
+        d.retire(spin_out);
+    });
+}
+
+/// A new buffer's bytes are 0 when made zeroed, in VRAM (filled) and in
+/// mapped memory (cleared by the CPU).
+#[test]
+fn zeroed_buffers() {
+    both(|gpu| {
+        let d = gpu.device();
+        let q = gpu.queue();
+        let size = 1 << 20;
+        // Leave garbage behind in the memory the next buffer may get.
+        let dirty = d
+            .create_buffer(&BufferDesc::new(size, BOTH_WAYS, MemoryUse::Device))
+            .unwrap();
+        d.run_now(q, |rec| {
+            rec.fill_buffer(dirty, 0, vk::WHOLE_SIZE, 0xDEAD_BEEF);
+        })
+        .unwrap();
+        d.retire(dirty);
+        d.collect();
+        let zeroed = d
+            .create_buffer_zeroed(
+                q,
+                &BufferDesc::new(size, vk::BufferUsageFlags::TRANSFER_SRC, MemoryUse::Device),
+            )
+            .unwrap();
+        let back = readback(d, size);
+        let sub = d
+            .submit(q, |rec| {
+                rec.copy_buffer(zeroed, back, &[region(0, 0, size)]);
+                to_host(rec);
+                Ok(())
+            })
+            .unwrap();
+        sub.wait(TIMEOUT).unwrap();
+        let mut out = vec![1u32; usize::try_from(size / 4).unwrap()];
+        d.read(&sub, back, 0, &mut out).unwrap();
+        assert!(out.iter().all(|&v| v == 0), "VRAM zeroed");
+
+        let mapped = d
+            .create_buffer_zeroed(
+                q,
+                &BufferDesc::new(
+                    size,
+                    vk::BufferUsageFlags::TRANSFER_SRC,
+                    MemoryUse::Readback,
+                ),
+            )
+            .unwrap();
+        d.read(&sub, mapped, 0, &mut out).unwrap();
+        assert!(out.iter().all(|&v| v == 0), "mapped memory zeroed");
+        for b in [zeroed, back, mapped] {
+            d.retire(b);
+        }
+    });
+}
+
+/// f64 through a storage buffer bound with dynamic offsets: several
+/// dispatches into one output, each picking its parameter block by offset,
+/// equal to the CPU's result to the bit.
+#[test]
+fn f64_with_dynamic_offsets_matches_the_cpu() {
+    const N: usize = 10_000;
+    let Some(gpu) = common::gpu(&[Cap::Float64]) else {
+        eprintln!("no Vulkan device: skipped");
+        return;
+    };
+    let d = gpu.device();
+    let q = gpu.queue();
+    if !d.plan().has(Cap::Float64) {
+        eprintln!("no shaderFloat64: skipped");
+        return;
+    }
+    let set_layout = d
+        .create_descriptor_set_layout(&[
+            Binding {
+                binding: 0,
+                ty: vk::DescriptorType::STORAGE_BUFFER_DYNAMIC,
+                count: 1,
+                stages: vk::ShaderStageFlags::COMPUTE,
+            },
+            Binding {
+                binding: 1,
+                ty: vk::DescriptorType::STORAGE_BUFFER,
+                count: 1,
+                stages: vk::ShaderStageFlags::COMPUTE,
+            },
+            Binding {
+                binding: 2,
+                ty: vk::DescriptorType::STORAGE_BUFFER,
+                count: 1,
+                stages: vk::ShaderStageFlags::COMPUTE,
+            },
+        ])
+        .unwrap();
+    let layout = d.create_pipeline_layout(&[set_layout], &[]).unwrap();
+    let scale = module(d, include_bytes!("shaders/scale_f64.comp.spv"));
+    let pipeline = d
+        .create_compute_pipeline(layout, Shader::main(scale), None)
+        .unwrap();
+
+    let x: Vec<f64> = (0..N)
+        .map(|i| {
+            let i = f64::from(u32::try_from(i).unwrap());
+            i.sqrt() * 1.000_000_1 - 37.25 + 1.0 / (i + 3.0)
+        })
+        .collect();
+    // Four windows of the array, each with its own factors.
+    let windows: [(u32, u32, f64, f64); 4] = [
+        (0, 2500, 1.0 / 3.0, 1e-17),
+        (2500, 2500, -7.125, 0.1),
+        (5000, 3000, std::f64::consts::PI, -2.0_f64.sqrt()),
+        (8000, 2000, 1e300, 1e-300),
+    ];
+    let stride: u64 = 256;
+    let mut params = vec![0u8; usize::try_from(stride).unwrap() * windows.len()];
+    for (i, &(first, count, s, a)) in windows.iter().enumerate() {
+        let at = i * 256;
+        params[at..at + 4].copy_from_slice(&first.to_le_bytes());
+        params[at + 4..at + 8].copy_from_slice(&count.to_le_bytes());
+        params[at + 8..at + 16].copy_from_slice(&s.to_le_bytes());
+        params[at + 16..at + 24].copy_from_slice(&a.to_le_bytes());
+    }
+    let storage = vk::BufferUsageFlags::STORAGE_BUFFER;
+    let params_buffer = d
+        .create_buffer(&BufferDesc::new(
+            params.len() as u64,
+            storage | vk::BufferUsageFlags::TRANSFER_DST,
+            MemoryUse::Device,
+        ))
+        .unwrap();
+    let bytes = (N * 8) as u64;
+    let input = d
+        .create_buffer(&BufferDesc::new(
+            bytes,
+            storage | vk::BufferUsageFlags::TRANSFER_DST,
+            MemoryUse::Device,
+        ))
+        .unwrap();
+    let output = d
+        .create_buffer_zeroed(
+            q,
+            &BufferDesc::new(
+                bytes,
+                storage | vk::BufferUsageFlags::TRANSFER_SRC,
+                MemoryUse::Device,
+            ),
+        )
+        .unwrap();
+    let back = readback(d, bytes);
+    let set = d
+        .create_descriptor_set(
+            set_layout,
+            &[
+                Write::new(
+                    0,
+                    Descriptor::Buffer {
+                        buffer: params_buffer,
+                        offset: 0,
+                        range: 24,
+                    },
+                ),
+                Write::new(
+                    1,
+                    Descriptor::Buffer {
+                        buffer: input,
+                        offset: 0,
+                        range: vk::WHOLE_SIZE,
+                    },
+                ),
+                Write::new(
+                    2,
+                    Descriptor::Buffer {
+                        buffer: output,
+                        offset: 0,
+                        range: vk::WHOLE_SIZE,
+                    },
+                ),
+            ],
+        )
+        .unwrap();
+    let sub = d
+        .submit(q, |rec| {
+            rec.write_buffer(params_buffer, 0, &params)?;
+            rec.write_buffer(input, 0, &x)?;
+            barrier(rec, TRANSFER_WRITE, COMPUTE_READ);
+            rec.try_bind_compute_pipeline(pipeline)?;
+            for (i, &(_, count, ..)) in windows.iter().enumerate() {
+                let offset = u32::try_from(i as u64 * stride).unwrap();
+                rec.try_bind_descriptor_sets(
+                    vk::PipelineBindPoint::COMPUTE,
+                    layout,
+                    0,
+                    &[set],
+                    &[offset],
+                )?;
+                rec.dispatch(count.div_ceil(64), 1, 1);
+            }
+            barrier(rec, COMPUTE_WRITE, TRANSFER_READ);
+            rec.copy_buffer(output, back, &[region(0, 0, bytes)]);
+            to_host(rec);
+            Ok(())
+        })
+        .unwrap();
+    sub.wait(TIMEOUT).unwrap();
+    let mut y = vec![0f64; N];
+    d.read(&sub, back, 0, &mut y).unwrap();
+    for &(first, count, s, a) in &windows {
+        for k in first as usize..(first + count) as usize {
+            let want = x[k] * s + a;
+            assert_eq!(y[k].to_bits(), want.to_bits(), "element {k}");
+        }
+    }
+    // A dynamic offset past the buffer is refused, not recorded.
+    let refused = d.submit(q, |rec| {
+        rec.try_bind_compute_pipeline(pipeline)?;
+        rec.try_bind_descriptor_sets(
+            vk::PipelineBindPoint::COMPUTE,
+            layout,
+            0,
+            &[set],
+            &[u32::try_from(stride * 4).unwrap()],
+        )
+    });
+    assert!(matches!(refused, Err(Error::Invalid(_))));
+    assert_eq!(ERRORS.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+/// The memory cap refuses (or spills) and the device stays usable.
+#[test]
+fn memory_cap_refuses_and_the_device_goes_on() {
+    let Some(gpu) = common::gpu(common::MODERN) else {
+        eprintln!("no Vulkan device: skipped");
+        return;
+    };
+    let d = gpu.device();
+    let q = gpu.queue();
+    let size = 256 << 20;
+    let vram = BufferDesc::new(size, BOTH_WAYS, MemoryUse::Device);
+    d.set_memory_policy(MemoryPolicy::compute(1));
+    match d.create_buffer(&vram) {
+        Err(Error::OverBudget { heap }) => eprintln!("refused on heap {heap}"),
+        Ok(b) => {
+            // A GPU whose memory is all host memory (no device-local heap
+            // to cap) takes it.
+            assert!(
+                d.memory().heaps.iter().all(|h| !h.device_local),
+                "1 % of the VRAM held 256 MiB"
+            );
+            d.retire(b);
+        }
+        Err(e) => panic!("{e}"),
+    }
+    // Spilling instead: host memory takes it.
+    d.set_memory_policy(MemoryPolicy {
+        over_budget: OverBudget::SpillToHost,
+        ..MemoryPolicy::compute(1)
+    });
+    let spilled = d.create_buffer(&vram).unwrap();
+    d.retire(spilled);
+    // Back to the default: VRAM again, and the device works.
+    d.set_memory_policy(MemoryPolicy::default());
+    let fine = d.create_buffer(&vram).unwrap();
+    d.run_now(q, |rec| rec.fill_buffer(fine, 0, vk::WHOLE_SIZE, 1))
+        .unwrap();
+    d.retire(fine);
+    d.collect();
+    assert!(
+        d.memory_used().iter().sum::<u64>() < size,
+        "the big blocks went"
+    );
+}
+
+/// A lost device fails every call with `DeviceLost` and panics nowhere;
+/// once every clone is dropped a new device works.
+#[test]
+fn a_lost_device_fails_calls_and_a_new_one_works() {
+    let Some(gpu) = common::gpu(common::MODERN) else {
+        eprintln!("no Vulkan device: skipped");
+        return;
+    };
+    let d = gpu.device();
+    let q = gpu.queue();
+    let buffer = d
+        .create_buffer(&BufferDesc::new(4096, BOTH_WAYS, MemoryUse::Readback))
+        .unwrap();
+    let mut frames = Frames::new(d, q, 2).unwrap();
+    let done = d
+        .submit(q, |rec| {
+            rec.fill_buffer(buffer, 0, vk::WHOLE_SIZE, 9);
+            to_host(rec);
+            Ok(())
+        })
+        .unwrap();
+    done.wait(TIMEOUT).unwrap();
+    assert!(!d.is_lost());
+
+    d.mark_lost();
+    assert!(d.is_lost());
+    let lost = Err(Error::DeviceLost);
+    assert_eq!(d.submit(q, |_| Ok(())).map(|_| ()), lost);
+    assert_eq!(d.run_now(q, |_| ()), lost);
+    assert_eq!(
+        d.create_buffer(&BufferDesc::new(64, BOTH_WAYS, MemoryUse::Device))
+            .map(|_| ()),
+        lost
+    );
+    assert_eq!(
+        d.create_image(&ImageDesc::d2(
+            vk::Format::R8G8B8A8_UNORM,
+            4,
+            4,
+            vk::ImageUsageFlags::TRANSFER_DST
+        ))
+        .map(|_| ()),
+        lost
+    );
+    assert_eq!(d.wait_idle(), lost);
+    assert_eq!(frames.begin().map(|_| ()), lost);
+    assert_eq!(done.wait(TIMEOUT), lost);
+    assert_eq!(d.write(buffer, 0, &[1u32]), lost);
+    assert!(
+        d.strong_count() > 1,
+        "the frames, queue and submission hold it"
+    );
+    drop(done);
+    drop(frames);
+
+    // The way back: everything of the old device dropped (the test's
+    // `Gpu` holds the last clone and its queue), a new one made.
+    drop(gpu);
+    let Some(again) = common::gpu(common::MODERN) else {
+        panic!("the GPU went away");
+    };
+    let d = again.device();
+    assert!(!d.is_lost());
+    assert_eq!(d.strong_count(), 2, "the test's device and queue");
+    let b = d
+        .create_buffer(&BufferDesc::new(4096, BOTH_WAYS, MemoryUse::Readback))
+        .unwrap();
+    let sub = d
+        .submit(again.queue(), |rec| {
+            rec.fill_buffer(b, 0, vk::WHOLE_SIZE, 5);
+            to_host(rec);
+            Ok(())
+        })
+        .unwrap();
+    sub.wait(TIMEOUT).unwrap();
+    let mut out = [0u32; 4];
+    d.read(&sub, b, 0, &mut out).unwrap();
+    assert_eq!(out, [5; 4]);
+}
+
+/// The `try_*` commands refuse what the panicking ones panic on; a closure
+/// that fails calls its submission off, and the device goes on.
+#[test]
+fn try_commands_refuse_instead_of_panicking() {
+    both(|gpu| {
+        let d = gpu.device();
+        let q = gpu.queue();
+        let a = d
+            .create_buffer(&BufferDesc::new(256, BOTH_WAYS, MemoryUse::Device))
+            .unwrap();
+        let b = d
+            .create_buffer(&BufferDesc::new(256, BOTH_WAYS, MemoryUse::Device))
+            .unwrap();
+        let only_src = d
+            .create_buffer(&BufferDesc::new(
+                256,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+                MemoryUse::Device,
+            ))
+            .unwrap();
+        let refused = |record: &dyn Fn(&mut Recording<'_>) -> majestix_vk::Result<()>| {
+            d.submit(q, |rec| record(rec)).map(|_| ())
+        };
+        let invalid = |r: majestix_vk::Result<()>| matches!(r, Err(Error::Invalid(_)));
+        assert!(invalid(refused(&|rec| rec.try_copy_buffer(
+            a,
+            b,
+            &[region(200, 0, 100)]
+        ))));
+        assert!(invalid(refused(&|rec| rec.try_copy_buffer(
+            a,
+            b,
+            &[region(0, 0, 0)]
+        ))));
+        assert!(invalid(refused(&|rec| rec.try_copy_buffer(
+            a,
+            only_src,
+            &[region(0, 0, 4)]
+        ))));
+        assert!(invalid(refused(&|rec| rec.try_fill_buffer(a, 2, 4, 0))));
+        assert!(invalid(refused(&|rec| rec.try_fill_buffer(a, 0, 512, 0))));
+        assert!(invalid(refused(&|rec| rec.try_update_buffer(
+            a,
+            252,
+            &[1u32, 2]
+        ))));
+        assert!(invalid(
+            refused(&|rec| rec.write_buffer(a, 250, &[0u8; 10]))
+        ));
+        d.retire(b);
+        assert_eq!(
+            refused(&|rec| rec.try_copy_buffer(a, b, &[region(0, 0, 4)])),
+            Err(Error::Stale("Buffer"))
+        );
+        assert_eq!(d.submissions_in_flight(), 0, "nothing was submitted");
+        // The same kits record a valid job after.
+        let back = readback(d, 256);
+        let sub = d
+            .submit(q, |rec| {
+                rec.try_fill_buffer(a, 0, 256, 42)?;
+                barrier(rec, TRANSFER_WRITE, TRANSFER_READ);
+                rec.try_copy_buffer(a, back, &[region(0, 0, 256)])?;
+                to_host(rec);
+                Ok(())
+            })
+            .unwrap();
+        sub.wait(TIMEOUT).unwrap();
+        let mut out = [0u32; 64];
+        d.read(&sub, back, 0, &mut out).unwrap();
+        assert_eq!(out, [42; 64]);
+        for x in [a, only_src, back] {
+            d.retire(x);
+        }
+    });
+}
+
+/// Part of an image written in a submission, the rest kept (the image
+/// isn't taken from `UNDEFINED`).
+#[test]
+fn write_image_keeps_the_rest() {
+    both(|gpu| {
+        let d = gpu.device();
+        let q = gpu.queue();
+        let (w, h) = (8u32, 8u32);
+        let image = d
+            .create_image(&ImageDesc::d2(
+                vk::Format::R8G8B8A8_UNORM,
+                w,
+                h,
+                vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST,
+            ))
+            .unwrap();
+        let whole = vec![0x11u8; (w * h * 4) as usize];
+        let all = vk::BufferImageCopy {
+            buffer_offset: 0,
+            buffer_row_length: 0,
+            buffer_image_height: 0,
+            image_subresource: vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+            image_offset: vk::Offset3D::default(),
+            image_extent: vk::Extent3D {
+                width: w,
+                height: h,
+                depth: 1,
+            },
+        };
+        let kept = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
+        d.upload_image(q, image, &whole, &[all], kept).unwrap();
+        let patch = vec![0xEEu8; 2 * 2 * 4];
+        let part = vk::BufferImageCopy {
+            image_offset: vk::Offset3D { x: 3, y: 4, z: 0 },
+            image_extent: vk::Extent3D {
+                width: 2,
+                height: 2,
+                depth: 1,
+            },
+            ..all
+        };
+        let back = readback(d, u64::from(w * h * 4));
+        let sub = d
+            .submit(q, |rec| {
+                rec.write_image(image, &patch, &[part], kept, kept)?;
+                rec.try_copy_image_to_buffer(image, kept, back, &[all])?;
+                to_host(rec);
+                Ok(())
+            })
+            .unwrap();
+        sub.wait(TIMEOUT).unwrap();
+        let mut pixels = vec![0u32; (w * h) as usize];
+        d.read(&sub, back, 0, &mut pixels).unwrap();
+        for y in 0..h {
+            for x in 0..w {
+                let inside = (3..5).contains(&x) && (4..6).contains(&y);
+                let want = if inside { 0xEEEE_EEEE } else { 0x1111_1111 };
+                assert_eq!(pixels[(y * w + x) as usize], want, "pixel {x},{y}");
+            }
+        }
+        // The same through the blocking call.
+        d.update_image(
+            q,
+            image,
+            &[0x22u8; 4],
+            &[vk::BufferImageCopy {
+                image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+                image_extent: vk::Extent3D {
+                    width: 1,
+                    height: 1,
+                    depth: 1,
+                },
+                ..all
+            }],
+            kept,
+            kept,
+        )
+        .unwrap();
+        let sub = d
+            .submit(q, |rec| {
+                rec.copy_image_to_buffer(image, kept, back, &[all]);
+                to_host(rec);
+                Ok(())
+            })
+            .unwrap();
+        sub.wait(TIMEOUT).unwrap();
+        d.read(&sub, back, 0, &mut pixels).unwrap();
+        assert_eq!(pixels[0], 0x2222_2222);
+        assert_eq!(pixels[1], 0x1111_1111);
+        assert_eq!(pixels[(4 * w + 3) as usize], 0xEEEE_EEEE);
+        // A view goes with its image.
+        let view = d
+            .create_image_view(&majestix_vk::ViewDesc::d2(image))
+            .unwrap();
+        d.retire(image);
+        assert!(!d.is_live(&view), "the view went with its image");
+        d.retire(back);
+    });
+}
+
+/// Offsets past 4 GiB of a buffer larger than 2 GiB, where the GPU has
+/// room (8 GiB of VRAM or more).
+#[test]
+fn a_buffer_past_two_gib() {
+    let Some(gpu) = common::gpu(common::MODERN) else {
+        eprintln!("no Vulkan device: skipped");
+        return;
+    };
+    let d = gpu.device();
+    let q = gpu.queue();
+    let vram: u64 = d
+        .memory()
+        .heaps
+        .iter()
+        .filter(|h| h.device_local)
+        .map(|h| h.size)
+        .max()
+        .unwrap_or(0);
+    if vram < 8 << 30 {
+        eprintln!("{} MiB of VRAM: skipped", vram >> 20);
+        return;
+    }
+    let size: u64 = 5 << 30;
+    let big = match d.create_buffer(&BufferDesc::new(size, BOTH_WAYS, MemoryUse::Device)) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("no 5 GiB buffer ({e}): skipped");
+            return;
+        }
+    };
+    let back = readback(d, 4096);
+    let far = (4 << 30) + (512 << 20);
+    let sub = d
+        .submit(q, |rec| {
+            rec.try_fill_buffer(big, far, 4096, 0xABCD_EF01)?;
+            barrier(rec, TRANSFER_WRITE, TRANSFER_READ);
+            rec.try_copy_buffer(big, back, &[region(far, 0, 4096)])?;
+            to_host(rec);
+            Ok(())
+        })
+        .unwrap();
+    sub.wait(TIMEOUT).unwrap();
+    let mut out = [0u32; 1024];
+    d.read(&sub, back, 0, &mut out).unwrap();
+    assert!(out.iter().all(|&v| v == 0xABCD_EF01));
+    d.retire(big);
+    d.retire(back);
+}
+
+/// Devices made through `Instance`: two on the first GPU (a renderer's and
+/// a low-priority one that computes under a cap, the case of a window
+/// beside a compute job) and one on every other GPU, working at once from
+/// their own threads. A handle of one device is stale on the others.
+#[test]
+fn several_devices_in_one_process() {
+    let instance = match Instance::new(InstanceDesc {
+        validation: true,
+        ..InstanceDesc::default()
+    }) {
+        Ok(i) => i,
+        Err(e) => {
+            eprintln!("no Vulkan ({e}): skipped");
+            return;
+        }
+    };
+    let wanted = [Cap::GlobalPriority, Cap::GlobalPriorityQuery];
+    let gpus: Vec<_> = instance
+        .gpus(&wanted, &[], None)
+        .unwrap()
+        .into_iter()
+        .filter(majestix_vk::Gpu::usable)
+        .collect();
+    let Some(first) = gpus.first() else {
+        eprintln!("no usable GPU: skipped");
+        return;
+    };
+    let one = [1.0f32];
+    let device = |gpu: &majestix_vk::Gpu, global, memory| -> (Device, Queue) {
+        let family = gpu.compute_family.or(gpu.family).unwrap();
+        let queues = [QueueDesc {
+            family,
+            priorities: &one,
+        }];
+        let d = instance
+            .create_device_with(
+                gpu,
+                &DeviceDesc {
+                    queues: &queues,
+                    global_priority: global,
+                    memory,
+                },
+            )
+            .unwrap();
+        let q = d.queue(family, 0).unwrap();
+        (d, q)
+    };
+    let mut devices = vec![
+        device(first, None, MemoryPolicy::default()),
+        device(first, Some(GlobalPriority::Low), MemoryPolicy::compute(70)),
+    ];
+    eprintln!(
+        "compute device on {:?}: global priority {:?}",
+        first.info().map(|i| i.name.clone()),
+        devices[1].0.global_priority()
+    );
+    assert_eq!(devices[1].0.memory_policy(), MemoryPolicy::compute(70));
+    for gpu in &gpus[1..] {
+        devices.push(device(gpu, None, MemoryPolicy::default()));
+    }
+    let foreign = devices[0]
+        .0
+        .create_buffer(&BufferDesc::new(64, BOTH_WAYS, MemoryUse::Device))
+        .unwrap();
+    std::thread::scope(|scope| {
+        for (i, (d, q)) in devices.iter().enumerate() {
+            scope.spawn(move || {
+                let work = d
+                    .create_buffer(&BufferDesc::new(1 << 20, BOTH_WAYS, MemoryUse::Device))
+                    .unwrap();
+                let back = readback(d, 1 << 20);
+                let value = u32::try_from(i).unwrap() * 0x0101_0101 + 1;
+                let subs: Vec<_> = (0..4)
+                    .map(|_| {
+                        d.submit(q, |rec| {
+                            rec.fill_buffer(work, 0, vk::WHOLE_SIZE, value);
+                            barrier(rec, TRANSFER_WRITE, TRANSFER_READ);
+                            rec.copy_buffer(work, back, &[region(0, 0, 1 << 20)]);
+                            to_host(rec);
+                            Ok(())
+                        })
+                        .unwrap()
+                    })
+                    .collect();
+                for sub in &subs {
+                    sub.wait(TIMEOUT).unwrap();
+                }
+                let mut out = vec![0u32; 1 << 18];
+                d.read(&subs[3], back, 0, &mut out).unwrap();
+                assert!(out.iter().all(|&v| v == value), "device {i}");
+                if i > 0 {
+                    assert!(!d.is_live(&foreign));
+                    let stale = d.submit(q, |rec| rec.try_fill_buffer(foreign, 0, 64, 0));
+                    assert_eq!(stale.map(|_| ()), Err(Error::Stale("Buffer")));
+                }
+            });
+        }
+    });
+}

@@ -152,6 +152,33 @@ pub fn query(monitor: &MonitorId) -> DisplayInfo {
     info
 }
 
+/// The LUID of the GPU that scans out `monitor` (Windows, through DXGI);
+/// `None` elsewhere, or when DXGI doesn't know the monitor.
+#[must_use]
+pub fn adapter_luid(monitor: &MonitorId) -> Option<[u8; 8]> {
+    #[cfg(windows)]
+    {
+        monitor.hmonitor.and_then(windows::adapter_luid)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = monitor;
+        None
+    }
+}
+
+/// Which of `gpus` drives `monitor`: the one whose LUID is the monitor's
+/// adapter's. Two identical cards rank alike and both present to any
+/// window (Windows copies across adapters), so this is what puts a window's
+/// device on the GPU its monitor hangs off. `None` when no LUID matches
+/// (not Windows, a Vulkan 1.0 driver, a monitor DXGI doesn't list): rank as
+/// usual then.
+#[must_use]
+pub fn gpu_for_monitor<'a>(gpus: &'a [crate::Gpu], monitor: &MonitorId) -> Option<&'a crate::Gpu> {
+    let luid = adapter_luid(monitor)?;
+    gpus.iter().find(|g| g.luid() == Some(luid))
+}
+
 fn compositor() -> Compositor {
     if cfg!(windows) {
         return Compositor::Dwm;

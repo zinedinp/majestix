@@ -111,7 +111,9 @@ impl Device {
     ///
     /// # Errors
     ///
-    /// Out of memory, or no memory type fits.
+    /// Out of memory, no memory type fits, [`Error::OverBudget`](crate::Error::OverBudget)
+    /// under the device's [`MemoryPolicy`](crate::MemoryPolicy), or
+    /// [`Error::DeviceLost`](crate::Error::DeviceLost).
     ///
     /// # Panics
     ///
@@ -143,7 +145,7 @@ impl Device {
     ///
     /// # Errors
     ///
-    /// Out of memory, or no memory type fits.
+    /// As [`create_buffer`](Self::create_buffer).
     ///
     /// # Panics
     ///
@@ -171,6 +173,7 @@ impl Device {
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
             .initial_layout(vk::ImageLayout::UNDEFINED);
         let s = &*self.shared;
+        s.alive()?;
         // SAFETY: a valid create info without pointers.
         let raw = unsafe { s.raw.create_image(&info, None)? };
         let (req, dedicated) = s.image_requirements(raw);
@@ -220,11 +223,13 @@ impl Device {
         })
     }
 
-    /// A view of a live image.
+    /// A view of a live image. It goes stale (and is destroyed) with the
+    /// image: retiring the image retires the view.
     ///
     /// # Errors
     ///
-    /// Out of memory.
+    /// Out of memory; [`Error::Stale`](crate::Error::Stale) when the image
+    /// was retired while the view was made.
     ///
     /// # Panics
     ///
@@ -246,6 +251,13 @@ impl Device {
         // SAFETY: a live image of this device, a range inside it.
         let raw = unsafe { s.raw.create_image_view(&info, None)? };
         let id = s.registry.insert(Kind::ImageView, raw.as_raw(), 0, 0);
+        // Retiring the image retires the view with it, so a texture goes
+        // whole with one retire (and the descriptor sets naming the view).
+        if !s.depend(id, &[image.id]) {
+            // The image was retired meanwhile: the view goes now as well.
+            s.retire_id(id);
+            return Err(crate::Error::Stale("Image"));
+        }
         Ok(ImageView {
             raw,
             id,
@@ -771,6 +783,7 @@ impl Shared {
         align: u64,
     ) -> Result<(vk::Buffer, Allocation)> {
         assert!(size > 0, "empty buffer");
+        self.alive()?;
         let info = vk::BufferCreateInfo::default()
             .size(size)
             .usage(usage)

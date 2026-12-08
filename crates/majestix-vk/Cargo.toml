@@ -1,6 +1,6 @@
 [package]
 name = "majestix-vk"
-version = "0.8.1"
+version = "0.9.0"
 authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +8,8 @@ description = "A safe Vulkan call layer over ash: handles that cannot outlive th
 license.workspace = true
 categories = ["graphics", "rendering::graphics-api"]
 repository.workspace = true
+# `record_cost` loads majestix-conformance's shaders, which aren't packaged.
+exclude = ["examples/record_cost.rs"]
 
 [dependencies]
 # The handle registry, retire queue and SPIR-V shared with the other backends.

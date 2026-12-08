@@ -1,0 +1,25 @@
+#version 450
+// y[k] = x[k] * scale + add in f64, for the dispatch's window of the
+// arrays. The window and the factors come from a dynamic storage buffer:
+// one 24-byte block per dispatch, picked by the bind's dynamic offset.
+// `precise` keeps the multiply and add apart (no fused multiply-add), so
+// the result is the CPU's to the bit.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer Params {
+    uint first;
+    uint count;
+    double scale;
+    double add;
+} p;
+layout(set = 0, binding = 1) readonly buffer In { double x[]; };
+layout(set = 0, binding = 2) buffer Out { double y[]; };
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.count) {
+        return;
+    }
+    uint k = p.first + i;
+    precise double product = x[k] * p.scale;
+    precise double sum = product + p.add;
+    y[k] = sum;
+}

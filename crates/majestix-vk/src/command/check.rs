@@ -43,6 +43,21 @@ pub(crate) fn indirect_fits(buffer: u64, offset: u64, count: u32, stride: u32, s
         .is_some_and(|end| end <= buffer)
 }
 
+/// Whether every region of a copy between `buffer` and `image` lies in
+/// both: what [`check_image_copy`] asserts.
+pub(super) fn image_copy_fits(
+    buffer: Buffer,
+    image: Image,
+    regions: &[vk::BufferImageCopy],
+) -> bool {
+    regions.iter().all(|r| {
+        let layers = r.image_subresource;
+        image.contains_layers(layers)
+            && image.contains_region(layers.mip_level, r.image_offset, r.image_extent)
+            && crate::base::format::copy_end(image.format, r).is_some_and(|end| end <= buffer.size)
+    })
+}
+
 /// Every region of a copy between `buffer` and `image` lies in both.
 pub(super) fn check_image_copy(buffer: Buffer, image: Image, regions: &[vk::BufferImageCopy]) {
     for r in regions {

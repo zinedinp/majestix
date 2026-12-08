@@ -151,6 +151,10 @@ pub struct Presenter {
     stale: bool,
     /// Where a `SUBOPTIMAL` from a window-sized surface stands.
     suboptimal: Suboptimal,
+    /// The surface of [`on_surface`](Self::on_surface): handed to the
+    /// device when the presenter goes, to be dropped once the swapchains
+    /// on it are destroyed (not kept until the device goes).
+    owned_surface: Option<crate::Surface>,
     #[cfg(windows)]
     dxgi: Dxgi,
 }
@@ -170,8 +174,12 @@ struct Dxgi {
 }
 
 impl Presenter {
-    /// A presenter for `surface`, which `device` keeps alive from now on;
-    /// no swapchain until the first [`acquire`](Self::acquire).
+    /// A presenter for `surface`, which it keeps alive, and the device
+    /// after it until every swapchain made on it is destroyed: dropping the
+    /// presenter and the host's clones of the surface frees it once the
+    /// frames in flight are done, while the device lives on (a window
+    /// closed and opened again). No swapchain until the first
+    /// [`acquire`](Self::acquire).
     ///
     /// # Errors
     ///
@@ -183,10 +191,13 @@ impl Presenter {
         frames: &Frames,
         config: PresentConfig,
     ) -> Result<Self> {
-        surface.keep_on(device);
-        // SAFETY: the surface is the instance's and lives as long as the
-        // device, which outlives the presenter's swapchains.
-        unsafe { Self::new(device, instance.entry(), surface.raw(), frames, config) }
+        // SAFETY: the surface is the instance's; the presenter holds it, and
+        // hands it to the device when it goes, which drops it only after the
+        // swapchains on it are destroyed.
+        let mut presenter =
+            unsafe { Self::new(device, instance.entry(), surface.raw(), frames, config) }?;
+        presenter.owned_surface = Some(surface.clone());
+        Ok(presenter)
     }
 
     /// A presenter for `surface`, with no swapchain until the first
@@ -236,6 +247,7 @@ impl Presenter {
             acquire,
             stale: false,
             suboptimal: Suboptimal::Settled,
+            owned_surface: None,
             #[cfg(windows)]
             dxgi: Dxgi::default(),
         })
@@ -490,7 +502,8 @@ impl Presenter {
             if (!self.has_chain()
                 || self.stale
                 || self.dxgi_resized(window)
-                || self.window_resized(window))
+                || self.window_resized(window)
+                || self.surface_resized(window))
                 && !self.recreate(window)?
             {
                 return Ok(None);
@@ -646,6 +659,11 @@ impl Presenter {
         let device = self.device.clone();
         let s = &*device.shared;
         let caps = self.capabilities()?;
+        // A window of no size where the window sets the size: minimized,
+        // not a 1x1 chain (numerobis 0.9.1 clamps it to the minimum).
+        if caps.current().is_none() && window.width == 0 && window.height == 0 {
+            return Ok(false);
+        }
         let Some(extent) = caps.extent(window) else {
             return Ok(false);
         };
@@ -794,6 +812,25 @@ impl Presenter {
     #[expect(clippy::unused_self, reason = "the Windows one reads the DXGI chain")]
     fn dxgi_resized(&self, _window: Extent) -> bool {
         false
+    }
+
+    /// The surface's size left the chain's while the driver said nothing:
+    /// not every driver reports `OUT_OF_DATE` or `SUBOPTIMAL` on a resize
+    /// (some scale the old size). Asked only when the window's size differs
+    /// from the chain's, and decided by the surface's own size, so a host
+    /// passing another size than the surface's costs a query, never a new
+    /// chain per frame.
+    fn surface_resized(&self, window: Extent) -> bool {
+        let Some(chain) = self.chain.as_ref().filter(|c| c.window.is_none()) else {
+            return false;
+        };
+        if (window.width, window.height) == (chain.extent.width, chain.extent.height) {
+            return false;
+        }
+        self.capabilities()
+            .ok()
+            .and_then(|c| c.current())
+            .is_some_and(|now| (now.width, now.height) != (chain.extent.width, chain.extent.height))
     }
 
     /// The window changed size under a chain whose surface leaves the size
@@ -953,6 +990,11 @@ impl Drop for Presenter {
             self.device.retire(semaphore);
         }
         let _ = self.device.wait_idle();
+        // After every swapchain on it (destroyed above, or retired before
+        // now): the device drops it once those are destroyed.
+        if let Some(surface) = self.owned_surface.take() {
+            self.device.shared.park(std::sync::Arc::new(surface));
+        }
     }
 }
 

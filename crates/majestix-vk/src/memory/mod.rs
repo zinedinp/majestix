@@ -20,7 +20,9 @@
 //! - Retiring a resource frees its range once its frame has finished, and
 //!   the block with its last range.
 //! - Past a heap's budget (`VK_EXT_memory_budget`, read again every
-//!   second), what may live in host memory goes there first.
+//!   second), what may live in host memory goes there first; or the
+//!   allocation fails, as the device's [`MemoryPolicy`] says, which can
+//!   also cap the share of each heap the process fills.
 //! - Blocks hold resources of one [`Priority`], told to the driver with
 //!   `VK_EXT_memory_priority`: what pages out first when VRAM runs short.
 //! - A resource the driver wants an allocation of its own for
@@ -34,14 +36,17 @@ use numerobis::vulkan::alloc::Usage;
 mod alloc;
 pub mod arena;
 pub mod mapped;
+pub mod policy;
 pub mod staging;
 
-pub(crate) use alloc::{Allocation, Allocator, Owner, Request};
+pub(crate) use alloc::{Allocation, Allocator, Mapping, Owner, Request};
 pub use arena::{Arena, Range};
 pub use mapped::Mapped;
+pub use policy::{MemoryPolicy, OverBudget};
 pub use staging::Staging;
 
-/// The largest block: what Melon's renderer settled on.
+/// The largest block by default ([`MemoryPolicy`]'s `block_cap`): what
+/// Melon's renderer settled on.
 pub const BLOCK_CAP: u64 = 64 << 20;
 
 /// What a resource's memory is for: numerobis's [`Usage`]s and

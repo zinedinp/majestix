@@ -1,7 +1,11 @@
 //! The device: its handles, the retire queue, memory, queues.
 //!
 //! - `create.rs`: the handles the layer makes and adopts.
-//! - `immediate.rs`: recording outside the frames, uploads.
+//! - `submit.rs`: submissions outside the frames, waited for each on its
+//!   own ([`Submission`]); what [`run_now`](Device::run_now) rests on.
+//! - `immediate.rs`: blocking uploads at load time, through `run_now`.
+//! - `host.rs`: the CPU reading and writing mapped buffers outside the
+//!   frames.
 //! - `route.rs`: how a command the plan granted is reached.
 //! - `deps.rs`: which handles go stale with which.
 //! - `debug.rs`: names for handles (`VK_EXT_debug_utils`).
@@ -22,18 +26,22 @@ use crate::memory::{Allocator, Warning};
 
 mod create;
 pub(crate) mod debug;
+mod host;
 mod immediate;
 mod route;
+mod submit;
 
 use majestix_core::Deps;
 pub(crate) use route::{DrawCount, Rendering, Sync2, Via};
 
 pub use create::{Binding, BufferDesc, ImageDesc, ViewDesc};
+pub use submit::Submission;
 
 static NEXT_DEVICE: AtomicU32 = AtomicU32::new(1);
 
-/// The epoch of command buffers recorded by [`Device::run_now`]: never a
-/// frame's, so they can't be handed to [`Frame::submit`](crate::Frame::submit).
+/// The epoch of command buffers recorded outside the frames
+/// ([`Device::submit`], [`Device::run_now`]): never a frame's, so they
+/// can't be handed to [`Frame::submit`](crate::Frame::submit).
 pub(crate) const IMMEDIATE: u64 = u64::MAX;
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -76,20 +84,14 @@ pub(crate) struct Limits {
     pub uniform_range: u32,
     pub storage_range: u32,
     pub timestamp_period: f32,
+    /// `nonCoherentAtomSize`: what flushes and invalidates align to.
+    pub atom: u64,
 }
 
 struct QueueSlot {
     family: u32,
     index: u32,
     raw: Mutex<vk::Queue>,
-}
-
-/// The command pool and fence [`Device::run_now`] records and waits with,
-/// one per queue family.
-struct Immediate {
-    family: u32,
-    pool: vk::CommandPool,
-    fence: vk::Fence,
 }
 
 pub(crate) struct Shared {
@@ -133,11 +135,24 @@ pub(crate) struct Shared {
     /// What the backend traits made once and reuse.
     pub neutral: crate::backend::Caches,
     queues: Vec<QueueSlot>,
-    immediate: Mutex<Vec<Immediate>>,
+    /// Submissions outside the frames, in flight or done, and the command
+    /// pools and fences they recycle.
+    pub submissions: Mutex<submit::Submissions>,
+    /// The device is lost: every call that reaches the GPU fails.
+    lost: AtomicBool,
+    /// The global priority `vkCreateDevice` took, where one was asked for.
+    priority: OnceLock<numerobis::vulkan::GlobalPriority>,
     /// What has to outlive the device (its instance, the surfaces it
     /// presents to): dropped after it is destroyed.
-    owners: Mutex<Vec<Arc<dyn std::any::Any + Send + Sync>>>,
+    owners: Mutex<Vec<Owner>>,
+    /// What has to outlive the handles retired up to an epoch (a surface
+    /// whose last swapchain was retired): dropped once that epoch's
+    /// handles are destroyed.
+    parked: Mutex<Vec<(u64, Owner)>>,
 }
+
+/// Something a device keeps alive for its handles.
+type Owner = Arc<dyn std::any::Any + Send + Sync>;
 
 /// A logical device the layer owns: creates, checks and destroys its
 /// handles. Cheap to clone (an `Arc`); the `VkDevice` is destroyed with
@@ -160,7 +175,7 @@ pub struct Queue {
 impl Device {
     /// Keeps `owner` alive until the device is destroyed: its instance, a
     /// surface its swapchains present to.
-    pub(crate) fn keep(&self, owner: Arc<dyn std::any::Any + Send + Sync>) {
+    pub(crate) fn keep(&self, owner: Owner) {
         lock(&self.shared.owners).push(owner);
     }
 
@@ -259,6 +274,7 @@ impl Device {
                     uniform_range: l.max_uniform_buffer_range,
                     storage_range: l.max_storage_buffer_range,
                     timestamp_period: l.timestamp_period,
+                    atom: l.non_coherent_atom_size.max(1),
                 },
                 cache_id: CacheId {
                     vendor: properties.vendor_id,
@@ -277,8 +293,11 @@ impl Device {
                 next_pass: AtomicU64::new(1),
                 neutral: crate::backend::Caches::default(),
                 queues: slots,
-                immediate: Mutex::new(Vec::new()),
+                submissions: Mutex::new(submit::Submissions::default()),
+                lost: AtomicBool::new(false),
+                priority: OnceLock::new(),
                 owners: Mutex::new(Vec::new()),
+                parked: Mutex::new(Vec::new()),
             }),
         })
     }
@@ -370,6 +389,39 @@ impl Device {
     pub fn heaps(&self) -> Vec<numerobis::vulkan::memory::Heap> {
         let s = &*self.shared;
         s.allocator.heaps(&s.instance, s.physical)
+    }
+
+    /// The global priority its queues got on the GPU
+    /// ([`DeviceDesc::global_priority`](crate::instance::DeviceDesc::global_priority));
+    /// `None` for the driver's default.
+    #[must_use]
+    pub fn global_priority(&self) -> Option<numerobis::vulkan::GlobalPriority> {
+        self.shared.priority.get().copied()
+    }
+
+    pub(crate) fn set_granted_priority(&self, granted: Option<numerobis::vulkan::GlobalPriority>) {
+        if let Some(p) = granted {
+            let _ = self.shared.priority.set(p);
+        }
+    }
+
+    /// How much device-local memory the device may take, and what an
+    /// allocation past that does; for allocations from now on.
+    pub fn set_memory_policy(&self, policy: crate::memory::MemoryPolicy) {
+        self.shared.allocator.set_policy(policy);
+    }
+
+    #[must_use]
+    pub fn memory_policy(&self) -> crate::memory::MemoryPolicy {
+        self.shared.allocator.policy()
+    }
+
+    /// The bytes this device holds in `vkAllocateMemory` blocks, per heap
+    /// (index as in [`memory`](Self::memory)): what a cap without
+    /// `VK_EXT_memory_budget` counts.
+    #[must_use]
+    pub fn memory_used(&self) -> Vec<u64> {
+        self.shared.allocator.used()
     }
 
     /// The descriptor pools live: they grow by one when the others are
@@ -487,13 +539,16 @@ impl Device {
     /// When the device is lost.
     pub fn wait_idle(&self) -> Result<()> {
         let s = &*self.shared;
+        s.alive()?;
         let queues: Vec<_> = s.queues.iter().map(|q| lock(&q.raw)).collect();
         // SAFETY: every queue is locked, as vkDeviceWaitIdle requires.
         let waited = unsafe { s.raw.device_wait_idle() };
         drop(queues);
-        waited?;
-        // Without a frame ring nothing is being recorded but `run_now`'s,
-        // which pins its epoch.
+        waited.map_err(|e| s.note(e))?;
+        // Every submission has finished: their pins go.
+        s.poll_submissions();
+        // Without a frame ring nothing is being recorded but submissions,
+        // which pin their epoch while they are.
         let completed = if s.frames.load(SeqCst) == 0 {
             u64::MAX
         } else {
@@ -501,6 +556,44 @@ impl Device {
         };
         s.collect(completed);
         Ok(())
+    }
+
+    /// Destroys what the GPU is done with, without waiting: looks at every
+    /// [`Submission`] in flight (a fence status each), then frees what was
+    /// retired before those that finished, and before the last finished
+    /// frame. The frame ring does this in [`Frames::begin`](crate::Frames::begin)
+    /// already; a device that only submits calls it now and then (each
+    /// [`Submission::wait`] does too).
+    pub fn collect(&self) {
+        let s = &*self.shared;
+        s.poll_submissions();
+        s.collect_done();
+    }
+
+    /// Whether the device is lost: every call that reaches the GPU fails
+    /// with [`Error::DeviceLost`] from now on. Drop every clone (and its
+    /// frames, presenters, mapped buffers) and make a new device; see
+    /// [`strong_count`](Self::strong_count).
+    #[must_use]
+    pub fn is_lost(&self) -> bool {
+        self.shared.lost.load(SeqCst)
+    }
+
+    /// Treats the device as lost from now on, as if the driver had said so:
+    /// for a host that learnt of the loss another way (a watchdog, another
+    /// API on the same GPU), and to test the way back without crashing a
+    /// GPU. Nothing is destroyed until the last clone goes.
+    pub fn mark_lost(&self) {
+        self.shared.lost.store(true, SeqCst);
+    }
+
+    /// How many owners keep the `VkDevice` alive: its clones, and the
+    /// queues, frame rings, presenters, mapped buffers and submissions made
+    /// from it. The `VkDevice` goes when this reaches 0, so after a loss a
+    /// count above 1 names something the host still holds.
+    #[must_use]
+    pub fn strong_count(&self) -> usize {
+        Arc::strong_count(&self.shared)
     }
 }
 
@@ -546,6 +639,78 @@ impl Shared {
             "{} used after it (or a handle it names) was retired, or on another device",
             H::NAME
         );
+    }
+
+    /// [`check`](Self::check) as an error.
+    pub fn try_check<H: Handle>(&self, handle: &H) -> Result<()> {
+        if self.registry.is_live(handle.id()) {
+            Ok(())
+        } else {
+            Err(Error::Stale(H::NAME))
+        }
+    }
+
+    /// [`Error::DeviceLost`] once the device is lost.
+    pub fn alive(&self) -> Result<()> {
+        if self.lost.load(SeqCst) {
+            Err(Error::DeviceLost)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The layer's error for `e`, marking the device lost on
+    /// `ERROR_DEVICE_LOST`.
+    pub fn note(&self, e: vk::Result) -> Error {
+        let e = Error::from(e);
+        if e == Error::DeviceLost {
+            self.lost.store(true, SeqCst);
+        }
+        e
+    }
+
+    /// Makes this device's frame ring one of `count` slots. Under the
+    /// retire queue's lock, as submissions read whether there is a ring
+    /// (and move the epoch on when there isn't) under it.
+    pub fn claim_frames(&self, count: u32) -> Result<()> {
+        let _retired = lock(&self.retired);
+        self.frames
+            .compare_exchange(0, count, SeqCst, SeqCst)
+            .map(|_| ())
+            .map_err(|_| Error::FramesTaken)
+    }
+
+    /// The frame ring is gone.
+    pub fn release_frames(&self) {
+        let _retired = lock(&self.retired);
+        self.frames.store(0, SeqCst);
+    }
+
+    /// Pins the epoch being recorded for a submission, and returns it:
+    /// what is retired from now on stays until [`unpin`](Self::unpin).
+    /// Without a frame ring nothing else moves the epoch on, so this does:
+    /// what is retired after the submission began is filed under the next
+    /// epoch, which the submissions after it pin, and goes as soon as those
+    /// before have finished.
+    pub fn pin_submission(&self) -> u64 {
+        let mut retired = lock(&self.retired);
+        let epoch = self.epoch.load(SeqCst);
+        retired.pin(epoch);
+        if self.frames.load(SeqCst) == 0 {
+            self.epoch.store(epoch + 1, SeqCst);
+        }
+        epoch
+    }
+
+    /// Releases a pin of [`pin_submission`](Self::pin_submission).
+    pub fn unpin(&self, epoch: u64) {
+        lock(&self.retired).unpin(epoch);
+    }
+
+    /// Keeps `owner` alive until what was retired up to now is destroyed.
+    pub fn park(&self, owner: Owner) {
+        let epoch = self.epoch.load(SeqCst);
+        lock(&self.parked).push((epoch, owner));
     }
 
     pub fn layout(&self, layout: vk::ImageLayout, aspect: vk::ImageAspectFlags) -> vk::ImageLayout {
@@ -619,17 +784,49 @@ impl Shared {
 
     /// Destroys what every epoch up to `completed` has finished with.
     pub fn collect(&self, completed: u64) {
-        let (dead, limit) = {
+        self.collect_with(|_| completed);
+    }
+
+    /// Destroys what has finished by what is known now: without a frame
+    /// ring everything no submission pins, with one what its last begun
+    /// frame found finished. Whether there is a ring is read under the
+    /// retire queue's lock, which a new ring takes too.
+    pub fn collect_done(&self) {
+        self.collect_with(|frames| {
+            if frames == 0 {
+                u64::MAX
+            } else {
+                self.completed.load(SeqCst)
+            }
+        });
+    }
+
+    fn collect_with(&self, completed: impl FnOnce(u32) -> u64) {
+        let (dead, taken) = {
             let mut retired = lock(&self.retired);
+            let completed = completed(self.frames.load(SeqCst));
             (retired.take(completed), retired.limit(completed))
         };
         // Past the epoch being recorded is nothing finished.
-        let limit = limit.min(self.epoch.load(SeqCst).saturating_sub(1));
+        let limit = taken.min(self.epoch.load(SeqCst).saturating_sub(1));
         self.completed.fetch_max(limit, SeqCst);
         for d in dead {
             // SAFETY: retired, and its epoch has completed.
             unsafe { self.destroy(d) };
         }
+        // What the destroyed handles needed (a surface) goes after them.
+        let released: Vec<Owner> = {
+            let mut parked = lock(&self.parked);
+            if parked.is_empty() {
+                return;
+            }
+            let (go, stay) = std::mem::take(&mut *parked)
+                .into_iter()
+                .partition(|&(epoch, _)| epoch <= taken);
+            *parked = stay;
+            go.into_iter().map(|(_, owner)| owner).collect()
+        };
+        drop(released);
     }
 
     /// See [`Device::finished`].
@@ -701,28 +898,6 @@ impl Shared {
             }
         }
     }
-
-    fn immediate(&self, family: u32) -> Result<Immediate> {
-        let info = vk::CommandPoolCreateInfo::default()
-            .flags(vk::CommandPoolCreateFlags::TRANSIENT)
-            .queue_family_index(family);
-        // SAFETY: a family the device has a queue of.
-        let pool = unsafe { self.raw.create_command_pool(&info, None)? };
-        // SAFETY: an empty create info.
-        let fence = match unsafe { self.raw.create_fence(&vk::FenceCreateInfo::default(), None) } {
-            Ok(f) => f,
-            Err(e) => {
-                // SAFETY: unused.
-                unsafe { self.raw.destroy_command_pool(pool, None) };
-                return Err(e.into());
-            }
-        };
-        Ok(Immediate {
-            family,
-            pool,
-            fence,
-        })
-    }
 }
 
 impl Drop for Shared {
@@ -741,15 +916,11 @@ impl Drop for Shared {
             for d in dead {
                 self.destroy(d);
             }
-            for i in self
-                .immediate
+            let submissions = self
+                .submissions
                 .get_mut()
-                .unwrap_or_else(PoisonError::into_inner)
-                .drain(..)
-            {
-                self.raw.destroy_command_pool(i.pool, None);
-                self.raw.destroy_fence(i.fence, None);
-            }
+                .unwrap_or_else(PoisonError::into_inner);
+            submissions.destroy(&self.raw);
             for pool in self
                 .descriptor_pools
                 .get_mut()
@@ -762,6 +933,11 @@ impl Drop for Shared {
             self.allocator.drain(&raw);
             self.raw.destroy_device(None);
         }
+        // Surfaces after the swapchains on them, which went with the device.
+        self.parked
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 }
 

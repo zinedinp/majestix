@@ -164,6 +164,30 @@ impl<K: Kind> Registry<K> {
                 .is_some_and(|e| e.generation.load(SeqCst) == id.generation)
     }
 
+    /// What the slot of a live `id` holds: its kind, raw handle and what it
+    /// owns (`Dead`'s fields, read without marking it dead). `None` when
+    /// `id` is not live. Read between two looks at the generation, so a
+    /// slot retired and filled again meanwhile is never mixed up.
+    #[must_use]
+    pub fn get(&self, id: Id) -> Option<Dead<K>> {
+        if id.device != self.device {
+            return None;
+        }
+        let entry = self.entry(id.slot)?;
+        if entry.generation.load(SeqCst) != id.generation {
+            return None;
+        }
+        let held = Dead {
+            kind: K::from_tag(entry.kind.load(SeqCst)),
+            raw: entry.raw.load(SeqCst),
+            owner: entry.owner.load(SeqCst),
+            offset: entry.offset.load(SeqCst),
+        };
+        // The fields are written only while the slot is free (an even
+        // generation): the same generation after means they were ours.
+        (entry.generation.load(SeqCst) == id.generation).then_some(held)
+    }
+
     /// Marks `id` dead and frees its slot. `None` when it was not live
     /// (retired before, or from another device): exactly one caller gets
     /// the handle to destroy.
@@ -260,6 +284,26 @@ mod tests {
         );
         assert!(!registry.is_live(copy));
         assert_eq!(registry.remove(copy), None, "retired twice");
+    }
+
+    #[test]
+    fn get_reads_live_slots_only() {
+        let registry = Registry::new(7);
+        let a = registry.insert(Kind::Buffer, 0x10, 0x20, 0x30);
+        let held = registry.get(a).unwrap();
+        assert_eq!(
+            (held.kind, held.raw, held.owner, held.offset),
+            (Kind::Buffer, 0x10, 0x20, 0x30)
+        );
+        assert!(registry.is_live(a), "get doesn't retire");
+        registry.remove(a).unwrap();
+        assert_eq!(registry.get(a), None);
+        // The slot again, for another handle: the old id still reads nothing.
+        let b = registry.insert(Kind::Image, 0x11, 0, 0);
+        assert_eq!(a.slot(), b.slot());
+        assert_eq!(registry.get(a), None);
+        assert_eq!(registry.get(b).map(|d| d.raw), Some(0x11));
+        assert_eq!(Registry::new(8).get(b), None, "another device's id");
     }
 
     #[test]

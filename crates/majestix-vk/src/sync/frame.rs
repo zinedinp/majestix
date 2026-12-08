@@ -4,6 +4,7 @@
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::SeqCst;
+use std::time::Duration;
 
 use ash::vk;
 
@@ -33,6 +34,9 @@ pub struct Frames {
     /// What the backend traits' submits go to.
     pub(crate) queue: Queue,
     slots: Vec<SlotState>,
+    /// How long [`begin`](Self::begin) waits for a slot's last frame, in
+    /// ns: no end by default.
+    timeout: u64,
 }
 
 /// Which slot of the ring a frame uses: what [`Mapped`](crate::Mapped)
@@ -76,15 +80,14 @@ impl Frames {
             "queue of another device"
         );
         let shared = device.shared.clone();
-        shared
-            .frames
-            .compare_exchange(0, count, SeqCst, SeqCst)
-            .map_err(|_| Error::FramesTaken)?;
+        shared.alive()?;
+        shared.claim_frames(count)?;
         let mut frames = Self {
             shared,
             family: queue.family(),
             queue: queue.clone(),
             slots: Vec::new(),
+            timeout: u64::MAX,
         };
         for _ in 0..count {
             let s = &*frames.shared;
@@ -135,27 +138,48 @@ impl Frames {
         self.shared.id
     }
 
+    /// How long [`begin`](Self::begin) waits for a slot's last frame before
+    /// it gives up with [`Error::Timeout`]; `None` (the default) waits
+    /// without end. A GPU hung on one frame then shows as an error the host
+    /// can act on (mark the device lost, rebuild) instead of a frozen
+    /// window.
+    pub fn set_timeout(&mut self, timeout: Option<Duration>) {
+        self.timeout = timeout.map_or(u64::MAX, |t| {
+            u64::try_from(t.as_nanos()).unwrap_or(u64::MAX)
+        });
+    }
+
     /// The next frame: waits until its slot's last frame has finished,
     /// then destroys what every finished frame retired.
     ///
     /// # Errors
     ///
-    /// When the device is lost.
+    /// [`Error::DeviceLost`] when the device is lost, [`Error::Timeout`]
+    /// past the [timeout](Self::set_timeout) (the frame may still finish:
+    /// `begin` again waits on).
     #[expect(
         clippy::cast_possible_truncation,
         reason = "the index is below the slot count"
     )]
     pub fn begin(&mut self) -> Result<Frame<'_>> {
         let shared = self.shared.clone();
+        shared.alive()?;
         let epoch = shared.epoch.load(SeqCst);
         let n = self.slots.len() as u64;
         let index = (epoch % n) as usize;
+        let timeout = self.timeout;
         let slot = &mut self.slots[index];
         if slot.pending {
             // SAFETY: our fence, submitted.
-            unsafe { shared.raw.wait_for_fences(&[slot.fence], true, u64::MAX)? };
+            match unsafe { shared.raw.wait_for_fences(&[slot.fence], true, timeout) } {
+                Ok(()) => {}
+                Err(vk::Result::TIMEOUT) => return Err(Error::Timeout),
+                Err(e) => return Err(shared.note(e)),
+            }
             slot.pending = false;
         }
+        // Submissions outside the ring that finished release their pins.
+        shared.poll_submissions();
         // The slot held frame `epoch - n`, and every older frame was
         // waited for when the frame after it in its slot began.
         shared.collect(epoch.saturating_sub(n));
@@ -163,7 +187,8 @@ impl Frames {
         unsafe {
             shared
                 .raw
-                .reset_command_pool(slot.pool, vk::CommandPoolResetFlags::empty())?;
+                .reset_command_pool(slot.pool, vk::CommandPoolResetFlags::empty())
+                .map_err(|e| shared.note(e))?;
         };
         slot.used = 0;
         let count = self.count();
@@ -196,8 +221,10 @@ impl Drop for Frames {
                 s.raw.destroy_fence(slot.fence, None);
             }
         }
-        s.frames.store(0, SeqCst);
-        // Every frame has finished, and none is being recorded.
+        s.release_frames();
+        // Every frame has finished, and none is being recorded; what
+        // submissions in flight pin stays.
+        s.poll_submissions();
         s.collect(u64::MAX);
     }
 }
@@ -303,6 +330,7 @@ impl Frame<'_> {
         signals: &[Semaphore],
     ) -> Result<()> {
         let s = &*self.shared;
+        s.alive()?;
         assert!(
             Arc::ptr_eq(&queue.shared, &self.shared),
             "queue of another device"
@@ -346,7 +374,7 @@ impl Frame<'_> {
             unsafe { s.raw.queue_submit(q, &[submit], slot.fence) }
         });
         slot.pending = submitted.is_ok();
-        submitted.map_err(Into::into)
+        submitted.map_err(|e| s.note(e))
     }
 }
 

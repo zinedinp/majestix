@@ -41,6 +41,17 @@
 //!   rendering or a render pass with framebuffers, and pipelines
 //!   ([`Device::create_graphics_pipeline`]) are made for either. The host
 //!   keeps one code path per feature, on a Vulkan 1.0 floor.
+//! - **Submissions outside the frames** ([`Device::submit`]): each with a
+//!   command pool and fence of its own, waited for with a timeout
+//!   ([`Submission::wait`]), any number in flight from any number of
+//!   threads; they pin the retire queue while they run, so compute work
+//!   needs no frame ring. [`Device::read`] and [`Device::write`] reach
+//!   mapped buffers outside the frames.
+//! - **Loss and limits as errors.** A lost device fails every call that
+//!   reaches the GPU with [`Error::DeviceLost`] ([`Device::is_lost`]); a
+//!   [`MemoryPolicy`] can cap a device's share of VRAM and fail instead of
+//!   spilling to host memory; `try_*` forms of the commands that take
+//!   computed ranges return errors instead of panicking.
 //! - **Swapchains** ([`Presenter`]) acquire, present and recreate by
 //!   numerobis's policy.
 //! - **Debug names and labels** ([`Device::name`],
@@ -54,7 +65,21 @@
 //!
 //! The device is created by the host from a numerobis
 //! [`Plan`](numerobis::vulkan::Plan), then handed over with
-//! [`Device::adopt`].
+//! [`Device::adopt`], or made by [`Instance::create_device_with`].
+//!
+//! # After a lost device
+//!
+//! Every call that reaches the GPU returns [`Error::DeviceLost`]; nothing
+//! panics, and dropping things waits only as long as the driver lets a
+//! lost device wait. To go on:
+//!
+//! 1. drop every [`Presenter`], [`Frames`], [`Mapped`], [`Submission`],
+//!    [`Queue`] and clone of the [`Device`] ([`Device::strong_count`] says
+//!    how many are left: the `VkDevice` goes with the last);
+//! 2. make a new device (on the same [`Instance`] and [`Surface`]), its
+//!    frames, presenter and pipelines;
+//! 3. upload what the GPU held again: the host keeps what it can't make
+//!    anew (texture data).
 
 //! # The tree, by what it is for
 //!
@@ -94,10 +119,15 @@ pub use base::handle::{
     Sampler, Semaphore, ShaderModule, Simple, Swapchain, TexelView,
 };
 pub use command::{Commands, InPass, Recorded, Recording};
-pub use device::{Binding, BufferDesc, Device, ImageDesc, Queue, ViewDesc};
+pub use device::{Binding, BufferDesc, Device, ImageDesc, Queue, Submission, ViewDesc};
 pub use error::{Error, Result};
-pub use instance::{Gpu, GpuLimits, Instance, InstanceDesc, OnMessage, Severity, Surface};
-pub use memory::{Arena, BLOCK_CAP, Mapped, MemoryUse, Priority, Range, Staging, Warning};
+pub use instance::{
+    DeviceDesc, Gpu, GpuLimits, Instance, InstanceDesc, OnMessage, QueueDesc, Severity, Surface,
+};
+pub use memory::{
+    Arena, BLOCK_CAP, Mapped, MemoryPolicy, MemoryUse, OverBudget, Priority, Range, Staging,
+    Warning,
+};
 pub use present::{Acquired, PresentConfig, Presenter};
 pub use render::{
     Attachment, DepthBias, DepthTest, Descriptor, Graphics, Pass, PipelineTarget, Shader, Spirv,

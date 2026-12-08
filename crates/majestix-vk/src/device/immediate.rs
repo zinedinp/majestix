@@ -1,16 +1,16 @@
-//! Recording outside the frames: [`Device::run_now`], and the uploads
-//! written once at creation that go through it.
+//! Recording outside the frames and waiting: [`Device::run_now`], and the
+//! uploads written once at creation that go through it.
 
-use std::sync::Arc;
+use std::time::Duration;
 
 use ash::vk::{self, Handle as _};
 use numerobis::elem::{Pod, as_bytes};
 
-use super::{Device, IMMEDIATE, Immediate, Pin, Queue, lock};
+use super::{Device, Queue, Shared};
 use crate::BufferDesc;
 use crate::base::handle::{Buffer, Image, Kind};
 use crate::command::Recording;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::memory::MemoryUse;
 use crate::sync::barrier::{Barriers, ImageBarrier, MemoryBarrier, Scope};
 
@@ -31,7 +31,9 @@ const UPLOADED: MemoryBarrier = MemoryBarrier {
 impl Device {
     /// Records with `record`, submits to `queue` and waits: for uploads at
     /// load time, outside the frames. Handles retired meanwhile stay until
-    /// it has finished.
+    /// it has finished. [`submit`](Self::submit) without the wait; this
+    /// takes no lock while recording or waiting either, so threads may
+    /// call it at once.
     ///
     /// # Errors
     ///
@@ -45,89 +47,54 @@ impl Device {
         queue: &Queue,
         record: impl FnOnce(&mut Recording<'_>) -> R,
     ) -> Result<R> {
-        let s = &*self.shared;
-        assert!(
-            Arc::ptr_eq(&queue.shared, &self.shared),
-            "queue of another device"
-        );
-        let family = s.queues[queue.index].family;
-        let mut immediate = lock(&s.immediate);
-        let at = if let Some(at) = immediate.iter().position(|i| i.family == family) {
-            at
-        } else {
-            immediate.push(s.immediate(family)?);
-            immediate.len() - 1
-        };
-        let Immediate { pool, fence, .. } = immediate[at];
-        // SAFETY: the pool is ours and locked; its last buffer completed
-        // (waited below), or was never submitted.
-        unsafe {
-            s.raw
-                .reset_command_pool(pool, vk::CommandPoolResetFlags::empty())?;
-        };
-        let info = vk::CommandBufferAllocateInfo::default()
-            .command_pool(pool)
-            .level(vk::CommandBufferLevel::PRIMARY)
-            .command_buffer_count(1);
-        // SAFETY: as above.
-        let cmd = unsafe { s.raw.allocate_command_buffers(&info)?[0] };
-        let begin = vk::CommandBufferBeginInfo::default()
-            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-        // SAFETY: a fresh buffer of the locked pool.
-        unsafe { s.raw.begin_command_buffer(cmd, &begin)? };
-        let pin = Pin::new(s);
-        let mut recording = Recording::new(s, cmd, IMMEDIATE, None);
-        let out = record(&mut recording);
-        let cmd = recording.finish()?.raw;
-        let cmds = [cmd];
-        let submit = vk::SubmitInfo::default().command_buffers(&cmds);
-        // SAFETY: the fence is ours, not in use (waited below every time).
-        unsafe { s.raw.reset_fences(&[fence])? };
-        {
-            let q = lock(&s.queues[queue.index].raw);
-            // SAFETY: a recorded buffer of this device, its queue locked.
-            unsafe { s.raw.queue_submit(*q, &[submit], fence)? };
-        }
-        // SAFETY: the fence was just submitted.
-        unsafe { s.raw.wait_for_fences(&[fence], true, u64::MAX)? };
-        drop(pin);
+        let (submission, out) = self.submit_with(queue, |rec| Ok(record(rec)))?;
+        submission.wait(Duration::MAX)?;
         Ok(out)
     }
 
     /// A staging buffer holding `bytes`, retired when `use_it` returns
     /// (after its `run_now`).
     fn staged<R>(&self, bytes: &[u8], use_it: impl FnOnce(Buffer) -> Result<R>) -> Result<R> {
-        let s = &*self.shared;
-        let size = (bytes.len() as u64).max(4);
-        let (raw, at) = s.buffer(
-            size,
-            vk::BufferUsageFlags::TRANSFER_SRC,
-            MemoryUse::Staging,
-            crate::memory::Priority::Low,
-            numerobis::vulkan::memory::flags::HOST_VISIBLE
-                | numerobis::vulkan::memory::flags::HOST_COHERENT,
-            1,
-        )?;
-        let mapped = at.mapped.expect("staging memory is host-visible");
-        // SAFETY: the range is `size >= bytes.len()` bytes of a fresh,
-        // coherent mapping that nothing else reaches.
-        unsafe {
-            mapped
-                .as_ptr()
-                .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
-        };
-        let id = s
-            .registry
-            .insert(Kind::Buffer, raw.as_raw(), at.key, at.offset);
-        let staging = Buffer {
-            raw,
-            id,
-            size,
-            usage: vk::BufferUsageFlags::TRANSFER_SRC,
-        };
+        let staging = self.shared.staging_buffer(bytes)?;
         let out = use_it(staging);
         self.retire(staging);
         out
+    }
+
+    /// A buffer as [`create_buffer`](Self::create_buffer) makes it, with
+    /// every byte 0: a new buffer's contents are undefined otherwise (wgpu
+    /// zeroes them, Vulkan doesn't). Mapped coherent memory is cleared by
+    /// the CPU; any other through `vkCmdFillBuffer` on `queue`, visible to
+    /// everything submitted after. `desc.usage` gets `TRANSFER_DST`.
+    ///
+    /// # Errors
+    ///
+    /// Out of memory, or the device is lost.
+    pub fn create_buffer_zeroed(&self, queue: &Queue, desc: &BufferDesc) -> Result<Buffer> {
+        let (buffer, at) = self.create_buffer_at(&BufferDesc {
+            usage: desc.usage | vk::BufferUsageFlags::TRANSFER_DST,
+            ..*desc
+        })?;
+        if let Some(base) = at.mapped.filter(|_| at.coherent) {
+            let len = usize::try_from(desc.size)
+                .map_err(|_| Error::Invalid("buffer larger than the address space"))?;
+            // SAFETY: a fresh range of `desc.size` bytes that nothing else
+            // reaches.
+            unsafe { base.as_ptr().write_bytes(0, len) };
+            return Ok(buffer);
+        }
+        let filled = self.run_now(queue, |rec| {
+            rec.fill_buffer(buffer, 0, vk::WHOLE_SIZE, 0);
+            rec.barrier(&Barriers {
+                memory: &[UPLOADED],
+                ..Barriers::default()
+            });
+        });
+        if let Err(e) = filled {
+            self.retire(buffer);
+            return Err(e);
+        }
+        Ok(buffer)
     }
 
     /// A buffer filled with `data` through a staging copy on `queue`, for
@@ -252,6 +219,36 @@ impl Device {
         })
     }
 
+    /// Writes `bytes` into `regions` of `image` on `queue`, keeping the
+    /// rest: the image goes from `from` (the layout it is in, whose
+    /// contents stay) to `TRANSFER_DST_OPTIMAL` and on to `to`. For a
+    /// texture changed in part (a glyph atlas); inside a frame or
+    /// submission the same is [`Recording::write_image`].
+    ///
+    /// # Errors
+    ///
+    /// Out of memory, or the device is lost.
+    ///
+    /// # Panics
+    ///
+    /// As [`upload_image`](Self::upload_image).
+    pub fn update_image(
+        &self,
+        queue: &Queue,
+        image: Image,
+        bytes: &[u8],
+        regions: &[vk::BufferImageCopy],
+        from: vk::ImageLayout,
+        to: vk::ImageLayout,
+    ) -> Result<()> {
+        self.shared.check(&image);
+        self.staged(bytes, |staging| {
+            self.run_now(queue, |rec| {
+                rec.copy_into_image(staging, image, regions, from, to);
+            })
+        })
+    }
+
     /// [`upload_image`](Self::upload_image) for many images in one
     /// submission and one staging buffer: a burst of new textures. Each
     /// upload's regions take their `buffer_offset` into its own bytes.
@@ -329,5 +326,45 @@ impl Device {
                 });
             })
         })
+    }
+}
+
+impl Shared {
+    /// A registered `TRANSFER_SRC` buffer in host memory holding `bytes`,
+    /// for a copy to read; the caller retires it once the copy is recorded.
+    pub(crate) fn staging_buffer(&self, bytes: &[u8]) -> Result<Buffer> {
+        self.alive()?;
+        let size = (bytes.len() as u64).max(4);
+        let (raw, at) = self.buffer(
+            size,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            MemoryUse::Staging,
+            crate::memory::Priority::Low,
+            numerobis::vulkan::memory::flags::HOST_VISIBLE
+                | numerobis::vulkan::memory::flags::HOST_COHERENT,
+            1,
+        )?;
+        let id = self
+            .registry
+            .insert(Kind::Buffer, raw.as_raw(), at.key, at.offset);
+        let staging = Buffer {
+            raw,
+            id,
+            size,
+            usage: vk::BufferUsageFlags::TRANSFER_SRC,
+        };
+        let Some(mapped) = at.mapped else {
+            // Asked host-visible: always mapped. Not worth a panic.
+            self.retire_id(id);
+            return Err(Error::NoMemoryType);
+        };
+        // SAFETY: the range is `size >= bytes.len()` bytes of a fresh,
+        // coherent mapping that nothing else reaches.
+        unsafe {
+            mapped
+                .as_ptr()
+                .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+        };
+        Ok(staging)
     }
 }
