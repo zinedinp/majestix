@@ -80,7 +80,11 @@ impl Device {
     /// # Errors
     ///
     /// Out of memory.
-    pub(crate) fn pipeline_layout(&self, sets: &[&[LayoutEntry]], push: u32) -> Result<PipelineLayout> {
+    pub(crate) fn pipeline_layout(
+        &self,
+        sets: &[&[LayoutEntry]],
+        push: u32,
+    ) -> Result<PipelineLayout> {
         let key = (sets.iter().map(|s| sorted(s)).collect::<Vec<_>>(), push);
         if let Some(&layout) = lock(&self.shared.neutral.pipeline_layouts).get(&key) {
             return Ok(layout);
@@ -94,7 +98,8 @@ impl Device {
             offset: 0,
             size: push,
         }];
-        let layout = self.create_pipeline_layout(&set_layouts, if push > 0 { ranges } else { &[] })?;
+        let layout =
+            self.create_pipeline_layout(&set_layouts, if push > 0 { ranges } else { &[] })?;
         lock(&self.shared.neutral.pipeline_layouts).insert(key, layout);
         Ok(layout)
     }
@@ -102,7 +107,11 @@ impl Device {
     pub(crate) fn neutral_graphics(&self, desc: &Graphics<'_, Vulkan>) -> Result<Pipeline> {
         let layout = self.pipeline_layout(desc.sets, desc.push)?;
         let vertex = self.create_shader(desc.vertex.code)?;
-        let fragment = match desc.fragment.map(|f| self.create_shader(f.code)).transpose() {
+        let fragment = match desc
+            .fragment
+            .map(|f| self.create_shader(f.code))
+            .transpose()
+        {
             Ok(f) => f,
             Err(e) => {
                 self.retire(vertex);
@@ -196,8 +205,16 @@ impl Device {
             .iter()
             .map(|&(binding, resource)| {
                 let descriptor = match resource {
-                    Resource::Uniform { buffer, offset, size }
-                    | Resource::Storage { buffer, offset, size } => Descriptor::Buffer {
+                    Resource::Uniform {
+                        buffer,
+                        offset,
+                        size,
+                    }
+                    | Resource::Storage {
+                        buffer,
+                        offset,
+                        size,
+                    } => Descriptor::Buffer {
                         buffer,
                         offset,
                         range: size,
@@ -207,7 +224,9 @@ impl Device {
                         offset: 0,
                         range: size,
                     },
-                    Resource::Sampled { texture, sampler } => Descriptor::sampled(texture.whole_view(), sampler),
+                    Resource::Sampled { texture, sampler } => {
+                        Descriptor::sampled(texture.whole_view(), sampler)
+                    }
                     Resource::Texels(view) => Descriptor::Texels(view),
                     Resource::Image { texture, mip } => Descriptor::Image {
                         view: self.subview(texture, mip, None)?,

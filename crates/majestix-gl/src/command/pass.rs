@@ -27,8 +27,16 @@ impl<'a> Recording<'a> {
         let device = self.0.device;
         device.check(target.id, "target");
         let formats: Vec<_> = target.colors().collect();
-        assert_eq!(desc.colors.len(), formats.len(), "a load and store per colour attachment");
-        assert_eq!(desc.depth.is_some(), target.depth.is_some(), "a depth load and store iff depth");
+        assert_eq!(
+            desc.colors.len(),
+            formats.len(),
+            "a load and store per colour attachment"
+        );
+        assert_eq!(
+            desc.depth.is_some(),
+            target.depth.is_some(),
+            "a depth load and store iff depth"
+        );
         let gl = device.gl();
         let (w, h) = (int32(target.extent.width), int32(target.extent.height));
         let mut invalidate = Vec::new();
@@ -112,7 +120,9 @@ impl<'r, 'a> InPass<'r, 'a> {
     /// When the target has no depth attachment.
     pub fn clear_depth(&mut self, depth: f32) {
         let target = self.rec.0.in_pass.expect("a pass is open");
-        let format = target.depth.expect("a depth clear on a target without depth");
+        let format = target
+            .depth
+            .expect("a depth clear on a target without depth");
         let gl = self.rec.0.device.gl();
         // SAFETY: plain state; the bound pipeline's depth mask and the
         // pass's scissor are put back after.
@@ -178,10 +188,17 @@ impl Drop for InPass<'_, '_> {
 /// For a stale texture or one that isn't 2D.
 pub(crate) fn blit_to_window(device: &crate::Device, texture: Texture, width: u32, height: u32) {
     device.check(texture.id, "texture");
-    assert!(texture.dimension == Dimension::D2, "presenting a 2D texture");
+    assert!(
+        texture.dimension == Dimension::D2,
+        "presenting a 2D texture"
+    );
     let gl = device.gl();
     let e = texture.extent;
-    let filter = if (e.width, e.height) == (width, height) { glow::NEAREST } else { glow::LINEAR };
+    let filter = if (e.width, e.height) == (width, height) {
+        glow::NEAREST
+    } else {
+        glow::LINEAR
+    };
     // SAFETY: a temporary read framebuffer over a live texture.
     unsafe {
         let fbo = gl.create_framebuffer().expect("a framebuffer name");

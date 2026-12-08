@@ -57,7 +57,10 @@ impl InPass<'_, '_> {
     /// [`BufferUsage::VERTEX`].
     pub fn bind_vertex_buffers(&mut self, first: u32, buffers: &[(Buffer, u64)]) {
         for (i, &(buffer, offset)) in (first as usize..).zip(buffers) {
-            assert!(i < super::MAX_VERTEX_BUFFERS, "vertex buffer binding {i} past 15");
+            assert!(
+                i < super::MAX_VERTEX_BUFFERS,
+                "vertex buffer binding {i} past 15"
+            );
             self.rec.0.device.check(buffer.id, "buffer");
             buffer.require(BufferUsage::VERTEX, "bind as vertices");
             self.rec.0.bound.vertex[i] = Some((buffer, offset));
@@ -77,13 +80,22 @@ impl InPass<'_, '_> {
         if self.rec.0.bound.pipeline.is_some() {
             // SAFETY: a live buffer on the bound vertex array.
             unsafe {
-                self.rec.0.device.gl().bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(buffer.raw));
+                self.rec
+                    .0
+                    .device
+                    .gl()
+                    .bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(buffer.raw));
             }
         }
     }
 
     fn pipeline(&self) -> Rc<PipelineData> {
-        self.rec.0.bound.pipeline.clone().expect("a draw without a pipeline")
+        self.rec
+            .0
+            .bound
+            .pipeline
+            .clone()
+            .expect("a draw without a pipeline")
     }
 
     /// Points the attributes at the bound buffers, moved by `base_vertex`
@@ -98,7 +110,14 @@ impl InPass<'_, '_> {
             let Some(binding) = data.bindings.iter().find(|b| b.binding == a.binding) else {
                 continue;
             };
-            let Some((buffer, offset)) = self.rec.0.bound.vertex.get(a.binding as usize).copied().flatten()
+            let Some((buffer, offset)) = self
+                .rec
+                .0
+                .bound
+                .vertex
+                .get(a.binding as usize)
+                .copied()
+                .flatten()
             else {
                 continue;
             };
@@ -115,7 +134,13 @@ impl InPass<'_, '_> {
                 gl.bind_buffer(glow::ARRAY_BUFFER, Some(buffer.raw));
                 gl.enable_vertex_attrib_array(a.location);
                 if f.integer {
-                    gl.vertex_attrib_pointer_i32(a.location, f.size, f.ty, int32(binding.stride), int(at));
+                    gl.vertex_attrib_pointer_i32(
+                        a.location,
+                        f.size,
+                        f.ty,
+                        int32(binding.stride),
+                        int(at),
+                    );
                 } else {
                     gl.vertex_attrib_pointer_f32(
                         a.location,
@@ -139,7 +164,11 @@ impl InPass<'_, '_> {
         if let Some(at) = &data.program.base_instance {
             // SAFETY: the bound program's own uniform.
             unsafe {
-                self.rec.0.device.gl().uniform_1_i32(Some(at), int32(first_instance));
+                self.rec
+                    .0
+                    .device
+                    .gl()
+                    .uniform_1_i32(Some(at), int32(first_instance));
             }
         }
     }
@@ -181,12 +210,21 @@ impl InPass<'_, '_> {
     ) {
         self.rec.0.flush_push();
         let data = self.pipeline();
-        let (_, offset, ty) = self.rec.0.bound.index.expect("an indexed draw without indices");
+        let (_, offset, ty) = self
+            .rec
+            .0
+            .bound
+            .index
+            .expect("an indexed draw without indices");
         let mode = data.fixed.as_ref().map_or(glow::TRIANGLES, |f| f.topology);
         let device = self.rec.0.device;
         let base_vertex = device.has(Capability::BaseVertex);
         let base_instance = device.has(Capability::BaseInstance);
-        let moved_vertices = if base_vertex { 0 } else { i64::from(vertex_offset) };
+        let moved_vertices = if base_vertex {
+            0
+        } else {
+            i64::from(vertex_offset)
+        };
         let moved_instances = if base_instance { 0 } else { first_instance };
         self.apply_vertices(moved_vertices, moved_instances);
         self.set_base_instance(&data, first_instance);
@@ -198,7 +236,13 @@ impl InPass<'_, '_> {
         unsafe {
             if base_instance && first_instance != 0 {
                 gl.draw_elements_instanced_base_vertex_base_instance(
-                    mode, count, t, at, n, vertex_offset, first_instance,
+                    mode,
+                    count,
+                    t,
+                    at,
+                    n,
+                    vertex_offset,
+                    first_instance,
                 );
             } else if vertex_offset != 0 {
                 gl.draw_elements_instanced_base_vertex(mode, count, t, at, n, vertex_offset);
@@ -224,7 +268,14 @@ impl InPass<'_, '_> {
         unsafe {
             match extra.multi_draw_arrays_indirect {
                 Some(multi) if count > 1 => {
-                    multi(mode, std::ptr::without_provenance(usize::try_from(offset).expect("offsets fit usize")), int32(count), int32(stride));
+                    multi(
+                        mode,
+                        std::ptr::without_provenance(
+                            usize::try_from(offset).expect("offsets fit usize"),
+                        ),
+                        int32(count),
+                        int32(stride),
+                    );
                 }
                 _ => {
                     for i in 0..u64::from(count) {
@@ -242,7 +293,12 @@ impl InPass<'_, '_> {
     ///
     /// As there, and without an index buffer.
     pub fn draw_indexed_indirect(&mut self, buffer: Buffer, offset: u64, count: u32, stride: u32) {
-        let (_, _, ty) = self.rec.0.bound.index.expect("an indexed draw without indices");
+        let (_, _, ty) = self
+            .rec
+            .0
+            .bound
+            .index
+            .expect("an indexed draw without indices");
         let mode = self.indirect(buffer, offset, count, stride, DRAW_INDEXED_BYTES);
         let gl = self.rec.0.device.gl();
         let extra = self.rec.0.device.extra();
@@ -251,11 +307,23 @@ impl InPass<'_, '_> {
         unsafe {
             match extra.multi_draw_elements_indirect {
                 Some(multi) if count > 1 => {
-                    multi(mode, t, std::ptr::without_provenance(usize::try_from(offset).expect("offsets fit usize")), int32(count), int32(stride));
+                    multi(
+                        mode,
+                        t,
+                        std::ptr::without_provenance(
+                            usize::try_from(offset).expect("offsets fit usize"),
+                        ),
+                        int32(count),
+                        int32(stride),
+                    );
                 }
                 _ => {
                     for i in 0..u64::from(count) {
-                        gl.draw_elements_indirect_offset(mode, t, int(offset + i * u64::from(stride)));
+                        gl.draw_elements_indirect_offset(
+                            mode,
+                            t,
+                            int(offset + i * u64::from(stride)),
+                        );
                     }
                 }
             }
@@ -279,7 +347,12 @@ impl InPass<'_, '_> {
         max: u32,
         stride: u32,
     ) {
-        let (_, _, ty) = self.rec.0.bound.index.expect("an indexed draw without indices");
+        let (_, _, ty) = self
+            .rec
+            .0
+            .bound
+            .index
+            .expect("an indexed draw without indices");
         let multi = self
             .rec
             .0
@@ -351,7 +424,14 @@ impl InPass<'_, '_> {
     }
 
     /// Checks and binds an indirect buffer; the pipeline's topology.
-    fn indirect(&mut self, buffer: Buffer, offset: u64, count: u32, stride: u32, bytes: u64) -> u32 {
+    fn indirect(
+        &mut self,
+        buffer: Buffer,
+        offset: u64,
+        count: u32,
+        stride: u32,
+        bytes: u64,
+    ) -> u32 {
         let device = self.rec.0.device;
         assert!(
             device.has(Capability::DrawIndirect),
@@ -360,18 +440,28 @@ impl InPass<'_, '_> {
         device.check(buffer.id, "buffer");
         buffer.require(BufferUsage::INDIRECT, "draw from");
         assert!(
-            offset.is_multiple_of(4) && (count <= 1 || u64::from(stride) >= bytes) && stride.is_multiple_of(4),
+            offset.is_multiple_of(4)
+                && (count <= 1 || u64::from(stride) >= bytes)
+                && stride.is_multiple_of(4),
             "indirect offset {offset} or stride {stride} unaligned or too small"
         );
         if count > 0 {
-            buffer.check_range(offset, u64::from(count - 1) * u64::from(stride) + bytes, "draw");
+            buffer.check_range(
+                offset,
+                u64::from(count - 1) * u64::from(stride) + bytes,
+                "draw",
+            );
         }
         self.rec.0.flush_push();
         let data = self.pipeline();
         self.apply_vertices(0, 0);
         self.set_base_instance(&data, 0);
         // SAFETY: a live buffer.
-        unsafe { device.gl().bind_buffer(glow::DRAW_INDIRECT_BUFFER, Some(buffer.raw)) };
+        unsafe {
+            device
+                .gl()
+                .bind_buffer(glow::DRAW_INDIRECT_BUFFER, Some(buffer.raw))
+        };
         data.fixed.as_ref().map_or(glow::TRIANGLES, |f| f.topology)
     }
 }

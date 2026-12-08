@@ -58,7 +58,12 @@ impl Recording<'_> {
     }
 
     fn require_compute(&self) {
-        let compute = self.0.bound.pipeline.as_ref().is_some_and(|p| p.fixed.is_none());
+        let compute = self
+            .0
+            .bound
+            .pipeline
+            .as_ref()
+            .is_some_and(|p| p.fixed.is_none());
         assert!(compute, "a dispatch without a compute pipeline");
     }
 
@@ -96,12 +101,16 @@ fn barrier_bits(after: Access) -> u32 {
     );
     add(Access::SAMPLED_READ, glow::TEXTURE_FETCH_BARRIER_BIT);
     add(
-        Access::COLOR_WRITE.with(Access::DEPTH_WRITE).with(Access::DEPTH_READ),
+        Access::COLOR_WRITE
+            .with(Access::DEPTH_WRITE)
+            .with(Access::DEPTH_READ),
         glow::FRAMEBUFFER_BARRIER_BIT,
     );
     add(
         Access::COPY_READ.with(Access::COPY_WRITE),
-        glow::BUFFER_UPDATE_BARRIER_BIT | glow::TEXTURE_UPDATE_BARRIER_BIT | glow::PIXEL_BUFFER_BARRIER_BIT,
+        glow::BUFFER_UPDATE_BARRIER_BIT
+            | glow::TEXTURE_UPDATE_BARRIER_BIT
+            | glow::PIXEL_BUFFER_BARRIER_BIT,
     );
     add(
         Access::HOST_READ.with(Access::HOST_WRITE),
@@ -117,7 +126,10 @@ mod tests {
     #[test]
     fn storage_writes_reach_their_readers() {
         let bits = barrier_bits(Access::VERTEX_READ | Access::INDIRECT_READ);
-        assert_eq!(bits, glow::VERTEX_ATTRIB_ARRAY_BARRIER_BIT | glow::COMMAND_BARRIER_BIT);
+        assert_eq!(
+            bits,
+            glow::VERTEX_ATTRIB_ARRAY_BARRIER_BIT | glow::COMMAND_BARRIER_BIT
+        );
         assert_eq!(barrier_bits(Access::NONE), 0);
     }
 }

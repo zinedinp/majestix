@@ -36,14 +36,22 @@ impl Device {
     /// a resource doesn't match its binding's kind or usage, or a handle
     /// is stale.
     #[must_use]
-    pub fn create_bind_set(&self, layout: &[LayoutEntry], resources: &[(u32, Resource)]) -> BindSet {
+    pub fn create_bind_set(
+        &self,
+        layout: &[LayoutEntry],
+        resources: &[(u32, Resource)],
+    ) -> BindSet {
         let mut entries = resources.to_vec();
         entries.sort_by_key(|&(binding, _)| binding);
         assert!(
             entries.windows(2).all(|w| w[0].0 != w[1].0),
             "a binding given twice"
         );
-        assert_eq!(entries.len(), layout.len(), "a resource per binding of the layout");
+        assert_eq!(
+            entries.len(),
+            layout.len(),
+            "a resource per binding of the layout"
+        );
         for (binding, resource) in &entries {
             let kind = layout
                 .iter()
@@ -60,7 +68,14 @@ impl Device {
     fn check_resource(&self, kind: BindingKind, resource: &Resource) {
         use majestix_core::desc::BufferUsage as U;
         match (kind, *resource) {
-            (BindingKind::Uniform, Resource::Uniform { buffer, offset, size }) => {
+            (
+                BindingKind::Uniform,
+                Resource::Uniform {
+                    buffer,
+                    offset,
+                    size,
+                },
+            ) => {
                 self.check(buffer.id, "buffer");
                 buffer.require(U::UNIFORM, "bind as uniforms");
                 buffer.check_range(offset, size, "bind");
@@ -70,7 +85,14 @@ impl Device {
                 buffer.require(U::UNIFORM, "bind as uniforms");
                 buffer.check_range(0, size, "bind");
             }
-            (BindingKind::Storage, Resource::Storage { buffer, offset, size }) => {
+            (
+                BindingKind::Storage,
+                Resource::Storage {
+                    buffer,
+                    offset,
+                    size,
+                },
+            ) => {
                 self.check(buffer.id, "buffer");
                 buffer.require(U::STORAGE, "bind as storage");
                 buffer.check_range(offset, size, "bind");
@@ -78,13 +100,23 @@ impl Device {
             (BindingKind::SampledTexture, Resource::Sampled { texture, sampler }) => {
                 self.check(texture.id, "texture");
                 self.check(sampler.id, "sampler");
-                assert!(texture.usage.contains(TextureUsage::SAMPLED), "sampling a texture without SAMPLED");
+                assert!(
+                    texture.usage.contains(TextureUsage::SAMPLED),
+                    "sampling a texture without SAMPLED"
+                );
             }
             (BindingKind::TexelBuffer, Resource::Texels(view)) => self.check(view.id, "texel view"),
             (BindingKind::StorageTexture, Resource::Image { texture, mip }) => {
                 self.check(texture.id, "texture");
-                assert!(texture.usage.contains(TextureUsage::STORAGE), "a storage image without STORAGE");
-                assert!(mip < texture.mips, "mip {mip} past the texture's {}", texture.mips);
+                assert!(
+                    texture.usage.contains(TextureUsage::STORAGE),
+                    "a storage image without STORAGE"
+                );
+                assert!(
+                    mip < texture.mips,
+                    "mip {mip} past the texture's {}",
+                    texture.mips
+                );
             }
             (kind, resource) => panic!("{resource:?} for a {kind:?} binding"),
         }

@@ -32,9 +32,21 @@ pub struct Context {
 
 /// GL 4.6, 3.3, and 3.3 with the floor's capabilities only.
 pub const ALL: [Context; 3] = [
-    Context { major: 4, minor: 6, floor: false },
-    Context { major: 3, minor: 3, floor: false },
-    Context { major: 3, minor: 3, floor: true },
+    Context {
+        major: 4,
+        minor: 6,
+        floor: false,
+    },
+    Context {
+        major: 3,
+        minor: 3,
+        floor: false,
+    },
+    Context {
+        major: 3,
+        minor: 3,
+        floor: true,
+    },
 ];
 
 /// Runs `each` with a device on every context of `contexts` the driver
@@ -68,7 +80,9 @@ impl ApplicationHandler for App<'_> {
         let attrs = Window::default_attributes().with_visible(false);
         let built = DisplayBuilder::new()
             .with_window_attributes(Some(attrs))
-            .build(event_loop, ConfigTemplateBuilder::new(), |mut c| c.next().expect("a config"));
+            .build(event_loop, ConfigTemplateBuilder::new(), |mut c| {
+                c.next().expect("a config")
+            });
         let Ok((Some(window), config)) = built else {
             println!("no GL display or window here: skipped");
             event_loop.exit();

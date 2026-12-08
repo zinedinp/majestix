@@ -11,10 +11,10 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use common::{ERRORS, LEGACY, MODERN, gpu_with};
 use majestix_core::backend;
-use majestix_vk::numerobis::vulkan::Capability as Cap;
 use majestix_vk::ash::{self, vk};
 use majestix_vk::numerobis::keinbonus::cicp::ColourPrimaries;
 use majestix_vk::numerobis::keinbonus::hdr::formats::{ContentLight, Hdr10, MasteringDisplay};
+use majestix_vk::numerobis::vulkan::Capability as Cap;
 use majestix_vk::numerobis::vulkan::swapchain::Extent;
 use majestix_vk::present::surface_capabilities;
 use majestix_vk::sync::barrier::{ImageBarrier, Scope};
@@ -22,8 +22,8 @@ use majestix_vk::{Barriers, Frames, PresentConfig, Presenter};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos,
-    WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SWP_NOMOVE, SWP_NOZORDER,
+    SetWindowPos, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
 /// One test at a time: an Intel driver (Arc, 101.9175) crashes or hangs now
@@ -118,7 +118,10 @@ fn present_and_recreate() {
                 max_luminance: 1000.0,
                 min_luminance: 0.005,
             },
-            content: ContentLight { max_cll: 1000, max_fall: 400 },
+            content: ContentLight {
+                max_cll: 1000,
+                max_fall: 400,
+            },
         };
         assert!(!presenter.set_hdr_metadata(Some(hdr10)));
         let window = Extent::new(256, 256);
@@ -197,7 +200,10 @@ fn present_and_recreate() {
             } else {
                 // As a renderer generic over the backend does it.
                 let textures = backend::Presenter::textures(&presenter);
-                assert_eq!(textures[acquired.index as usize], backend::Acquired::texture(&acquired));
+                assert_eq!(
+                    textures[acquired.index as usize],
+                    backend::Acquired::texture(&acquired)
+                );
                 backend::Presenter::submit(&mut presenter, frame, recorded, &acquired).unwrap();
                 backend::Presenter::show(&mut presenter, acquired).unwrap();
             }
@@ -259,7 +265,10 @@ fn dynamic_hdr_through_dxgi() {
     // HDR10 only through DXGI: the test instance has no
     // VK_EXT_swapchain_colorspace for Vulkan's.
     let dxgi = PresentConfig {
-        outputs: vec![Output::Hdr10(Precision::Bits10), Output::Sdr(Encoding::Srgb)],
+        outputs: vec![
+            Output::Hdr10(Precision::Bits10),
+            Output::Sdr(Encoding::Srgb),
+        ],
         dynamic_hdr: true,
         ..config.clone()
     };
@@ -276,7 +285,10 @@ fn dynamic_hdr_through_dxgi() {
             max_luminance: 1000.0,
             min_luminance: 0.005,
         },
-        content: ContentLight { max_cll: 1000, max_fall: 400 },
+        content: ContentLight {
+            max_cll: 1000,
+            max_fall: 400,
+        },
     };
     presenter.set_hdr_metadata(Some(hdr10));
     let mut shown = 0;
@@ -288,12 +300,24 @@ fn dynamic_hdr_through_dxgi() {
             4 => presenter.set_config(dxgi.clone()),
             // SAFETY: our window.
             8 => unsafe {
-                SetWindowPos(hwnd, ptr::null_mut(), 0, 0, 200, 180, SWP_NOMOVE | SWP_NOZORDER);
+                SetWindowPos(
+                    hwnd,
+                    ptr::null_mut(),
+                    0,
+                    0,
+                    200,
+                    180,
+                    SWP_NOMOVE | SWP_NOZORDER,
+                );
             },
             12 => presenter.set_config(vulkan.clone()),
             _ => {}
         }
-        let window = if n < 8 { Extent::new(256, 256) } else { Extent::new(200, 180) };
+        let window = if n < 8 {
+            Extent::new(256, 256)
+        } else {
+            Extent::new(200, 180)
+        };
         let frame = frames.begin().unwrap();
         let Some(acquired) = presenter.acquire(&frame, window).unwrap() else {
             continue;
@@ -307,18 +331,30 @@ fn dynamic_hdr_through_dxgi() {
                 presenter.current()
             );
             // A T.35 header and nothing more: DXGI takes any payload.
-            assert_eq!(presenter.set_hdr10_plus(&[0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04, 0x01]), presenter.dynamic_hdr());
-            assert!(!presenter.set_hdr10_plus(&[0; 73]), "longer than DXGI's 72 bytes");
+            assert_eq!(
+                presenter.set_hdr10_plus(&[0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04, 0x01]),
+                presenter.dynamic_hdr()
+            );
+            assert!(
+                !presenter.set_hdr10_plus(&[0; 73]),
+                "longer than DXGI's 72 bytes"
+            );
         }
         if presenter.dynamic_hdr() {
             assert_eq!(Some(acquired.extent), presenter.current().map(|c| c.0));
         }
         let mut rec = frame.record().unwrap();
-        let write = Scope::new(vk::PipelineStageFlags2::CLEAR, vk::AccessFlags2::TRANSFER_WRITE);
+        let write = Scope::new(
+            vk::PipelineStageFlags2::CLEAR,
+            vk::AccessFlags2::TRANSFER_WRITE,
+        );
         rec.barrier(&Barriers {
             images: &[ImageBarrier::whole(
                 acquired.image,
-                Scope::new(vk::PipelineStageFlags2::ALL_TRANSFER, vk::AccessFlags2::NONE),
+                Scope::new(
+                    vk::PipelineStageFlags2::ALL_TRANSFER,
+                    vk::AccessFlags2::NONE,
+                ),
                 write,
                 vk::ImageLayout::UNDEFINED,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
@@ -328,7 +364,9 @@ fn dynamic_hdr_through_dxgi() {
         rec.clear_color_image(
             acquired.image,
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            vk::ClearColorValue { float32: [0.6, 0.6, 0.6, 1.0] },
+            vk::ClearColorValue {
+                float32: [0.6, 0.6, 0.6, 1.0],
+            },
             &[acquired.image.whole()],
         );
         rec.barrier(&Barriers {
@@ -353,11 +391,20 @@ fn dynamic_hdr_through_dxgi() {
         presenter.present(gpu.queue(), acquired).unwrap();
         shown += 1;
     }
-    eprintln!("dynamic hdr, width per frame: {sizes:?} ({:?})", presenter.dynamic_hdr_error());
+    eprintln!(
+        "dynamic hdr, width per frame: {sizes:?} ({:?})",
+        presenter.dynamic_hdr_error()
+    );
     assert!(shown >= 14, "only {shown} frames presented");
-    assert!(!sizes[0].0 && !sizes[15].0, "Vulkan's swapchain first and last");
+    assert!(
+        !sizes[0].0 && !sizes[15].0,
+        "Vulkan's swapchain first and last"
+    );
     if presenter.dynamic_hdr_error().is_none() && sizes[5].0 {
-        assert!(sizes[4..12].iter().all(|s| s.0), "DXGI's from the config on");
+        assert!(
+            sizes[4..12].iter().all(|s| s.0),
+            "DXGI's from the config on"
+        );
         assert!(sizes[7].1 > sizes[8].1, "made again for the smaller window");
     }
     drop(presenter);
@@ -367,5 +414,9 @@ fn dynamic_hdr_through_dxgi() {
     // SAFETY: our window.
     unsafe { DestroyWindow(hwnd) };
     drop(gpu);
-    assert_eq!(ERRORS.load(std::sync::atomic::Ordering::SeqCst), 0, "validation errors");
+    assert_eq!(
+        ERRORS.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "validation errors"
+    );
 }

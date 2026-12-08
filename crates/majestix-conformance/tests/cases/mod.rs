@@ -10,9 +10,9 @@ use majestix_core::backend::{
     Mapped, Recording, Resource, Shader, Slot, Staging, View,
 };
 use majestix_core::desc::{
-    Access, BindingKind, BufferCopy, BufferDesc, BufferUsage, ClearValue, ColorTarget, Compare, DepthTest,
-    Extent, Filter, Format, IndexType, LayoutEntry, Load, Memory, PassDesc, Priority, Rate, Region,
-    SamplerDesc, Store, TextureDesc, TextureUsage, VertexAttribute, VertexBinding,
+    Access, BindingKind, BufferCopy, BufferDesc, BufferUsage, ClearValue, ColorTarget, Compare,
+    DepthTest, Extent, Filter, Format, IndexType, LayoutEntry, Load, Memory, PassDesc, Priority,
+    Rate, Region, SamplerDesc, Store, TextureDesc, TextureUsage, VertexAttribute, VertexBinding,
 };
 use numerobis::elem::{Pod, as_bytes};
 
@@ -47,13 +47,19 @@ fn shader<B: Shaders>(name: Name) -> Shader<'static, B> {
 }
 
 /// A case: `false` when the device lacks what it needs.
-type Case<B> = (&'static str, fn(&<B as Backend>::Device, &mut <B as Backend>::Frames) -> bool);
+type Case<B> = (
+    &'static str,
+    fn(&<B as Backend>::Device, &mut <B as Backend>::Frames) -> bool,
+);
 
 fn cases<B: Shaders>() -> [Case<B>; 10] {
     [
         ("rows and push constants", rows_and_push_constants::<B>),
         ("textures through sets", textures_through_sets::<B>),
-        ("instances and mapped vertices", instances_and_mapped_vertices::<B>),
+        (
+            "instances and mapped vertices",
+            instances_and_mapped_vertices::<B>,
+        ),
         ("depth", depth::<B>),
         ("depth clears in a pass", depth_clears_in_a_pass::<B>),
         ("copies and blits", copies_and_blits::<B>),
@@ -83,7 +89,10 @@ fn run_frame<B: Backend, R>(
 }
 
 /// An `SIZE`-square colour texture and a target over it.
-fn color_target<B: Backend>(device: &B::Device, depth: Option<B::Texture>) -> (B::Texture, B::Target) {
+fn color_target<B: Backend>(
+    device: &B::Device,
+    depth: Option<B::Texture>,
+) -> (B::Texture, B::Target) {
     let texture = device
         .create_texture(&TextureDesc::d2(
             Format::Rgba8Unorm,
@@ -99,10 +108,27 @@ fn color_target<B: Backend>(device: &B::Device, depth: Option<B::Texture>) -> (B
 }
 
 /// Copies `texture` out after its pass, for the next frame to read.
-fn copy_out<B: Backend>(rec: &mut B::Recording<'_>, texture: B::Texture, readback: (B::Buffer, u64)) {
-    rec.barrier(&[Barrier::texture(texture, Access::COLOR_WRITE, Access::COPY_READ)]);
-    rec.copy_texture_to_buffer(texture, Region::whole(Extent::new(SIZE, SIZE)), readback.0, readback.1);
-    rec.barrier(&[Barrier::buffer(readback.0, Access::COPY_WRITE, Access::HOST_READ)]);
+fn copy_out<B: Backend>(
+    rec: &mut B::Recording<'_>,
+    texture: B::Texture,
+    readback: (B::Buffer, u64),
+) {
+    rec.barrier(&[Barrier::texture(
+        texture,
+        Access::COLOR_WRITE,
+        Access::COPY_READ,
+    )]);
+    rec.copy_texture_to_buffer(
+        texture,
+        Region::whole(Extent::new(SIZE, SIZE)),
+        readback.0,
+        readback.1,
+    );
+    rec.barrier(&[Barrier::buffer(
+        readback.0,
+        Access::COPY_WRITE,
+        Access::HOST_READ,
+    )]);
 }
 
 /// Row `y` of what was read back.
@@ -126,9 +152,15 @@ fn quad_pipeline<B: Shaders>(device: &B::Device, depth: Option<Format>) -> B::Pi
         .create_graphics_pipeline(&Graphics {
             push: 48,
             colors: &colors,
-            depth: depth.map(|_| DepthTest { compare: Compare::Less, write: true }),
+            depth: depth.map(|_| DepthTest {
+                compare: Compare::Less,
+                write: true,
+            }),
             depth_format: depth,
-            ..Graphics::new(shader::<B>(Name::QuadVert), Some(shader::<B>(Name::QuadFrag)))
+            ..Graphics::new(
+                shader::<B>(Name::QuadVert),
+                Some(shader::<B>(Name::QuadFrag)),
+            )
         })
         .expect("a pipeline")
 }
@@ -148,7 +180,13 @@ fn rows_and_push_constants<B: Shaders>(device: &B::Device, frames: &mut B::Frame
             rec.barrier(&[Barrier::texture(texture, Access::NONE, Access::COLOR_WRITE)]);
             {
                 let clear = (Load::ClearColor([1.0, 0.0, 0.0, 1.0]), Store::Keep);
-                let mut pass = rec.begin_pass(&target, &PassDesc { colors: &[clear], depth: None });
+                let mut pass = rec.begin_pass(
+                    &target,
+                    &PassDesc {
+                        colors: &[clear],
+                        depth: None,
+                    },
+                );
                 pass.bind_pipeline(pipeline);
                 pass.push(0, &quad([-1.0, -1.0, 1.0, 0.0], [0.0, 1.0, 0.0, 1.0], 0.0));
                 pass.draw(6, 1, 0, 0);
@@ -159,7 +197,11 @@ fn rows_and_push_constants<B: Shaders>(device: &B::Device, frames: &mut B::Frame
     );
     for y in 0..SIZE {
         let want = if y < SIZE / 2 { GREEN } else { RED };
-        assert!(row(&texels, y).iter().all(|&t| t == want), "row {y}: {:?}", row(&texels, y));
+        assert!(
+            row(&texels, y).iter().all(|&t| t == want),
+            "row {y}: {:?}",
+            row(&texels, y)
+        );
     }
     device.retire_pipeline(pipeline);
     device.retire_target(target);
@@ -179,20 +221,44 @@ fn textures_through_sets<B: Shaders>(device: &B::Device, frames: &mut B::Frames)
             TextureUsage::SAMPLED | TextureUsage::COPY_DST,
         ))
         .expect("a texture");
-    let sampler = device.create_sampler(&SamplerDesc::default()).expect("a sampler");
+    let sampler = device
+        .create_sampler(&SamplerDesc::default())
+        .expect("a sampler");
     let tint = device
-        .create_buffer(&BufferDesc::new(16, BufferUsage::UNIFORM | BufferUsage::COPY_DST))
+        .create_buffer(&BufferDesc::new(
+            16,
+            BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+        ))
         .expect("a buffer");
     let layout = [
-        LayoutEntry { binding: 0, kind: BindingKind::SampledTexture },
-        LayoutEntry { binding: 1, kind: BindingKind::Uniform },
+        LayoutEntry {
+            binding: 0,
+            kind: BindingKind::SampledTexture,
+        },
+        LayoutEntry {
+            binding: 1,
+            kind: BindingKind::Uniform,
+        },
     ];
     let set = device
         .create_bind_set(
             &layout,
             &[
-                (0, Resource::Sampled { texture: source, sampler }),
-                (1, Resource::Uniform { buffer: tint, offset: 0, size: 16 }),
+                (
+                    0,
+                    Resource::Sampled {
+                        texture: source,
+                        sampler,
+                    },
+                ),
+                (
+                    1,
+                    Resource::Uniform {
+                        buffer: tint,
+                        offset: 0,
+                        size: 16,
+                    },
+                ),
             ],
         )
         .expect("a set");
@@ -201,7 +267,10 @@ fn textures_through_sets<B: Shaders>(device: &B::Device, frames: &mut B::Frames)
         .create_graphics_pipeline(&Graphics {
             sets: &[&layout],
             colors: &colors,
-            ..Graphics::new(shader::<B>(Name::SampleVert), Some(shader::<B>(Name::SampleFrag)))
+            ..Graphics::new(
+                shader::<B>(Name::SampleVert),
+                Some(shader::<B>(Name::SampleFrag)),
+            )
         })
         .expect("a pipeline");
     let mut staging = device.create_staging(frames, 1 << 16, 256);
@@ -209,7 +278,9 @@ fn textures_through_sets<B: Shaders>(device: &B::Device, frames: &mut B::Frames)
         .create_readback::<[u8; 4]>(frames, TEXELS, BufferUsage::COPY_DST)
         .expect("a readback ring");
     let out = (readback.buffer(), readback.offset(SLOT));
-    let texels: [u8; 16] = [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255];
+    let texels: [u8; 16] = [
+        255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+    ];
     let yellow = bytes(&[1.0f32, 1.0, 0.0, 1.0]);
     let read = run_frame::<B, _>(
         frames,
@@ -218,9 +289,16 @@ fn textures_through_sets<B: Shaders>(device: &B::Device, frames: &mut B::Frames)
             let (from, at) = staging.push(frame, &texels, 4).expect("staged");
             rec.barrier(&[Barrier::texture(source, Access::NONE, Access::COPY_WRITE)]);
             // Both rows in one call.
-            let row = |y| Region { y, ..Region::whole(Extent::new(2, 1)) };
+            let row = |y| Region {
+                y,
+                ..Region::whole(Extent::new(2, 1))
+            };
             rec.copy_buffer_to_texture_regions(from, source, &[(at, row(0)), (at + 8, row(1))]);
-            rec.barrier(&[Barrier::texture(source, Access::COPY_WRITE, Access::SAMPLED_READ)]);
+            rec.barrier(&[Barrier::texture(
+                source,
+                Access::COPY_WRITE,
+                Access::SAMPLED_READ,
+            )]);
             rec.update_buffer(tint, 0, &yellow);
             rec.barrier(&[
                 Barrier::buffer(tint, Access::COPY_WRITE, Access::UNIFORM_READ),
@@ -228,7 +306,13 @@ fn textures_through_sets<B: Shaders>(device: &B::Device, frames: &mut B::Frames)
             ]);
             {
                 let clear = (Load::DontCare, Store::Keep);
-                let mut pass = rec.begin_pass(&target, &PassDesc { colors: &[clear], depth: None });
+                let mut pass = rec.begin_pass(
+                    &target,
+                    &PassDesc {
+                        colors: &[clear],
+                        depth: None,
+                    },
+                );
                 pass.bind_pipeline(pipeline);
                 pass.bind_sets(0, &[&set]);
                 pass.draw(3, 1, 0, 0);
@@ -250,7 +334,10 @@ fn textures_through_sets<B: Shaders>(device: &B::Device, frames: &mut B::Frames)
         }
     }
     device.retire_pipeline(pipeline);
-    assert!(device.is_live_set(&set) && device.is_live_texture(source), "live until retired");
+    assert!(
+        device.is_live_set(&set) && device.is_live_texture(source),
+        "live until retired"
+    );
     device.retire_texture(source);
     assert!(!device.is_live_texture(source), "a retired texture");
     assert!(!device.is_live_set(&set), "a set goes with what it names");
@@ -270,18 +357,46 @@ fn instances_and_mapped_vertices<B: Shaders>(device: &B::Device, frames: &mut B:
         .create_mapped::<[f32; 2]>(frames, 4, BufferUsage::VERTEX)
         .expect("a mapped ring");
     let usage = BufferUsage::VERTEX | BufferUsage::COPY_DST;
-    let instances = device.create_buffer(&BufferDesc::new(72, usage)).expect("a buffer");
+    let instances = device
+        .create_buffer(&BufferDesc::new(72, usage))
+        .expect("a buffer");
     let indices = device
-        .create_buffer(&BufferDesc::new(12, BufferUsage::INDEX | BufferUsage::COPY_DST))
+        .create_buffer(&BufferDesc::new(
+            12,
+            BufferUsage::INDEX | BufferUsage::COPY_DST,
+        ))
         .expect("a buffer");
     let bindings = [
-        VertexBinding { binding: 0, stride: 8, rate: Rate::Vertex },
-        VertexBinding { binding: 1, stride: 24, rate: Rate::Instance },
+        VertexBinding {
+            binding: 0,
+            stride: 8,
+            rate: Rate::Vertex,
+        },
+        VertexBinding {
+            binding: 1,
+            stride: 24,
+            rate: Rate::Instance,
+        },
     ];
     let attributes = [
-        VertexAttribute { location: 0, binding: 0, format: Format::Rg32Sfloat, offset: 0 },
-        VertexAttribute { location: 1, binding: 1, format: Format::Rg32Sfloat, offset: 0 },
-        VertexAttribute { location: 2, binding: 1, format: Format::Rgba32Sfloat, offset: 8 },
+        VertexAttribute {
+            location: 0,
+            binding: 0,
+            format: Format::Rg32Sfloat,
+            offset: 0,
+        },
+        VertexAttribute {
+            location: 1,
+            binding: 1,
+            format: Format::Rg32Sfloat,
+            offset: 0,
+        },
+        VertexAttribute {
+            location: 2,
+            binding: 1,
+            format: Format::Rgba32Sfloat,
+            offset: 8,
+        },
     ];
     let colors = [ColorTarget::new(Format::Rgba8Unorm)];
     let pipeline = device
@@ -289,7 +404,10 @@ fn instances_and_mapped_vertices<B: Shaders>(device: &B::Device, frames: &mut B:
             vertex_bindings: &bindings,
             vertex_attributes: &attributes,
             colors: &colors,
-            ..Graphics::new(shader::<B>(Name::InstanceVert), Some(shader::<B>(Name::InstanceFrag)))
+            ..Graphics::new(
+                shader::<B>(Name::InstanceVert),
+                Some(shader::<B>(Name::InstanceFrag)),
+            )
         })
         .expect("a pipeline");
     let mut readback = device
@@ -306,7 +424,9 @@ fn instances_and_mapped_vertices<B: Shaders>(device: &B::Device, frames: &mut B:
     let read = run_frame::<B, _>(
         frames,
         |frame, rec| {
-            corners.write(frame).copy_from_slice(&[[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]);
+            corners
+                .write(frame)
+                .copy_from_slice(&[[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]);
             rec.update_buffer(instances, 0, &per_instance);
             rec.update_buffer(indices, 0, &index_bytes);
             rec.barrier(&[
@@ -316,9 +436,18 @@ fn instances_and_mapped_vertices<B: Shaders>(device: &B::Device, frames: &mut B:
             ]);
             {
                 let clear = (Load::ClearColor([0.0, 0.0, 0.0, 1.0]), Store::Keep);
-                let mut pass = rec.begin_pass(&target, &PassDesc { colors: &[clear], depth: None });
+                let mut pass = rec.begin_pass(
+                    &target,
+                    &PassDesc {
+                        colors: &[clear],
+                        depth: None,
+                    },
+                );
                 pass.bind_pipeline(pipeline);
-                pass.bind_vertex_buffers(0, &[(corners.buffer(), corners.offset(SLOT)), (instances, 0)]);
+                pass.bind_vertex_buffers(
+                    0,
+                    &[(corners.buffer(), corners.offset(SLOT)), (instances, 0)],
+                );
                 pass.bind_index_buffer(indices, 0, IndexType::U16);
                 pass.draw_indexed(6, 2, 0, 0, 1);
             }
@@ -328,7 +457,11 @@ fn instances_and_mapped_vertices<B: Shaders>(device: &B::Device, frames: &mut B:
     );
     for y in 0..SIZE {
         for (x, &t) in row(&read, y).iter().enumerate() {
-            let want = if x < 4 { [255, 0, 51, 255] } else { [0, 255, 102, 255] };
+            let want = if x < 4 {
+                [255, 0, 51, 255]
+            } else {
+                [0, 255, 102, 255]
+            };
             assert_eq!(t, want, "texel {x},{y}");
         }
     }
@@ -350,7 +483,12 @@ fn depth<B: Shaders>(device: &B::Device, frames: &mut B::Frames) -> bool {
         return false;
     };
     let depth_texture = device
-        .create_texture(&TextureDesc::d2(format, SIZE, SIZE, TextureUsage::DEPTH_TARGET))
+        .create_texture(&TextureDesc::d2(
+            format,
+            SIZE,
+            SIZE,
+            TextureUsage::DEPTH_TARGET,
+        ))
         .expect("a depth texture");
     let (texture, target) = color_target::<B>(device, Some(depth_texture));
     let pipeline = quad_pipeline::<B>(device, Some(format));
@@ -403,7 +541,12 @@ fn depth_clears_in_a_pass<B: Shaders>(device: &B::Device, frames: &mut B::Frames
         return false;
     };
     let depth_texture = device
-        .create_texture(&TextureDesc::d2(format, SIZE, SIZE, TextureUsage::DEPTH_TARGET))
+        .create_texture(&TextureDesc::d2(
+            format,
+            SIZE,
+            SIZE,
+            TextureUsage::DEPTH_TARGET,
+        ))
         .expect("a depth texture");
     let (texture, target) = color_target::<B>(device, Some(depth_texture));
     let pipeline = quad_pipeline::<B>(device, Some(format));
@@ -416,7 +559,11 @@ fn depth_clears_in_a_pass<B: Shaders>(device: &B::Device, frames: &mut B::Frames
         |_, rec| {
             rec.barrier(&[
                 Barrier::texture(texture, Access::NONE, Access::COLOR_WRITE),
-                Barrier::discard(depth_texture, Access::DEPTH_WRITE | Access::SAMPLED_READ, Access::DEPTH_WRITE),
+                Barrier::discard(
+                    depth_texture,
+                    Access::DEPTH_WRITE | Access::SAMPLED_READ,
+                    Access::DEPTH_WRITE,
+                ),
             ]);
             {
                 let desc = PassDesc {
@@ -451,8 +598,14 @@ fn depth_clears_in_a_pass<B: Shaders>(device: &B::Device, frames: &mut B::Frames
 /// texture, then blitted at half the size with linear filtering into a
 /// third: rows stay where they were.
 fn copies_and_blits<B: Shaders>(device: &B::Device, frames: &mut B::Frames) -> bool {
-    assert!(device.can_blit(Format::Rgba8Unorm, Filter::Linear), "every device blits RGBA8 linearly");
-    assert!(!device.can_blit(Format::Rg8Uint, Filter::Linear), "integers aren't filtered");
+    assert!(
+        device.can_blit(Format::Rgba8Unorm, Filter::Linear),
+        "every device blits RGBA8 linearly"
+    );
+    assert!(
+        !device.can_blit(Format::Rg8Uint, Filter::Linear),
+        "integers aren't filtered"
+    );
     let (drawn, target) = color_target::<B>(device, None);
     let usage = TextureUsage::COPY_SRC | TextureUsage::COPY_DST;
     let copied = device
@@ -475,7 +628,13 @@ fn copies_and_blits<B: Shaders>(device: &B::Device, frames: &mut B::Frames) -> b
             rec.barrier(&[Barrier::texture(drawn, Access::NONE, Access::COLOR_WRITE)]);
             {
                 let clear = (Load::ClearColor([1.0, 0.0, 0.0, 1.0]), Store::Keep);
-                let mut pass = rec.begin_pass(&target, &PassDesc { colors: &[clear], depth: None });
+                let mut pass = rec.begin_pass(
+                    &target,
+                    &PassDesc {
+                        colors: &[clear],
+                        depth: None,
+                    },
+                );
                 pass.bind_pipeline(pipeline);
                 pass.push(0, &quad([-1.0, -1.0, 1.0, 0.0], [0.0, 1.0, 0.0, 1.0], 0.0));
                 pass.draw(6, 1, 0, 0);
@@ -490,7 +649,11 @@ fn copies_and_blits<B: Shaders>(device: &B::Device, frames: &mut B::Frames) -> b
                 Barrier::texture(small, Access::NONE, Access::COPY_WRITE),
             ]);
             rec.blit_texture(copied, whole, small, halved, Filter::Linear);
-            rec.barrier(&[Barrier::texture(small, Access::COPY_WRITE, Access::COPY_READ)]);
+            rec.barrier(&[Barrier::texture(
+                small,
+                Access::COPY_WRITE,
+                Access::COPY_READ,
+            )]);
             rec.copy_texture_to_buffer(small, halved, to, at);
             rec.barrier(&[Barrier::buffer(to, Access::COPY_WRITE, Access::HOST_READ)]);
         },
@@ -516,14 +679,34 @@ fn compute_fills_storage<B: Shaders>(device: &B::Device, frames: &mut B::Frames)
         return false;
     }
     let storage = device
-        .create_buffer(&BufferDesc::new(1024, BufferUsage::STORAGE | BufferUsage::COPY_SRC))
+        .create_buffer(&BufferDesc::new(
+            1024,
+            BufferUsage::STORAGE | BufferUsage::COPY_SRC,
+        ))
         .expect("a buffer");
-    let layout = [LayoutEntry { binding: 0, kind: BindingKind::Storage }];
+    let layout = [LayoutEntry {
+        binding: 0,
+        kind: BindingKind::Storage,
+    }];
     let set = device
-        .create_bind_set(&layout, &[(0, Resource::Storage { buffer: storage, offset: 0, size: 1024 })])
+        .create_bind_set(
+            &layout,
+            &[(
+                0,
+                Resource::Storage {
+                    buffer: storage,
+                    offset: 0,
+                    size: 1024,
+                },
+            )],
+        )
         .expect("a set");
     let pipeline = device
-        .create_compute_pipeline(&Compute { shader: shader::<B>(Name::FillComp), sets: &[&layout], push: 16 })
+        .create_compute_pipeline(&Compute {
+            shader: shader::<B>(Name::FillComp),
+            sets: &[&layout],
+            push: 16,
+        })
         .expect("a pipeline");
     let mut readback = device
         .create_readback::<u32>(frames, 256, BufferUsage::COPY_DST)
@@ -536,8 +719,20 @@ fn compute_fills_storage<B: Shaders>(device: &B::Device, frames: &mut B::Frames)
             rec.bind_set(0, &set, &[]);
             rec.push(0, &[3u32, 0, 0, 0]);
             rec.dispatch(4, 1, 1);
-            rec.barrier(&[Barrier::buffer(storage, Access::STORAGE_WRITE, Access::COPY_READ)]);
-            rec.copy_buffer(storage, to, &[BufferCopy { src_offset: 0, dst_offset: at, size: 1024 }]);
+            rec.barrier(&[Barrier::buffer(
+                storage,
+                Access::STORAGE_WRITE,
+                Access::COPY_READ,
+            )]);
+            rec.copy_buffer(
+                storage,
+                to,
+                &[BufferCopy {
+                    src_offset: 0,
+                    dst_offset: at,
+                    size: 1024,
+                }],
+            );
             rec.barrier(&[Barrier::buffer(to, Access::COPY_WRITE, Access::HOST_READ)]);
         },
         |frame| readback.read(frame).to_vec(),
@@ -557,7 +752,11 @@ fn mapped_region_of_a_slot<B: Shaders>(device: &B::Device, frames: &mut B::Frame
     let mut region = device
         .create_mapped_for::<u32>(SLOT, 64, BufferUsage::COPY_SRC)
         .expect("a mapped region");
-    assert_eq!(region.offset(SLOT), 0, "a region of one slot starts its buffer");
+    assert_eq!(
+        region.offset(SLOT),
+        0,
+        "a region of one slot starts its buffer"
+    );
     let mut readback = device
         .create_readback_for::<u32>(SLOT, 64, BufferUsage::COPY_DST)
         .expect("a readback region");
@@ -569,7 +768,15 @@ fn mapped_region_of_a_slot<B: Shaders>(device: &B::Device, frames: &mut B::Frame
             for (i, w) in (0u32..).zip(region.write(frame).iter_mut()) {
                 *w = i * 7 + 1;
             }
-            rec.copy_buffer(region.buffer(), to, &[BufferCopy { src_offset: 0, dst_offset: at, size: 256 }]);
+            rec.copy_buffer(
+                region.buffer(),
+                to,
+                &[BufferCopy {
+                    src_offset: 0,
+                    dst_offset: at,
+                    size: 256,
+                }],
+            );
             rec.barrier(&[Barrier::buffer(to, Access::COPY_WRITE, Access::HOST_READ)]);
         },
         |frame| readback.read(frame).to_vec(),
@@ -602,18 +809,40 @@ fn arena_ranges<B: Shaders>(device: &B::Device, frames: &mut B::Frames) -> bool 
         let words = run_frame::<B, _>(
             frames,
             |frame, rec| {
-                staging.prepare(frame, arena.pending_bytes()).expect("staging room");
+                staging
+                    .prepare(frame, arena.pending_bytes())
+                    .expect("staging room");
                 if arena.record(frame, rec, &mut staging) {
-                    rec.barrier(&[Barrier::buffer(buffer, Access::COPY_WRITE, Access::COPY_READ)]);
+                    rec.barrier(&[Barrier::buffer(
+                        buffer,
+                        Access::COPY_WRITE,
+                        Access::COPY_READ,
+                    )]);
                 }
-                rec.copy_buffer(buffer, to, &[BufferCopy { src_offset: 0, dst_offset: at, size: 24 * 4 }]);
+                rec.copy_buffer(
+                    buffer,
+                    to,
+                    &[BufferCopy {
+                        src_offset: 0,
+                        dst_offset: at,
+                        size: 24 * 4,
+                    }],
+                );
                 rec.barrier(&[Barrier::buffer(to, Access::COPY_WRITE, Access::HOST_READ)]);
             },
             |frame| readback.read(frame).to_vec(),
         );
         arena.submitted();
-        assert_eq!(&words[..16], first.as_slice(), "{memory:?}: the first range");
-        assert_eq!(&words[16..], second.as_slice(), "{memory:?}: the second range");
+        assert_eq!(
+            &words[..16],
+            first.as_slice(),
+            "{memory:?}: the first range"
+        );
+        assert_eq!(
+            &words[16..],
+            second.as_slice(),
+            "{memory:?}: the second range"
+        );
         arena.free(a);
         run_frame::<B, _>(frames, |_, _| {}, |_| ());
         let again = arena.alloc(&first).expect("room");
@@ -675,7 +904,11 @@ fn textures_cleared<B: Shaders>(device: &B::Device, frames: &mut B::Frames) -> b
                 .iter()
                 .map(|&(t, _)| Barrier::discard(t, Access::NONE, Access::COPY_WRITE))
                 .collect();
-            first.push(Barrier::discard(depth_texture, Access::NONE, Access::COPY_WRITE));
+            first.push(Barrier::discard(
+                depth_texture,
+                Access::NONE,
+                Access::COPY_WRITE,
+            ));
             first.push(Barrier::texture(drawn, Access::NONE, Access::COLOR_WRITE));
             rec.barrier(&first);
             rec.clear_texture(depth_texture, ClearValue::Depth(0.7));
@@ -686,7 +919,11 @@ fn textures_cleared<B: Shaders>(device: &B::Device, frames: &mut B::Frames) -> b
                 .iter()
                 .map(|&(t, _)| Barrier::texture(t, Access::COPY_WRITE, Access::COPY_READ))
                 .collect();
-            next.push(Barrier::texture(depth_texture, Access::COPY_WRITE, Access::DEPTH_WRITE));
+            next.push(Barrier::texture(
+                depth_texture,
+                Access::COPY_WRITE,
+                Access::DEPTH_WRITE,
+            ));
             rec.barrier(&next);
             {
                 let desc = PassDesc {
@@ -700,7 +937,11 @@ fn textures_cleared<B: Shaders>(device: &B::Device, frames: &mut B::Frames) -> b
                 pass.push(0, &quad([-1.0, 0.0, 1.0, 1.0], [1.0, 0.0, 0.0, 1.0], 0.75));
                 pass.draw(6, 1, 0, 0);
             }
-            rec.barrier(&[Barrier::texture(drawn, Access::COLOR_WRITE, Access::COPY_READ)]);
+            rec.barrier(&[Barrier::texture(
+                drawn,
+                Access::COLOR_WRITE,
+                Access::COPY_READ,
+            )]);
             let bytes = u64::from(SIZE * SIZE * 4);
             rec.copy_texture_to_buffer(drawn, whole, to, at);
             for (i, &(texture, _)) in (1u64..).zip(&cleared) {
@@ -712,12 +953,24 @@ fn textures_cleared<B: Shaders>(device: &B::Device, frames: &mut B::Frames) -> b
     );
     for y in 0..SIZE {
         let want = if y < SIZE / 2 { GREEN } else { BLACK };
-        assert!(row(&read, y).iter().all(|&t| t == want), "row {y}: {:?}", row(&read, y));
+        assert!(
+            row(&read, y).iter().all(|&t| t == want),
+            "row {y}: {:?}",
+            row(&read, y)
+        );
     }
     let part = |i: usize| &read[i * TEXELS..(i + 1) * TEXELS];
     assert!(part(1).iter().all(|&t| t == RED), "colour: {:?}", part(1));
-    assert!(part(2).iter().all(|&t| u32::from_le_bytes(t) == 7), "unsigned: {:?}", part(2));
-    assert!(part(3).iter().all(|&t| i32::from_le_bytes(t) == -5), "signed: {:?}", part(3));
+    assert!(
+        part(2).iter().all(|&t| u32::from_le_bytes(t) == 7),
+        "unsigned: {:?}",
+        part(2)
+    );
+    assert!(
+        part(3).iter().all(|&t| i32::from_le_bytes(t) == -5),
+        "signed: {:?}",
+        part(3)
+    );
     device.retire_pipeline(pipeline);
     device.retire_target(target);
     device.retire_texture(drawn);
@@ -733,7 +986,12 @@ fn bytes<T: Pod>(data: &[T]) -> Vec<u8> {
 }
 
 /// Runs every case, counting what ran and failed.
-pub fn run_cases<B: Shaders>(device: &B::Device, frames: &mut B::Frames, ran: &mut u32, failed: &mut u32) {
+pub fn run_cases<B: Shaders>(
+    device: &B::Device,
+    frames: &mut B::Frames,
+    ran: &mut u32,
+    failed: &mut u32,
+) {
     for (name, case) in cases::<B>() {
         match catch_unwind(AssertUnwindSafe(|| case(device, frames))) {
             Ok(true) => {

@@ -66,7 +66,10 @@ impl Recording<'_> {
         device.check(dst.id, "buffer");
         dst.require(BufferUsage::COPY_DST, "fill");
         dst.check_range(offset, size, "fill");
-        assert!(offset.is_multiple_of(4) && size.is_multiple_of(4), "fills go in whole u32s");
+        assert!(
+            offset.is_multiple_of(4) && size.is_multiple_of(4),
+            "fills go in whole u32s"
+        );
         if let Some(clear) = device.extra().clear_buffer_sub_data {
             let gl = device.gl();
             // SAFETY: a live buffer, in range; the value outlives the call.
@@ -94,14 +97,27 @@ impl Recording<'_> {
     /// # Panics
     ///
     /// For stale handles, missing copy usages, or ranges outside either.
-    pub fn copy_buffer_to_texture(&mut self, src: Buffer, offset: u64, dst: Texture, region: Region) {
+    pub fn copy_buffer_to_texture(
+        &mut self,
+        src: Buffer,
+        offset: u64,
+        dst: Texture,
+        region: Region,
+    ) {
         let device = self.0.device;
         device.check(src.id, "buffer");
         device.check(dst.id, "texture");
         src.require(BufferUsage::COPY_SRC, "copy from");
-        assert!(dst.usage.contains(TextureUsage::COPY_DST), "copy to a texture without COPY_DST");
+        assert!(
+            dst.usage.contains(TextureUsage::COPY_DST),
+            "copy to a texture without COPY_DST"
+        );
         texture::check_region(dst, region);
-        src.check_range(offset, texture::texel_bytes(dst.format, region.extent), "copy from");
+        src.check_range(
+            offset,
+            texture::texel_bytes(dst.format, region.extent),
+            "copy from",
+        );
         let gl = device.gl();
         let at = u32::try_from(offset).expect("offsets fit u32");
         // SAFETY: live objects, the ranges checked.
@@ -119,16 +135,29 @@ impl Recording<'_> {
     /// When a handle is stale or lacks its copy usage, the region lies
     /// outside the texture, the bytes run past the buffer, or `src` is a
     /// depth texture.
-    pub fn copy_texture_to_buffer(&mut self, src: Texture, region: Region, dst: Buffer, offset: u64) {
+    pub fn copy_texture_to_buffer(
+        &mut self,
+        src: Texture,
+        region: Region,
+        dst: Buffer,
+        offset: u64,
+    ) {
         let device = self.0.device;
         device.check(src.id, "texture");
         device.check(dst.id, "buffer");
-        assert!(src.usage.contains(TextureUsage::COPY_SRC), "copy from a texture without COPY_SRC");
+        assert!(
+            src.usage.contains(TextureUsage::COPY_SRC),
+            "copy from a texture without COPY_SRC"
+        );
         dst.require(BufferUsage::COPY_DST, "copy to");
         assert!(!src.format.is_depth(), "depth textures aren't read back");
         assert!(region.extent.depth == 1, "one layer at a time");
         texture::check_region(src, region);
-        dst.check_range(offset, texture::texel_bytes(src.format, region.extent), "copy to");
+        dst.check_range(
+            offset,
+            texture::texel_bytes(src.format, region.extent),
+            "copy to",
+        );
         let gl = device.gl();
         let at = u32::try_from(offset).expect("offsets fit u32");
         // SAFETY: live objects, the ranges checked; the pack buffer is
@@ -147,8 +176,17 @@ impl Recording<'_> {
     ///
     /// As [`blit_texture`](Self::blit_texture), and for regions of
     /// different extents.
-    pub fn copy_texture(&mut self, src: Texture, src_region: Region, dst: Texture, dst_region: Region) {
-        assert_eq!(src_region.extent, dst_region.extent, "a copy keeps its extent");
+    pub fn copy_texture(
+        &mut self,
+        src: Texture,
+        src_region: Region,
+        dst: Texture,
+        dst_region: Region,
+    ) {
+        assert_eq!(
+            src_region.extent, dst_region.extent,
+            "a copy keeps its extent"
+        );
         self.blit(src, src_region, dst, dst_region, glow::NEAREST);
     }
 
@@ -160,20 +198,44 @@ impl Recording<'_> {
     /// When a texture is stale or lacks its copy usage, a region lies
     /// outside its texture, one is depth and the other isn't, or depth is
     /// filtered linearly.
-    pub fn blit_texture(&mut self, src: Texture, src_region: Region, dst: Texture, dst_region: Region, filter: Filter) {
+    pub fn blit_texture(
+        &mut self,
+        src: Texture,
+        src_region: Region,
+        dst: Texture,
+        dst_region: Region,
+        filter: Filter,
+    ) {
         self.blit(src, src_region, dst, dst_region, convert::filter(filter));
     }
 
-    fn blit(&mut self, src: Texture, src_region: Region, dst: Texture, dst_region: Region, filter: u32) {
+    fn blit(
+        &mut self,
+        src: Texture,
+        src_region: Region,
+        dst: Texture,
+        dst_region: Region,
+        filter: u32,
+    ) {
         let device = self.0.device;
         device.check(src.id, "texture");
         device.check(dst.id, "texture");
-        assert!(src.usage.contains(TextureUsage::COPY_SRC), "copy from a texture without COPY_SRC");
-        assert!(dst.usage.contains(TextureUsage::COPY_DST), "copy to a texture without COPY_DST");
+        assert!(
+            src.usage.contains(TextureUsage::COPY_SRC),
+            "copy from a texture without COPY_SRC"
+        );
+        assert!(
+            dst.usage.contains(TextureUsage::COPY_DST),
+            "copy to a texture without COPY_DST"
+        );
         texture::check_region(src, src_region);
         texture::check_region(dst, dst_region);
         let depth = src.format.is_depth();
-        assert_eq!(depth, dst.format.is_depth(), "a copy between depth and colour");
+        assert_eq!(
+            depth,
+            dst.format.is_depth(),
+            "a copy between depth and colour"
+        );
         assert!(!depth || filter == glow::NEAREST, "depth filtered linearly");
         let (mask, point) = match src.format.class() {
             Class::DepthStencil => (
@@ -181,7 +243,9 @@ impl Recording<'_> {
                 glow::DEPTH_STENCIL_ATTACHMENT,
             ),
             Class::Depth => (glow::DEPTH_BUFFER_BIT, glow::DEPTH_ATTACHMENT),
-            Class::Float | Class::Uint | Class::Sint => (glow::COLOR_BUFFER_BIT, glow::COLOR_ATTACHMENT0),
+            Class::Float | Class::Uint | Class::Sint => {
+                (glow::COLOR_BUFFER_BIT, glow::COLOR_ATTACHMENT0)
+            }
         };
         let gl = device.gl();
         let desktop = device.plan().offer.info.version.api == numerobis::gl::Api::Gl;
@@ -219,7 +283,6 @@ impl Recording<'_> {
         }
     }
 
-
     /// Every mip and layer (or slice) of `texture` set to `value`, through
     /// a framebuffer of its own.
     ///
@@ -230,7 +293,10 @@ impl Recording<'_> {
     pub fn clear_texture(&mut self, texture: Texture, value: ClearValue) {
         let device = self.0.device;
         device.check(texture.id, "texture");
-        assert!(texture.usage.contains(TextureUsage::COPY_DST), "a clear of a texture without COPY_DST");
+        assert!(
+            texture.usage.contains(TextureUsage::COPY_DST),
+            "a clear of a texture without COPY_DST"
+        );
         let class = texture.format.class();
         assert_eq!(
             matches!(value, ClearValue::Depth(_)),
@@ -347,10 +413,22 @@ unsafe fn attach(gl: &glow::Context, target: u32, point: u32, texture: Texture, 
                 mip,
             ),
             Dimension::D2Array => {
-                gl.framebuffer_texture_layer(target, point, Some(texture.raw), mip, int32(region.layer));
+                gl.framebuffer_texture_layer(
+                    target,
+                    point,
+                    Some(texture.raw),
+                    mip,
+                    int32(region.layer),
+                );
             }
             Dimension::D3 => {
-                gl.framebuffer_texture_layer(target, point, Some(texture.raw), mip, int32(region.z));
+                gl.framebuffer_texture_layer(
+                    target,
+                    point,
+                    Some(texture.raw),
+                    mip,
+                    int32(region.z),
+                );
             }
         }
     }

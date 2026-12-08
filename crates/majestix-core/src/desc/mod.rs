@@ -28,7 +28,7 @@ pub use resource::{
 };
 pub use shader::Constant;
 pub use state::{
-    AddressMode, Blend, BlendComponent, BlendOp, ColorMask, ColorTarget, Compare, Cull,
-    DepthBias, DepthTest, Factor, Filter, FrontFace, IndexType, Rate, SamplerDesc, Topology,
-    VertexAttribute, VertexBinding,
+    AddressMode, Blend, BlendComponent, BlendOp, ColorMask, ColorTarget, Compare, Cull, DepthBias,
+    DepthTest, Factor, Filter, FrontFace, IndexType, Rate, SamplerDesc, Topology, VertexAttribute,
+    VertexBinding,
 };

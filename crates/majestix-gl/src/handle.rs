@@ -71,7 +71,10 @@ impl Buffer {
 
     /// Panics unless made with `usage`; `what` is the command.
     pub(crate) fn require(&self, usage: BufferUsage, what: &str) {
-        assert!(self.usage.contains(usage), "{what} a buffer without {usage:?}");
+        assert!(
+            self.usage.contains(usage),
+            "{what} a buffer without {usage:?}"
+        );
     }
 
     /// Panics unless `offset..offset + size` lies in the buffer.

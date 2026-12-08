@@ -5,7 +5,9 @@
 use numerobis::elem::{Pod, as_bytes};
 
 use super::{Backend, Barrier, Result};
-use crate::desc::{Access, BufferCopy, ClearValue, Filter, IndexType, PassDesc, Rect, Region, Viewport};
+use crate::desc::{
+    Access, BufferCopy, ClearValue, Filter, IndexType, PassDesc, Rect, Region, Viewport,
+};
 
 /// What is recorded inside and outside passes alike.
 pub trait Commands<B: Backend> {
@@ -58,11 +60,22 @@ pub trait Recording<'a, B: Backend>: Commands<B> + Sized {
 
     /// Tightly packed texels from `src` at `offset` into `region` of `dst`,
     /// which is in [`Access::COPY_WRITE`].
-    fn copy_buffer_to_texture(&mut self, src: B::Buffer, offset: u64, dst: B::Texture, region: Region);
+    fn copy_buffer_to_texture(
+        &mut self,
+        src: B::Buffer,
+        offset: u64,
+        dst: B::Texture,
+        region: Region,
+    );
 
     /// [`copy_buffer_to_texture`](Self::copy_buffer_to_texture) for each
     /// `(offset, region)`, in one command where the backend can.
-    fn copy_buffer_to_texture_regions(&mut self, src: B::Buffer, dst: B::Texture, regions: &[(u64, Region)]) {
+    fn copy_buffer_to_texture_regions(
+        &mut self,
+        src: B::Buffer,
+        dst: B::Texture,
+        regions: &[(u64, Region)],
+    ) {
         for &(offset, region) in regions {
             self.copy_buffer_to_texture(src, offset, dst, region);
         }
@@ -70,12 +83,24 @@ pub trait Recording<'a, B: Backend>: Commands<B> + Sized {
 
     /// `region` of `src`, which is in [`Access::COPY_READ`], into `dst`
     /// at `offset`, tightly packed.
-    fn copy_texture_to_buffer(&mut self, src: B::Texture, region: Region, dst: B::Buffer, offset: u64);
+    fn copy_texture_to_buffer(
+        &mut self,
+        src: B::Texture,
+        region: Region,
+        dst: B::Buffer,
+        offset: u64,
+    );
 
     /// `src_region` of `src` (in [`Access::COPY_READ`]) into `dst_region`
     /// of `dst` (in [`Access::COPY_WRITE`]), texel for texel: same extent,
     /// formats of the same size and aspect.
-    fn copy_texture(&mut self, src: B::Texture, src_region: Region, dst: B::Texture, dst_region: Region);
+    fn copy_texture(
+        &mut self,
+        src: B::Texture,
+        src_region: Region,
+        dst: B::Texture,
+        dst_region: Region,
+    );
 
     /// `src_region` of `src` scaled into `dst_region` of `dst`, filtered
     /// by `filter` (colour only for [`Filter::Linear`]); layouts as for

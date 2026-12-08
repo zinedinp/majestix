@@ -247,14 +247,19 @@ impl Instance {
     ///
     /// [`Error::NoLoader`] without a Vulkan loader; else what
     /// `vkCreateInstance` or the messenger returns.
-    #[expect(clippy::too_many_lines, reason = "the layers, extensions and settings of one call")]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the layers, extensions and settings of one call"
+    )]
     pub fn new(mut desc: InstanceDesc<'_>) -> Result<Self> {
         // SAFETY: loading the system's Vulkan loader.
         let entry = unsafe { ash::Entry::load() }.map_err(|_| Error::NoLoader)?;
         // SAFETY: plain queries of the loaded loader.
         let (loader, layers, available) = unsafe {
             (
-                entry.try_enumerate_instance_version()?.and_then(ApiVersion::from_raw),
+                entry
+                    .try_enumerate_instance_version()?
+                    .and_then(ApiVersion::from_raw),
                 entry.enumerate_instance_layer_properties()?,
                 entry.enumerate_instance_extension_properties(None)?,
             )
@@ -267,7 +272,9 @@ impl Instance {
         let crash_dir = desc
             .crash_dump
             .filter(|_| has_layer(CRASH_LAYER))
-            .and_then(|(dir, ms)| Some((CString::new(dir.to_string_lossy().into_owned()).ok()?, ms)));
+            .and_then(|(dir, ms)| {
+                Some((CString::new(dir.to_string_lossy().into_owned()).ok()?, ms))
+            });
         let crash = crash_dir.as_ref().map(|&(_, ms)| ms);
         let layer_settings = |layer: &CStr| {
             // SAFETY: the layer was listed above.
@@ -297,8 +304,8 @@ impl Instance {
         if settings {
             extensions.push(LAYER_SETTINGS);
         }
-        let color_spaces = desc.color_spaces
-            && offers(numerobis::vulkan::color_space::SWAPCHAIN_COLORSPACE);
+        let color_spaces =
+            desc.color_spaces && offers(numerobis::vulkan::color_space::SWAPCHAIN_COLORSPACE);
         if color_spaces {
             // AMD FreeSync 2 (`VK_AMD_display_native_hdr`) needs both.
             for name in [
@@ -323,7 +330,8 @@ impl Instance {
         // The layer settings point into these until the instance is made.
         let on: [u8; 4] = 1u32.to_ne_bytes();
         let watchdog: [u8; 8] = crash.unwrap_or(0).to_ne_bytes();
-        let output: [*const c_char; 1] = [crash_dir.as_ref().map_or(c"".as_ptr(), |(d, _)| d.as_ptr())];
+        let output: [*const c_char; 1] =
+            [crash_dir.as_ref().map_or(c"".as_ptr(), |(d, _)| d.as_ptr())];
         let on_crash: [*const c_char; 1] = [c"on_crash".as_ptr()];
         let one = |layer: &'static CStr, name: &'static CStr, ty, values: *const c_void| {
             let mut setting = vk::LayerSettingEXT::default()
@@ -336,14 +344,39 @@ impl Instance {
         };
         let mut list = Vec::new();
         if settings && validated && desc.sync_validation {
-            list.push(one(VALIDATION_LAYER, c"validate_sync", vk::LayerSettingTypeEXT::BOOL32, on.as_ptr().cast()));
+            list.push(one(
+                VALIDATION_LAYER,
+                c"validate_sync",
+                vk::LayerSettingTypeEXT::BOOL32,
+                on.as_ptr().cast(),
+            ));
         }
         if settings && crash.is_some() {
             list.extend([
-                one(CRASH_LAYER, c"output_path", vk::LayerSettingTypeEXT::STRING, output.as_ptr().cast()),
-                one(CRASH_LAYER, c"watchdog_timeout_ms", vk::LayerSettingTypeEXT::UINT64, watchdog.as_ptr().cast()),
-                one(CRASH_LAYER, c"instrument_all_commands", vk::LayerSettingTypeEXT::BOOL32, on.as_ptr().cast()),
-                one(CRASH_LAYER, c"dump_shaders", vk::LayerSettingTypeEXT::STRING, on_crash.as_ptr().cast()),
+                one(
+                    CRASH_LAYER,
+                    c"output_path",
+                    vk::LayerSettingTypeEXT::STRING,
+                    output.as_ptr().cast(),
+                ),
+                one(
+                    CRASH_LAYER,
+                    c"watchdog_timeout_ms",
+                    vk::LayerSettingTypeEXT::UINT64,
+                    watchdog.as_ptr().cast(),
+                ),
+                one(
+                    CRASH_LAYER,
+                    c"instrument_all_commands",
+                    vk::LayerSettingTypeEXT::BOOL32,
+                    on.as_ptr().cast(),
+                ),
+                one(
+                    CRASH_LAYER,
+                    c"dump_shaders",
+                    vk::LayerSettingTypeEXT::STRING,
+                    on_crash.as_ptr().cast(),
+                ),
             ]);
         }
         let api = plan.api;
@@ -400,7 +433,9 @@ impl Instance {
             core.messenger = Some((fns, messenger));
             core.on_message = Some(callback);
         }
-        Ok(Self { core: Arc::new(core) })
+        Ok(Self {
+            core: Arc::new(core),
+        })
     }
 
     /// The version it was made with: what each device works at, capped by
@@ -462,10 +497,15 @@ impl Instance {
     ///
     /// `display` and `window` are live and outlive the surface (and every
     /// device presenting to it).
-    pub unsafe fn surface(&self, display: RawDisplayHandle, window: RawWindowHandle) -> Result<Surface> {
+    pub unsafe fn surface(
+        &self,
+        display: RawDisplayHandle,
+        window: RawWindowHandle,
+    ) -> Result<Surface> {
         let core = &self.core;
         // SAFETY: the caller's promise; the instance is live.
-        let raw = unsafe { ash_window::create_surface(&core.entry, &core.raw, display, window, None) }?;
+        let raw =
+            unsafe { ash_window::create_surface(&core.entry, &core.raw, display, window, None) }?;
         Ok(Surface {
             core: Arc::new(SurfaceCore {
                 instance: Arc::clone(core),
@@ -481,7 +521,12 @@ impl Instance {
     /// # Errors
     ///
     /// When the devices can't be listed.
-    pub fn gpus(&self, wanted: &[Capability], quirks: &[Quirk], surface: Option<&Surface>) -> Result<Vec<Gpu>> {
+    pub fn gpus(
+        &self,
+        wanted: &[Capability],
+        quirks: &[Quirk],
+        surface: Option<&Surface>,
+    ) -> Result<Vec<Gpu>> {
         let core = &*self.core;
         // SAFETY: a live instance.
         let physicals = unsafe { core.raw.enumerate_physical_devices() }?;
@@ -492,7 +537,10 @@ impl Instance {
                 // SAFETY: the instance's own device.
                 let properties = unsafe { core.raw.get_physical_device_properties(physical) };
                 // SAFETY: the instance's own device.
-                let families = unsafe { core.raw.get_physical_device_queue_family_properties(physical) };
+                let families = unsafe {
+                    core.raw
+                        .get_physical_device_queue_family_properties(physical)
+                };
                 // Asked about a surface only: without one the instance has
                 // no `VK_KHR_surface`, which the swapchain extension needs.
                 // SAFETY: as above.
@@ -502,7 +550,9 @@ impl Instance {
                         .iter()
                         .any(|e| fixed(&e.extension_name) == ash::khr::swapchain::NAME);
                 let family = (0u32..).zip(&families).find_map(|(index, f)| {
-                    let draws = f.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE);
+                    let draws = f
+                        .queue_flags
+                        .contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE);
                     let presents = surface.is_none_or(|s| {
                         // SAFETY: the instance's own device and surface.
                         unsafe {
@@ -536,20 +586,33 @@ impl Instance {
         // SAFETY: the instance's own device; plain queries into structs
         // the probe owns, of the C layout its query names.
         unsafe {
-            let offered = core.raw.enumerate_device_extension_properties(physical).unwrap_or_default();
+            let offered = core
+                .raw
+                .enumerate_device_extension_properties(physical)
+                .unwrap_or_default();
             let properties = core.raw.get_physical_device_properties(physical);
-            let device_api = ApiVersion::from_raw(properties.api_version).unwrap_or(ApiVersion::V1_0);
-            let mut offer = Offer::new(core.api, device_api, offered.iter().map(|e| fixed(&e.extension_name)))
-                .with_instance(core.extensions.iter().copied());
+            let device_api =
+                ApiVersion::from_raw(properties.api_version).unwrap_or(ApiVersion::V1_0);
+            let mut offer = Offer::new(
+                core.api,
+                device_api,
+                offered.iter().map(|e| fixed(&e.extension_name)),
+            )
+            .with_instance(core.extensions.iter().copied());
             let at_1_0 = offer.api() < ApiVersion::V1_1;
-            if at_1_0 && let Some(info) = DeviceInfo::from_properties(std::ptr::from_ref(&properties).cast()) {
+            if at_1_0
+                && let Some(info) =
+                    DeviceInfo::from_properties(std::ptr::from_ref(&properties).cast())
+            {
                 offer = offer.with_device(info);
             }
             let mut probe = Probe::new(offer, wanted).with_quirks(quirks);
             if at_1_0 {
                 *probe.core_features().cast::<vk::PhysicalDeviceFeatures>() =
                     core.raw.get_physical_device_features(physical);
-                *probe.memory_properties().cast::<vk::PhysicalDeviceMemoryProperties>() =
+                *probe
+                    .memory_properties()
+                    .cast::<vk::PhysicalDeviceMemoryProperties>() =
                     core.raw.get_physical_device_memory_properties(physical);
             } else {
                 core.raw.get_physical_device_features2(
@@ -562,7 +625,9 @@ impl Instance {
                 );
                 core.raw.get_physical_device_memory_properties2(
                     physical,
-                    &mut *probe.memory_properties2().cast::<vk::PhysicalDeviceMemoryProperties2>(),
+                    &mut *probe
+                        .memory_properties2()
+                        .cast::<vk::PhysicalDeviceMemoryProperties2>(),
                 );
             }
             probe.plan()
@@ -580,11 +645,13 @@ impl Instance {
     pub fn create_device(&self, gpu: &Gpu, queues: &[(u32, u32)]) -> Result<Device> {
         let core = &*self.core;
         let mut extensions: Vec<&CStr> = gpu.plan.extensions().to_vec();
-        if gpu.swapchain && gpu.family.is_some() && !extensions.contains(&ash::khr::swapchain::NAME) {
+        if gpu.swapchain && gpu.family.is_some() && !extensions.contains(&ash::khr::swapchain::NAME)
+        {
             extensions.push(ash::khr::swapchain::NAME);
         }
         let extension_ptrs = names(&extensions);
-        let priorities: Vec<Vec<f32>> = queues.iter().map(|&(_, n)| vec![1.0; n as usize]).collect();
+        let priorities: Vec<Vec<f32>> =
+            queues.iter().map(|&(_, n)| vec![1.0; n as usize]).collect();
         let queue_infos: Vec<_> = queues
             .iter()
             .zip(&priorities)
@@ -608,7 +675,8 @@ impl Instance {
         let raw = unsafe { core.raw.create_device(gpu.physical, &info, None) }?;
         // SAFETY: made just now from this plan on this device, with these
         // queues; the device keeps the instance alive.
-        let device = unsafe { Device::adopt(&core.raw, gpu.physical, raw, gpu.plan.clone(), queues) }?;
+        let device =
+            unsafe { Device::adopt(&core.raw, gpu.physical, raw, gpu.plan.clone(), queues) }?;
         device.keep(self.core.clone());
         if core.labels {
             // SAFETY: the instance was made with `VK_EXT_debug_utils` on.

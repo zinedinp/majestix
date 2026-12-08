@@ -794,7 +794,11 @@ fn specialization_constants() {
         let layout = device.create_pipeline_layout(&[set_layout], &[]).unwrap();
         let constants = [(3, 40)];
         let pipeline = device
-            .create_compute_pipeline(layout, Shader::main(module).with_constants(&constants), None)
+            .create_compute_pipeline(
+                layout,
+                Shader::main(module).with_constants(&constants),
+                None,
+            )
             .unwrap();
         let mut frames = Frames::new(device, queue, 2).unwrap();
         let out = Mapped::<u32>::new(

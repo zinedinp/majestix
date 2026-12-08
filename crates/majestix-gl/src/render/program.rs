@@ -33,7 +33,6 @@ pub use majestix_core::translate::{PUSH_BLOCK, binding_name};
 /// start after it.
 pub(crate) const PUSH_SLOT: u32 = 0;
 
-
 /// What linking left: the program, where each binding landed, and the
 /// uniform it sets for base instances.
 #[derive(Debug)]
@@ -55,7 +54,9 @@ impl Program {
 
     /// The slot of `set`, `binding`.
     pub(crate) fn slot(&self, set: u32, binding: u32) -> Option<&FlatSlot> {
-        self.slots.iter().find(|s| s.set == set && s.binding == binding)
+        self.slots
+            .iter()
+            .find(|s| s.set == set && s.binding == binding)
     }
 }
 
@@ -80,7 +81,10 @@ pub(crate) struct Stage<'a> {
 pub(crate) fn without_draw_parameters(source: Cow<'_, str>) -> Cow<'_, str> {
     const BRANCH: &str = "#ifdef GL_ARB_shader_draw_parameters";
     if source.contains(BRANCH) {
-        Cow::Owned(source.replace(BRANCH, "#if 0 // GL_ARB_shader_draw_parameters: base instance emulated"))
+        Cow::Owned(source.replace(
+            BRANCH,
+            "#if 0 // GL_ARB_shader_draw_parameters: base instance emulated",
+        ))
     } else {
         source
     }
@@ -107,7 +111,11 @@ pub(crate) fn specialize<'a>(source: &'a str, constants: &[(u32, Constant)]) -> 
         0
     };
     let (head, tail) = source.split_at(at);
-    let newline = if head.is_empty() || head.ends_with('\n') { "" } else { "\n" };
+    let newline = if head.is_empty() || head.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
     Cow::Owned(format!("{head}{newline}{defines}{tail}"))
 }
 
@@ -178,21 +186,27 @@ unsafe fn compile(gl: &glow::Context, stage: &Stage<'_>) -> Result<glow::NativeS
 
 /// Points every named block and sampler at its flat slot. Names the
 /// linker dropped (unused) are skipped.
-unsafe fn bind(gl: &glow::Context, program: NativeProgram, slots: &[FlatSlot], aliases: &[Alias<'_>]) {
+unsafe fn bind(
+    gl: &glow::Context,
+    program: NativeProgram,
+    slots: &[FlatSlot],
+    aliases: &[Alias<'_>],
+) {
     // SAFETY: a linked program, current for the sampler uniforms.
     unsafe {
         if let Some(index) = gl.get_uniform_block_index(program, PUSH_BLOCK) {
             gl.uniform_block_binding(program, index, PUSH_SLOT);
         }
         gl.use_program(Some(program));
-        let named = slots.iter().map(|s| (*s, binding_name(s.set, s.binding))).chain(
-            aliases.iter().filter_map(|a| {
+        let named = slots
+            .iter()
+            .map(|s| (*s, binding_name(s.set, s.binding)))
+            .chain(aliases.iter().filter_map(|a| {
                 slots
                     .iter()
                     .find(|s| s.set == a.set && s.binding == a.binding)
                     .map(|s| (*s, a.name.to_owned()))
-            }),
-        );
+            }));
         for (slot, name) in named {
             let unit = Program::unit(&slot);
             match slot.kind.slot_class() {
@@ -226,8 +240,14 @@ mod tests {
     fn names_and_units_follow_the_convention() {
         assert_eq!(binding_name(1, 2), "_s1_b2");
         let set = [
-            LayoutEntry { binding: 0, kind: BindingKind::Uniform },
-            LayoutEntry { binding: 1, kind: BindingKind::SampledTexture },
+            LayoutEntry {
+                binding: 0,
+                kind: BindingKind::Uniform,
+            },
+            LayoutEntry {
+                binding: 1,
+                kind: BindingKind::SampledTexture,
+            },
         ];
         let slots = flatten(&[&set]);
         let units: Vec<u32> = slots.iter().map(Program::unit).collect();

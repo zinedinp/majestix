@@ -67,7 +67,10 @@ impl Ranges {
     /// When the range lies past the arena.
     pub fn retire(&mut self, epoch: u64, range: Range) {
         assert!(
-            range.offset.checked_add(range.len).is_some_and(|end| end <= self.capacity),
+            range
+                .offset
+                .checked_add(range.len)
+                .is_some_and(|end| end <= self.capacity),
             "range {range:?} past an arena of {}",
             self.capacity
         );
@@ -160,7 +163,10 @@ impl Pending {
     /// Staging bytes the copies take, each starting at a 4-byte boundary.
     #[must_use]
     pub fn staging_bytes(&self) -> usize {
-        self.copies.iter().map(|c| c.size.next_multiple_of(COPY_ALIGN)).sum()
+        self.copies
+            .iter()
+            .map(|c| c.size.next_multiple_of(COPY_ALIGN))
+            .sum()
     }
 
     /// The alignment each copy's source needs in staging.

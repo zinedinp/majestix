@@ -1,21 +1,24 @@
 //! Windows: DXGI's output description, `DisplayConfig`'s advanced colour
 //! state and SDR white level, and the monitor's EDID from the registry.
 
+use super::{AdvancedColor, DisplayInfo, MonitorId, OsColor, Output};
 use keinbonus::hdr::formats::edid::Edid;
 use numerobis::directx::modern::color::OutputDesc1;
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_OUTPUT_DESC1, IDXGIFactory1, IDXGIOutput6};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, DXGI_OUTPUT_DESC1, IDXGIFactory1, IDXGIOutput6,
+};
 use windows::core::Interface as _;
 use windows_sys::Win32::Devices::Display::{
-    DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
-    DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
-    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_DEVICE_INFO_TYPE, DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO,
-    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL,
-    DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, DisplayConfigGetDeviceInfo,
-    GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
+    DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
+    DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+    DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    DISPLAYCONFIG_DEVICE_INFO_TYPE, DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_MODE_INFO,
+    DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
+    DISPLAYCONFIG_TARGET_DEVICE_NAME, DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes,
+    QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
 };
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LUID};
 use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_BINARY, RegGetValueW};
-use super::{AdvancedColor, DisplayInfo, MonitorId, OsColor, Output};
 
 pub(super) fn query(monitor: &MonitorId, info: &mut DisplayInfo) {
     let desc = monitor.hmonitor.and_then(dxgi_output);
@@ -34,7 +37,11 @@ pub(super) fn query(monitor: &MonitorId, info: &mut DisplayInfo) {
     };
     info.os = Some(target.os);
     info.name = target.name;
-    info.edid = target.path.as_deref().and_then(edid).and_then(|bytes| Edid::parse(&bytes));
+    info.edid = target
+        .path
+        .as_deref()
+        .and_then(edid)
+        .and_then(|bytes| Edid::parse(&bytes));
 }
 
 /// The DXGI output showing `hmonitor`.
@@ -88,7 +95,13 @@ struct Target {
 fn display_config(gdi: &str) -> Option<Target> {
     let (mut paths_len, mut modes_len) = (0u32, 0u32);
     // SAFETY: two out-parameters of this frame.
-    let sized = unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &raw mut paths_len, &raw mut modes_len) };
+    let sized = unsafe {
+        GetDisplayConfigBufferSizes(
+            QDC_ONLY_ACTIVE_PATHS,
+            &raw mut paths_len,
+            &raw mut modes_len,
+        )
+    };
     if sized != ERROR_SUCCESS {
         return None;
     }
@@ -112,14 +125,22 @@ fn display_config(gdi: &str) -> Option<Target> {
     for path in &paths {
         let (s, t) = (&path.sourceInfo, &path.targetInfo);
         let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
-            header: header::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>(DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, s.adapterId, s.id),
+            header: header::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>(
+                DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                s.adapterId,
+                s.id,
+            ),
             ..Default::default()
         };
         if !device_info(&mut source.header) || wide(&source.viewGdiDeviceName) != gdi {
             continue;
         }
         let mut name = DISPLAYCONFIG_TARGET_DEVICE_NAME {
-            header: header::<DISPLAYCONFIG_TARGET_DEVICE_NAME>(DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, t.adapterId, t.id),
+            header: header::<DISPLAYCONFIG_TARGET_DEVICE_NAME>(
+                DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+                t.adapterId,
+                t.id,
+            ),
             ..Default::default()
         };
         let named = device_info(&mut name.header);
@@ -138,7 +159,11 @@ fn display_config(gdi: &str) -> Option<Target> {
             os.bits_per_channel = color.bitsPerColorChannel;
         }
         let mut white = DISPLAYCONFIG_SDR_WHITE_LEVEL {
-            header: header::<DISPLAYCONFIG_SDR_WHITE_LEVEL>(DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, t.adapterId, t.id),
+            header: header::<DISPLAYCONFIG_SDR_WHITE_LEVEL>(
+                DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
+                t.adapterId,
+                t.id,
+            ),
             ..Default::default()
         };
         if device_info(&mut white.header) {
@@ -147,15 +172,23 @@ fn display_config(gdi: &str) -> Option<Target> {
         }
         return Some(Target {
             os,
-            name: named.then(|| wide(&name.monitorFriendlyDeviceName)).filter(|n| !n.is_empty()),
-            path: named.then(|| wide(&name.monitorDevicePath)).filter(|p| !p.is_empty()),
+            name: named
+                .then(|| wide(&name.monitorFriendlyDeviceName))
+                .filter(|n| !n.is_empty()),
+            path: named
+                .then(|| wide(&name.monitorDevicePath))
+                .filter(|p| !p.is_empty()),
         });
     }
     None
 }
 
 /// A request header for a `T` packet.
-fn header<T>(kind: DISPLAYCONFIG_DEVICE_INFO_TYPE, adapter: LUID, id: u32) -> DISPLAYCONFIG_DEVICE_INFO_HEADER {
+fn header<T>(
+    kind: DISPLAYCONFIG_DEVICE_INFO_TYPE,
+    adapter: LUID,
+    id: u32,
+) -> DISPLAYCONFIG_DEVICE_INFO_HEADER {
     DISPLAYCONFIG_DEVICE_INFO_HEADER {
         r#type: kind,
         size: u32::try_from(size_of::<T>()).unwrap_or(0),
@@ -182,10 +215,11 @@ fn wide(chars: &[u16]) -> String {
 fn edid(path: &str) -> Option<Vec<u8>> {
     let mut parts = path.strip_prefix(r"\\?\")?.split('#');
     let (class, hardware, instance) = (parts.next()?, parts.next()?, parts.next()?);
-    let key: Vec<u16> = format!(r"SYSTEM\CurrentControlSet\Enum\{class}\{hardware}\{instance}\Device Parameters")
-        .encode_utf16()
-        .chain([0])
-        .collect();
+    let key: Vec<u16> =
+        format!(r"SYSTEM\CurrentControlSet\Enum\{class}\{hardware}\{instance}\Device Parameters")
+            .encode_utf16()
+            .chain([0])
+            .collect();
     let value: Vec<u16> = "EDID".encode_utf16().chain([0]).collect();
     let mut len = 0u32;
     // SAFETY: NUL-terminated strings; a size query without a buffer.

@@ -18,18 +18,18 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use ash::vk;
-use majestix_core::backend::{self as b, Backend, Barrier, Features, Slot, View};
 use majestix_core::arena::Range;
+use majestix_core::backend::{self as b, Backend, Barrier, Features, Slot, View};
 use majestix_core::desc::{
-    Access, BufferCopy, BufferDesc, BufferUsage, ClearValue, Extent, Filter, Format, IndexType, LayoutEntry,
-    Memory, PassDesc, Priority, Rect, Region, SamplerDesc, TextureDesc, TextureUsage, Transition,
-    Viewport,
+    Access, BufferCopy, BufferDesc, BufferUsage, ClearValue, Extent, Filter, Format, IndexType,
+    LayoutEntry, Memory, PassDesc, Priority, Rect, Region, SamplerDesc, TextureDesc, TextureUsage,
+    Transition, Viewport,
 };
 use majestix_core::{Id, Small, Spirv};
 use numerobis::elem::Pod;
 use numerobis::vulkan::Capability;
 
-pub use pipeline::STAGES;
+use crate::Barriers;
 use crate::base::handle::{
     Buffer, DescriptorSet, ImageView, Pipeline, PipelineLayout, Sampler, TexelView,
 };
@@ -39,7 +39,7 @@ use crate::error::{Error, Result};
 use crate::memory::{Arena, Mapped, MemoryUse, Staging};
 use crate::present::{Acquired, Presenter};
 use crate::sync::{BufferBarrier, Frame, Frames, ImageBarrier, MemoryBarrier};
-use crate::Barriers;
+pub use pipeline::STAGES;
 
 pub mod convert;
 mod pipeline;
@@ -109,7 +109,10 @@ impl b::Buffer for Buffer {
             (vk::BufferUsageFlags::UNIFORM_BUFFER, BufferUsage::UNIFORM),
             (vk::BufferUsageFlags::STORAGE_BUFFER, BufferUsage::STORAGE),
             (vk::BufferUsageFlags::INDIRECT_BUFFER, BufferUsage::INDIRECT),
-            (vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER, BufferUsage::TEXEL),
+            (
+                vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER,
+                BufferUsage::TEXEL,
+            ),
             (vk::BufferUsageFlags::TRANSFER_SRC, BufferUsage::COPY_SRC),
             (vk::BufferUsageFlags::TRANSFER_DST, BufferUsage::COPY_DST),
         ];
@@ -283,14 +286,24 @@ impl b::Device<Vulkan> for Device {
     }
 
     fn create_texel_view(&self, buffer: Buffer, format: Format) -> Result<TexelView> {
-        Self::create_texel_view(self, buffer, crate::format::from_desc(format), 0, vk::WHOLE_SIZE)
+        Self::create_texel_view(
+            self,
+            buffer,
+            crate::format::from_desc(format),
+            0,
+            vk::WHOLE_SIZE,
+        )
     }
 
     fn create_sampler(&self, desc: &SamplerDesc) -> Result<Sampler> {
         self.create_sampler_desc(desc)
     }
 
-    fn create_target(&self, colors: &[View<Vulkan>], depth: Option<View<Vulkan>>) -> Result<RenderTarget> {
+    fn create_target(
+        &self,
+        colors: &[View<Vulkan>],
+        depth: Option<View<Vulkan>>,
+    ) -> Result<RenderTarget> {
         RenderTarget::new(self, colors, depth)
     }
 
@@ -314,30 +327,74 @@ impl b::Device<Vulkan> for Device {
         self.neutral_compute(desc)
     }
 
-    fn create_mapped<T: Pod>(&self, frames: &Frames, len: usize, usage: BufferUsage) -> Result<Mapped<T>> {
-        Mapped::new(self, frames, len, convert::buffer_usage(usage), MemoryUse::Upload)
+    fn create_mapped<T: Pod>(
+        &self,
+        frames: &Frames,
+        len: usize,
+        usage: BufferUsage,
+    ) -> Result<Mapped<T>> {
+        Mapped::new(
+            self,
+            frames,
+            len,
+            convert::buffer_usage(usage),
+            MemoryUse::Upload,
+        )
     }
 
-    fn create_mapped_for<T: Pod>(&self, slot: Slot, len: usize, usage: BufferUsage) -> Result<Mapped<T>> {
+    fn create_mapped_for<T: Pod>(
+        &self,
+        slot: Slot,
+        len: usize,
+        usage: BufferUsage,
+    ) -> Result<Mapped<T>> {
         let slot = crate::Slot {
             device: self.shared.id,
             index: slot.index,
             count: slot.count,
         };
-        Mapped::for_slot(self, slot, len, convert::buffer_usage(usage), MemoryUse::Upload)
+        Mapped::for_slot(
+            self,
+            slot,
+            len,
+            convert::buffer_usage(usage),
+            MemoryUse::Upload,
+        )
     }
 
-    fn create_readback<T: Pod>(&self, frames: &Frames, len: usize, usage: BufferUsage) -> Result<Mapped<T>> {
-        Mapped::new(self, frames, len, convert::buffer_usage(usage), MemoryUse::Readback)
+    fn create_readback<T: Pod>(
+        &self,
+        frames: &Frames,
+        len: usize,
+        usage: BufferUsage,
+    ) -> Result<Mapped<T>> {
+        Mapped::new(
+            self,
+            frames,
+            len,
+            convert::buffer_usage(usage),
+            MemoryUse::Readback,
+        )
     }
 
-    fn create_readback_for<T: Pod>(&self, slot: Slot, len: usize, usage: BufferUsage) -> Result<Mapped<T>> {
+    fn create_readback_for<T: Pod>(
+        &self,
+        slot: Slot,
+        len: usize,
+        usage: BufferUsage,
+    ) -> Result<Mapped<T>> {
         let slot = crate::Slot {
             device: self.shared.id,
             index: slot.index,
             count: slot.count,
         };
-        Mapped::for_slot(self, slot, len, convert::buffer_usage(usage), MemoryUse::Readback)
+        Mapped::for_slot(
+            self,
+            slot,
+            len,
+            convert::buffer_usage(usage),
+            MemoryUse::Readback,
+        )
     }
 
     fn create_staging(&self, frames: &Frames, keep: usize, min: usize) -> Staging {
@@ -541,35 +598,44 @@ impl<'a> b::Recording<'a, Vulkan> for Recording<'a> {
 
     fn barrier(&mut self, barriers: &[Barrier<Vulkan>]) {
         let scopes = convert::scopes;
-        let memory: Small<MemoryBarrier, 8> = Small::collect(barriers.iter().filter_map(|b| match *b {
-            Barrier::Memory(t) if t.needs_barrier() => {
-                let (src, dst) = scopes(t);
-                Some(MemoryBarrier { src, dst })
-            }
-            _ => None,
-        }));
-        let buffers: Small<BufferBarrier, 8> = Small::collect(barriers.iter().filter_map(|b| match *b {
-            Barrier::Buffer(buffer, t) if t.needs_barrier() => {
-                let (src, dst) = scopes(t);
-                Some(BufferBarrier::whole(buffer, src, dst))
-            }
-            _ => None,
-        }));
-        let images: Small<ImageBarrier, 8> = Small::collect(barriers.iter().filter_map(|b| match *b {
-            Barrier::Texture(texture, t) => {
-                let (old, new) = (convert::layout(t.before), convert::layout(t.after));
-                (old != new || t.needs_barrier()).then(|| {
+        let memory: Small<MemoryBarrier, 8> =
+            Small::collect(barriers.iter().filter_map(|b| match *b {
+                Barrier::Memory(t) if t.needs_barrier() => {
                     let (src, dst) = scopes(t);
-                    ImageBarrier::whole(texture.image, src, dst, old, new)
-                })
-            }
-            Barrier::Discard(texture, t) => {
-                let (src, dst) = scopes(t);
-                let old = vk::ImageLayout::UNDEFINED;
-                Some(ImageBarrier::whole(texture.image, src, dst, old, convert::layout(t.after)))
-            }
-            _ => None,
-        }));
+                    Some(MemoryBarrier { src, dst })
+                }
+                _ => None,
+            }));
+        let buffers: Small<BufferBarrier, 8> =
+            Small::collect(barriers.iter().filter_map(|b| match *b {
+                Barrier::Buffer(buffer, t) if t.needs_barrier() => {
+                    let (src, dst) = scopes(t);
+                    Some(BufferBarrier::whole(buffer, src, dst))
+                }
+                _ => None,
+            }));
+        let images: Small<ImageBarrier, 8> =
+            Small::collect(barriers.iter().filter_map(|b| match *b {
+                Barrier::Texture(texture, t) => {
+                    let (old, new) = (convert::layout(t.before), convert::layout(t.after));
+                    (old != new || t.needs_barrier()).then(|| {
+                        let (src, dst) = scopes(t);
+                        ImageBarrier::whole(texture.image, src, dst, old, new)
+                    })
+                }
+                Barrier::Discard(texture, t) => {
+                    let (src, dst) = scopes(t);
+                    let old = vk::ImageLayout::UNDEFINED;
+                    Some(ImageBarrier::whole(
+                        texture.image,
+                        src,
+                        dst,
+                        old,
+                        convert::layout(t.after),
+                    ))
+                }
+                _ => None,
+            }));
         if !(memory.is_empty() && buffers.is_empty() && images.is_empty()) {
             Self::barrier(
                 self,
@@ -604,20 +670,43 @@ impl<'a> b::Recording<'a, Vulkan> for Recording<'a> {
 
     fn copy_buffer_to_texture(&mut self, src: Buffer, offset: u64, dst: Texture, region: Region) {
         let copy = image_copy(dst, region, offset);
-        self.copy_buffer_to_image(src, dst.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[copy]);
+        self.copy_buffer_to_image(
+            src,
+            dst.image,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            &[copy],
+        );
     }
 
-    fn copy_buffer_to_texture_regions(&mut self, src: Buffer, dst: Texture, regions: &[(u64, Region)]) {
+    fn copy_buffer_to_texture_regions(
+        &mut self,
+        src: Buffer,
+        dst: Texture,
+        regions: &[(u64, Region)],
+    ) {
         if regions.is_empty() {
             return;
         }
-        let copies: Vec<_> = regions.iter().map(|&(offset, region)| image_copy(dst, region, offset)).collect();
-        self.copy_buffer_to_image(src, dst.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies);
+        let copies: Vec<_> = regions
+            .iter()
+            .map(|&(offset, region)| image_copy(dst, region, offset))
+            .collect();
+        self.copy_buffer_to_image(
+            src,
+            dst.image,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            &copies,
+        );
     }
 
     fn copy_texture_to_buffer(&mut self, src: Texture, region: Region, dst: Buffer, offset: u64) {
         let copy = image_copy(src, region, offset);
-        self.copy_image_to_buffer(src.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst, &[copy]);
+        self.copy_image_to_buffer(
+            src.image,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            dst,
+            &[copy],
+        );
     }
 
     fn copy_texture(&mut self, src: Texture, src_region: Region, dst: Texture, dst_region: Region) {
@@ -760,7 +849,14 @@ impl<'r, 'a: 'r> b::InPass<'r, 'a, Vulkan> for InPass<'r, 'a> {
         vertex_offset: i32,
         first_instance: u32,
     ) {
-        Self::draw_indexed(self, indices, instances, first_index, vertex_offset, first_instance);
+        Self::draw_indexed(
+            self,
+            indices,
+            instances,
+            first_index,
+            vertex_offset,
+            first_instance,
+        );
     }
 
     #[inline]
@@ -887,7 +983,12 @@ impl<T: Pod> b::Arena<T, Vulkan> for Arena<T> {
         Self::pending_bytes(self)
     }
 
-    fn record(&mut self, frame: &Frame<'_>, rec: &mut Recording<'_>, staging: &mut Staging) -> bool {
+    fn record(
+        &mut self,
+        frame: &Frame<'_>,
+        rec: &mut Recording<'_>,
+        staging: &mut Staging,
+    ) -> bool {
         Self::record(self, frame, rec, staging)
     }
 
@@ -946,13 +1047,22 @@ impl b::Presenter<Vulkan> for Presenter {
 
     fn textures(&self) -> Vec<Texture> {
         let views = self.views();
-        self.images().iter().zip(views).map(|(&i, &v)| Texture::of_swapchain(i, v)).collect()
+        self.images()
+            .iter()
+            .zip(views)
+            .map(|(&i, &v)| Texture::of_swapchain(i, v))
+            .collect()
     }
 
     fn submit(&mut self, frame: Frame<'_>, recorded: Recorded, acquired: &Acquired) -> Result<()> {
         let queue = frame.queue();
         let stages = first_stages(acquired.image.usage());
-        frame.submit(&queue, [recorded], &[(acquired.wait, stages)], &[acquired.signal])
+        frame.submit(
+            &queue,
+            [recorded],
+            &[(acquired.wait, stages)],
+            &[acquired.signal],
+        )
     }
 
     fn show(&mut self, acquired: Acquired) -> Result<()> {

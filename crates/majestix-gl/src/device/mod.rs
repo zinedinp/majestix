@@ -149,8 +149,8 @@ impl Device {
         policy::fill_architecture(&mut identity);
         let extensions: Vec<String> = gl.supported_extensions().iter().cloned().collect();
         let limits = limits(&gl, info.version, &extensions);
-        let offer = Offer::new(info, identity, extensions.iter().map(String::as_str))
-            .with_limits(limits);
+        let offer =
+            Offer::new(info, identity, extensions.iter().map(String::as_str)).with_limits(limits);
         // Sync is the floor's own (GL 3.2, GLES 3.0); an empty list would
         // mean every capability to the plan.
         let wanted: Vec<Capability> = std::iter::once(Capability::Sync)
@@ -260,7 +260,10 @@ impl Device {
     /// # Panics
     ///
     /// Once the device has clones: set it right after [`new`](Self::new).
-    pub fn set_debug_callback(&mut self, callback: impl Fn(Severity, &str) + Send + Sync + 'static) {
+    pub fn set_debug_callback(
+        &mut self,
+        callback: impl Fn(Severity, &str) + Send + Sync + 'static,
+    ) {
         if !self.has(Capability::Debug) {
             return;
         }
@@ -269,15 +272,17 @@ impl Device {
         unsafe {
             shared.gl.enable(glow::DEBUG_OUTPUT);
             shared.gl.enable(glow::DEBUG_OUTPUT_SYNCHRONOUS);
-            shared.gl.debug_message_callback(move |_source, _ty, _id, severity, text| {
-                let severity = match severity {
-                    glow::DEBUG_SEVERITY_HIGH => Severity::High,
-                    glow::DEBUG_SEVERITY_MEDIUM => Severity::Medium,
-                    glow::DEBUG_SEVERITY_LOW => Severity::Low,
-                    _ => Severity::Notification,
-                };
-                callback(severity, text);
-            });
+            shared
+                .gl
+                .debug_message_callback(move |_source, _ty, _id, severity, text| {
+                    let severity = match severity {
+                        glow::DEBUG_SEVERITY_HIGH => Severity::High,
+                        glow::DEBUG_SEVERITY_MEDIUM => Severity::Medium,
+                        glow::DEBUG_SEVERITY_LOW => Severity::Low,
+                        _ => Severity::Notification,
+                    };
+                    callback(severity, text);
+                });
         }
     }
 
@@ -299,7 +304,9 @@ impl Device {
 
     /// Files a new object and returns its id.
     pub(crate) fn insert(&self, kind: Kind, raw: NonZeroU32) -> Id {
-        self.shared.registry.insert(kind, u64::from(raw.get()), 0, 0)
+        self.shared
+            .registry
+            .insert(kind, u64::from(raw.get()), 0, 0)
     }
 
     /// Panics unless `id` is a live handle of this device: retired, or
@@ -311,7 +318,10 @@ impl Device {
     }
 
     pub(crate) fn check(&self, id: Id, what: &str) {
-        assert!(self.shared.registry.is_live(id), "stale or foreign {what} handle");
+        assert!(
+            self.shared.registry.is_live(id),
+            "stale or foreign {what} handle"
+        );
     }
 
     /// Deletes `handle`'s object. GL keeps an object a command in flight
@@ -323,7 +333,11 @@ impl Device {
     /// When the handle was already retired or is another device's.
     pub fn retire(&self, handle: impl Handle) {
         let id = handle.id();
-        let dead = self.shared.registry.remove(id).expect("retired twice or foreign");
+        let dead = self
+            .shared
+            .registry
+            .remove(id)
+            .expect("retired twice or foreign");
         let name = u32::try_from(dead.raw)
             .ok()
             .and_then(NonZeroU32::new)
@@ -375,7 +389,8 @@ impl Device {
     pub(crate) fn pipeline(&self, pipeline: Pipeline) -> Rc<PipelineData> {
         self.check(pipeline.id, "pipeline");
         Rc::clone(
-            self.shared.pipelines
+            self.shared
+                .pipelines
                 .borrow()
                 .get(&pipeline.id.slot())
                 .expect("live pipelines have data"),
@@ -463,17 +478,24 @@ fn limits(gl: &glow::Context, version: GlVersion, extensions: &[String]) -> Limi
         Api::Es => version.at_least(GlVersion::es(es_v.0, es_v.1)),
     };
     let storage = at_least((4, 3), (3, 1)) || has("GL_ARB_shader_storage_buffer_object");
-    let texel_buffers = at_least((3, 1), (3, 2))
-        || has("GL_EXT_texture_buffer")
-        || has("GL_OES_texture_buffer");
+    let texel_buffers =
+        at_least((3, 1), (3, 2)) || has("GL_EXT_texture_buffer") || has("GL_OES_texture_buffer");
     // SAFETY: each query is valid where its condition holds.
     let get = |pname: u32| -> u32 {
         let v = unsafe { gl.get_parameter_i32(pname) };
         u32::try_from(v).unwrap_or(0)
     };
     Limits {
-        vertex_storage_blocks: if storage { get(glow::MAX_VERTEX_SHADER_STORAGE_BLOCKS) } else { 0 },
-        texture_buffer_texels: if texel_buffers { get(glow::MAX_TEXTURE_BUFFER_SIZE) } else { 0 },
+        vertex_storage_blocks: if storage {
+            get(glow::MAX_VERTEX_SHADER_STORAGE_BLOCKS)
+        } else {
+            0
+        },
+        texture_buffer_texels: if texel_buffers {
+            get(glow::MAX_TEXTURE_BUFFER_SIZE)
+        } else {
+            0
+        },
         texture_size: get(glow::MAX_TEXTURE_SIZE),
         uniform_offset_alignment: get(glow::UNIFORM_BUFFER_OFFSET_ALIGNMENT),
         storage_offset_alignment: if storage {

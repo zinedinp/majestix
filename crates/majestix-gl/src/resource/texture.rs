@@ -43,12 +43,18 @@ impl Device {
                     self.gl().tex_storage_2d(target, levels, t.internal, w, h);
                 }
                 Dimension::D2Array | Dimension::D3 if storage => {
-                    let depth = if desc.dimension == Dimension::D3 { e.depth } else { desc.layers };
-                    self.gl().tex_storage_3d(target, levels, t.internal, w, h, int32(depth));
+                    let depth = if desc.dimension == Dimension::D3 {
+                        e.depth
+                    } else {
+                        desc.layers
+                    };
+                    self.gl()
+                        .tex_storage_3d(target, levels, t.internal, w, h, int32(depth));
                 }
                 _ => self.define_levels(desc, &t),
             }
-            self.gl().tex_parameter_i32(target, glow::TEXTURE_MAX_LEVEL, levels - 1);
+            self.gl()
+                .tex_parameter_i32(target, glow::TEXTURE_MAX_LEVEL, levels - 1);
             self.gl().bind_texture(target, None);
             raw
         };
@@ -74,14 +80,28 @@ impl Device {
             unsafe {
                 match desc.dimension {
                     Dimension::D2 => self.gl().tex_image_2d(
-                        glow::TEXTURE_2D, lv, internal, w, h, 0, t.format, t.ty,
+                        glow::TEXTURE_2D,
+                        lv,
+                        internal,
+                        w,
+                        h,
+                        0,
+                        t.format,
+                        t.ty,
                         glow::PixelUnpackData::Slice(None),
                     ),
                     Dimension::Cube => {
                         for face in 0..6 {
                             self.gl().tex_image_2d(
-                                glow::TEXTURE_CUBE_MAP_POSITIVE_X + face, lv, internal, w, h, 0,
-                                t.format, t.ty, glow::PixelUnpackData::Slice(None),
+                                glow::TEXTURE_CUBE_MAP_POSITIVE_X + face,
+                                lv,
+                                internal,
+                                w,
+                                h,
+                                0,
+                                t.format,
+                                t.ty,
+                                glow::PixelUnpackData::Slice(None),
                             );
                         }
                     }
@@ -92,8 +112,16 @@ impl Device {
                             int32(desc.layers)
                         };
                         self.gl().tex_image_3d(
-                            handle::target(desc.dimension), lv, internal, w, h, depth, 0, t.format,
-                            t.ty, glow::PixelUnpackData::Slice(None),
+                            handle::target(desc.dimension),
+                            lv,
+                            internal,
+                            w,
+                            h,
+                            depth,
+                            0,
+                            t.format,
+                            t.ty,
+                            glow::PixelUnpackData::Slice(None),
                         );
                     }
                 }
@@ -122,8 +150,11 @@ impl Device {
         let raw = unsafe {
             let raw = self.gl().create_texture().map_err(Error::Create)?;
             self.gl().bind_texture(glow::TEXTURE_BUFFER, Some(raw));
-            self.gl()
-                .tex_buffer(glow::TEXTURE_BUFFER, convert::texel(format).internal, Some(buffer.raw));
+            self.gl().tex_buffer(
+                glow::TEXTURE_BUFFER,
+                convert::texel(format).internal,
+                Some(buffer.raw),
+            );
             self.gl().bind_texture(glow::TEXTURE_BUFFER, None);
             raw
         };
@@ -148,7 +179,14 @@ impl Device {
         let expected = texel_bytes(texture.format, region.extent);
         assert_eq!(bytes.len() as u64, expected, "texel bytes for {region:?}");
         // SAFETY: a live texture, the region checked against it.
-        unsafe { sub_image(self.gl(), texture, region, glow::PixelUnpackData::Slice(Some(bytes))) };
+        unsafe {
+            sub_image(
+                self.gl(),
+                texture,
+                region,
+                glow::PixelUnpackData::Slice(Some(bytes)),
+            )
+        };
     }
 
     /// Reads `region` (one layer of a colour texture) into `out`, tightly
@@ -161,13 +199,23 @@ impl Device {
     pub fn read_texture(&self, texture: Texture, region: Region, out: &mut [u8]) {
         self.check(texture.id, "texture");
         check_region(texture, region);
-        assert!(!texture.format.is_depth(), "depth textures aren't read back");
+        assert!(
+            !texture.format.is_depth(),
+            "depth textures aren't read back"
+        );
         let extent = region.extent;
         assert!(extent.depth == 1, "one layer at a time");
         let expected = texel_bytes(texture.format, extent);
         assert_eq!(out.len() as u64, expected, "texel bytes for {region:?}");
         // SAFETY: a live texture, the region checked against it.
-        unsafe { read_pixels(self.gl(), texture, region, glow::PixelPackData::Slice(Some(out))) };
+        unsafe {
+            read_pixels(
+                self.gl(),
+                texture,
+                region,
+                glow::PixelPackData::Slice(Some(out)),
+            )
+        };
     }
 
     /// A sampler.
@@ -179,18 +227,25 @@ impl Device {
         // SAFETY: a fresh sampler name, set up with valid enums.
         let raw = unsafe {
             let s = self.gl().create_sampler().map_err(Error::Create)?;
-            let int_param = |name: u32, v: u32| self.gl().sampler_parameter_i32(s, name, v.cast_signed());
+            let int_param =
+                |name: u32, v: u32| self.gl().sampler_parameter_i32(s, name, v.cast_signed());
             int_param(glow::TEXTURE_MAG_FILTER, convert::filter(desc.mag));
-            int_param(glow::TEXTURE_MIN_FILTER, convert::min_filter(desc.min, desc.mipmap));
+            int_param(
+                glow::TEXTURE_MIN_FILTER,
+                convert::min_filter(desc.min, desc.mipmap),
+            );
             int_param(glow::TEXTURE_WRAP_S, convert::address(desc.address[0]));
             int_param(glow::TEXTURE_WRAP_T, convert::address(desc.address[1]));
             int_param(glow::TEXTURE_WRAP_R, convert::address(desc.address[2]));
-            self.gl().sampler_parameter_f32(s, glow::TEXTURE_MIN_LOD, desc.min_lod);
-            self.gl().sampler_parameter_f32(s, glow::TEXTURE_MAX_LOD, desc.max_lod);
+            self.gl()
+                .sampler_parameter_f32(s, glow::TEXTURE_MIN_LOD, desc.min_lod);
+            self.gl()
+                .sampler_parameter_f32(s, glow::TEXTURE_MAX_LOD, desc.max_lod);
             if let Some(max) = desc.anisotropy
                 && self.has(Capability::Anisotropy)
             {
-                self.gl().sampler_parameter_f32(s, glow::TEXTURE_MAX_ANISOTROPY, max);
+                self.gl()
+                    .sampler_parameter_f32(s, glow::TEXTURE_MAX_ANISOTROPY, max);
             }
             if let Some(compare) = desc.compare {
                 int_param(glow::TEXTURE_COMPARE_MODE, glow::COMPARE_REF_TO_TEXTURE);
@@ -220,7 +275,11 @@ pub(crate) unsafe fn read_pixels(
     data: glow::PixelPackData<'_>,
 ) {
     let t = convert::texel(texture.format);
-    let layer = if texture.dimension == Dimension::D3 { region.z } else { region.layer };
+    let layer = if texture.dimension == Dimension::D3 {
+        region.z
+    } else {
+        region.layer
+    };
     // SAFETY: the caller's promise; the framebuffer is deleted here.
     unsafe {
         let fbo = gl.create_framebuffer().expect("a framebuffer name");
@@ -265,7 +324,10 @@ pub(crate) unsafe fn read_pixels(
 
 /// The bytes of `extent` texels of `format`, tightly packed.
 pub(crate) fn texel_bytes(format: majestix_core::desc::Format, extent: Extent) -> u64 {
-    u64::from(format.bytes()) * u64::from(extent.width) * u64::from(extent.height) * u64::from(extent.depth)
+    u64::from(format.bytes())
+        * u64::from(extent.width)
+        * u64::from(extent.height)
+        * u64::from(extent.depth)
 }
 
 /// `glTexSubImage` of `region` from `data` (client memory, or an offset
@@ -322,8 +384,18 @@ pub(crate) unsafe fn sub_image(
 
 /// Panics unless `region` lies in `texture`.
 pub(crate) fn check_region(texture: Texture, region: Region) {
-    assert!(region.mip < texture.mips, "mip {} of {}", region.mip, texture.mips);
-    assert!(region.layer < texture.layers, "layer {} of {}", region.layer, texture.layers);
+    assert!(
+        region.mip < texture.mips,
+        "mip {} of {}",
+        region.mip,
+        texture.mips
+    );
+    assert!(
+        region.layer < texture.layers,
+        "layer {} of {}",
+        region.layer,
+        texture.layers
+    );
     let m = texture.extent.mip(region.mip);
     let e = region.extent;
     let fits = |at: u32, len: u32, side: u32| at.checked_add(len).is_some_and(|end| end <= side);
@@ -358,13 +430,25 @@ mod tests {
     fn regions_inside_pass() {
         let t = tex(Extent::new(16, 8), 2);
         check_region(t, Region::whole(Extent::new(16, 8)));
-        check_region(t, Region { mip: 1, ..Region::whole(Extent::new(8, 4)) });
+        check_region(
+            t,
+            Region {
+                mip: 1,
+                ..Region::whole(Extent::new(8, 4))
+            },
+        );
     }
 
     #[test]
     #[should_panic(expected = "outside mip")]
     fn regions_past_the_mip_panic() {
         let t = tex(Extent::new(16, 8), 2);
-        check_region(t, Region { mip: 1, ..Region::whole(Extent::new(16, 8)) });
+        check_region(
+            t,
+            Region {
+                mip: 1,
+                ..Region::whole(Extent::new(16, 8))
+            },
+        );
     }
 }

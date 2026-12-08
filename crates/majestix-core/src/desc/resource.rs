@@ -141,7 +141,10 @@ impl Viewport {
     /// All of a `width` x `height` target, depth 0 to 1.
     #[must_use]
     pub fn whole(width: u32, height: u32) -> Self {
-        #[expect(clippy::cast_precision_loss, reason = "framebuffer sizes are far below 2^24")]
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "framebuffer sizes are far below 2^24"
+        )]
         Self {
             x: 0.0,
             y: 0.0,

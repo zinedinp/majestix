@@ -43,7 +43,11 @@ impl Presenter {
     /// Frames drawn in `format`, shown by `swap` once blitted. The swap
     /// interval (vsync) is the host's to set on its surface.
     #[must_use]
-    pub fn new(device: &Device, format: Format, swap: impl FnMut() -> Result<()> + 'static) -> Self {
+    pub fn new(
+        device: &Device,
+        format: Format,
+        swap: impl FnMut() -> Result<()> + 'static,
+    ) -> Self {
         Self {
             device: device.clone(),
             format,
@@ -99,8 +103,18 @@ impl Presenter {
     /// # Errors
     ///
     /// When the frame can't be fenced.
-    pub fn submit(&mut self, frame: Frame<'_>, recorded: Recorded, acquired: &Acquired) -> Result<()> {
-        blit_to_window(&self.device, acquired.texture, acquired.extent.width, acquired.extent.height);
+    pub fn submit(
+        &mut self,
+        frame: Frame<'_>,
+        recorded: Recorded,
+        acquired: &Acquired,
+    ) -> Result<()> {
+        blit_to_window(
+            &self.device,
+            acquired.texture,
+            acquired.extent.width,
+            acquired.extent.height,
+        );
         frame.submit(recorded)
     }
 
@@ -109,7 +123,10 @@ impl Presenter {
     /// # Errors
     ///
     /// When the swap fails.
-    #[expect(clippy::needless_pass_by_value, reason = "taken, so an image is presented once")]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "taken, so an image is presented once"
+    )]
     pub fn show(&mut self, acquired: Acquired) -> Result<()> {
         let _ = acquired;
         (self.swap)()
@@ -120,7 +137,12 @@ impl Presenter {
     /// # Errors
     ///
     /// As theirs.
-    pub fn present(&mut self, frame: Frame<'_>, recorded: Recorded, acquired: Acquired) -> Result<()> {
+    pub fn present(
+        &mut self,
+        frame: Frame<'_>,
+        recorded: Recorded,
+        acquired: Acquired,
+    ) -> Result<()> {
         self.submit(frame, recorded, &acquired)?;
         self.show(acquired)
     }

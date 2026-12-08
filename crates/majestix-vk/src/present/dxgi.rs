@@ -716,7 +716,12 @@ unsafe fn set_hdr10(swapchain: &IDXGISwapChain4) -> Result<(), String> {
     let space = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
     // SAFETY: a live swapchain.
     let support = unsafe { swapchain.CheckColorSpaceSupport(space) }.unwrap_or(0);
-    if support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT.0.cast_unsigned() == 0 {
+    if support
+        & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT
+            .0
+            .cast_unsigned()
+        == 0
+    {
         return Err("the swapchain can't present HDR10 (is Windows HDR on?)".to_owned());
     }
     // SAFETY: as above, a space it presents.

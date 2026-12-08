@@ -5,8 +5,8 @@ use ash::vk;
 
 use super::check::check_indirect;
 use super::{InPass, PassEnd, Recording};
-use crate::base::handle::{Buffer, Pipeline};
 use crate::base::Small;
+use crate::base::handle::{Buffer, Pipeline};
 use crate::device::Via;
 use crate::render::pass::Target;
 

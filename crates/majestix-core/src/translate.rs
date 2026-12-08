@@ -79,7 +79,12 @@ fn string_words(s: &str) -> Vec<u32> {
     let mut bytes = s.as_bytes().to_vec();
     bytes.push(0);
     bytes.resize(bytes.len().next_multiple_of(4), 0);
-    bytes.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect()
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| u32::from_le_bytes(c))
+        .collect()
 }
 
 /// `words` (one module, one entry point) with names as this module's

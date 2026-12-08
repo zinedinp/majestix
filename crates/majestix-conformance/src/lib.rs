@@ -9,8 +9,8 @@
 
 // The test binaries use these; named here so the library target doesn't
 // count them as unused.
-#[cfg(feature = "opengl")]
-use {glutin as _, glutin_winit as _, majestix_gl as _, raw_window_handle as _, winit as _};
 #[cfg(feature = "vulkan")]
 use majestix_vk as _;
+#[cfg(feature = "opengl")]
+use {glutin as _, glutin_winit as _, majestix_gl as _, raw_window_handle as _, winit as _};
 use {majestix_core as _, numerobis as _};

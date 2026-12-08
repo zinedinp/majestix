@@ -32,7 +32,12 @@ fn an_instance_brings_a_device_up() {
         }
         Err(e) => panic!("{e}"),
     };
-    eprintln!("Vulkan {} (loader {}), validation {}", instance.api(), instance.loader_version(), instance.validated());
+    eprintln!(
+        "Vulkan {} (loader {}), validation {}",
+        instance.api(),
+        instance.loader_version(),
+        instance.validated()
+    );
     let gpus = instance
         .gpus(&[Capability::MultiDrawIndirect], &[], None)
         .expect("the GPUs");

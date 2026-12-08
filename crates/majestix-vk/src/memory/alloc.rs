@@ -336,8 +336,8 @@ impl Allocator {
         };
         // What the driver asked a block of its own for names its resource;
         // one that is only large doesn't.
-        let owner = (dedicated && (prefers || requires) && self.dedicated_info)
-            .then_some(request.owner);
+        let owner =
+            (dedicated && (prefers || requires) && self.dedicated_info).then_some(request.owner);
         let state = self.new_block(device, ty, size, dedicated, request.priority, owner)?;
         let index = if let Some(i) = pool.free.pop() {
             i as usize

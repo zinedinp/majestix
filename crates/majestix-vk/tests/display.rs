@@ -21,6 +21,9 @@ fn the_primary_monitor_answers() {
     }
     if let Some(output) = info.output {
         assert!(output.mastering.max_luminance >= 0.0);
-        assert!(info.os.is_some(), "DXGI found the output, DisplayConfig too");
+        assert!(
+            info.os.is_some(),
+            "DXGI found the output, DisplayConfig too"
+        );
     }
 }

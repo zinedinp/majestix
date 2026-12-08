@@ -88,13 +88,28 @@ mod tests {
     #[test]
     fn slots_count_per_class_across_sets() {
         let set0 = [
-            LayoutEntry { binding: 1, kind: BindingKind::SampledTexture },
-            LayoutEntry { binding: 0, kind: BindingKind::Uniform },
+            LayoutEntry {
+                binding: 1,
+                kind: BindingKind::SampledTexture,
+            },
+            LayoutEntry {
+                binding: 0,
+                kind: BindingKind::Uniform,
+            },
         ];
         let set1 = [
-            LayoutEntry { binding: 0, kind: BindingKind::Storage },
-            LayoutEntry { binding: 1, kind: BindingKind::UniformDynamic },
-            LayoutEntry { binding: 2, kind: BindingKind::TexelBuffer },
+            LayoutEntry {
+                binding: 0,
+                kind: BindingKind::Storage,
+            },
+            LayoutEntry {
+                binding: 1,
+                kind: BindingKind::UniformDynamic,
+            },
+            LayoutEntry {
+                binding: 2,
+                kind: BindingKind::TexelBuffer,
+            },
         ];
         let flat = flatten(&[&set0, &set1]);
         let slot = |set, binding| {

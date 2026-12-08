@@ -40,7 +40,8 @@ impl Device {
                     Memory::Upload => glow::DYNAMIC_DRAW,
                     Memory::Readback => glow::STREAM_READ,
                 };
-                self.gl().buffer_data_size(glow::COPY_WRITE_BUFFER, size, hint);
+                self.gl()
+                    .buffer_data_size(glow::COPY_WRITE_BUFFER, size, hint);
             }
             self.gl().bind_buffer(glow::COPY_WRITE_BUFFER, None);
             raw
@@ -67,7 +68,8 @@ impl Device {
         }
         // SAFETY: a live buffer, in range.
         unsafe {
-            self.gl().bind_buffer(glow::COPY_WRITE_BUFFER, Some(buffer.raw));
+            self.gl()
+                .bind_buffer(glow::COPY_WRITE_BUFFER, Some(buffer.raw));
             self.gl()
                 .buffer_sub_data_u8_slice(glow::COPY_WRITE_BUFFER, int(offset), bytes);
             self.gl().bind_buffer(glow::COPY_WRITE_BUFFER, None);
@@ -89,14 +91,18 @@ impl Device {
         // SAFETY: a live buffer, mapped for reading in range and unmapped
         // before anything else touches it.
         unsafe {
-            self.gl().bind_buffer(glow::COPY_READ_BUFFER, Some(buffer.raw));
+            self.gl()
+                .bind_buffer(glow::COPY_READ_BUFFER, Some(buffer.raw));
             let p = self.gl().map_buffer_range(
                 glow::COPY_READ_BUFFER,
                 int(offset),
                 int(out.len() as u64),
                 glow::MAP_READ_BIT,
             );
-            assert!(!p.is_null(), "the driver refused to map a buffer for reading");
+            assert!(
+                !p.is_null(),
+                "the driver refused to map a buffer for reading"
+            );
             std::ptr::copy_nonoverlapping(p, out.as_mut_ptr(), out.len());
             self.gl().unmap_buffer(glow::COPY_READ_BUFFER);
             self.gl().bind_buffer(glow::COPY_READ_BUFFER, None);

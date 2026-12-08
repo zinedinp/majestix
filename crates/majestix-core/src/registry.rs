@@ -8,8 +8,8 @@
 //!
 //! A generation is odd while its slot is live and even while it is free.
 
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::SeqCst};
 use std::marker::PhantomData;
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::SeqCst};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 /// What kind of object a slot holds, as a backend counts them: stored as a

@@ -20,13 +20,11 @@ use majestix_core::backend::{
     Barrier, Commands as _, Device as Neutral, Graphics, Resource, Shader, View,
 };
 use majestix_core::desc::{
-    Access, BindingKind, BufferDesc, BufferUsage, ColorTarget, Format, LayoutEntry, Load,
-    PassDesc, SamplerDesc, Store, TextureDesc, TextureUsage,
+    Access, BindingKind, BufferDesc, BufferUsage, ColorTarget, Format, LayoutEntry, Load, PassDesc,
+    SamplerDesc, Store, TextureDesc, TextureUsage,
 };
 use majestix_vk::ash;
-use majestix_vk::{
-    Attachment, Barriers, Frames, ImageBarrier, Pass, Scope, Target, Vulkan,
-};
+use majestix_vk::{Attachment, Barriers, Frames, ImageBarrier, Pass, Scope, Target, Vulkan};
 
 const DRAWS: u32 = 5000;
 const FRAMES: usize = 300;
@@ -59,7 +57,10 @@ fn stats(mut v: Vec<Duration>) -> (Duration, Duration) {
     (v[v.len() / 2], v.iter().sum::<Duration>() / n)
 }
 
-#[expect(clippy::too_many_lines, reason = "setup, then the two recordings side by side")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "setup, then the two recordings side by side"
+)]
 fn run(gpu: &common::Gpu) {
     let device = gpu.device();
     let mut frames = Frames::new(device, gpu.queue(), 2).expect("frames");
@@ -71,22 +72,46 @@ fn run(gpu: &common::Gpu) {
         .create_target(&[View::whole(target_texture)], None)
         .expect("a target");
     let source = device
-        .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4, TextureUsage::SAMPLED))
+        .create_texture(&TextureDesc::d2(
+            Format::Rgba8Unorm,
+            4,
+            4,
+            TextureUsage::SAMPLED,
+        ))
         .expect("a texture");
     let sampler = Neutral::create_sampler(device, &SamplerDesc::default()).expect("a sampler");
     let uniforms = Neutral::create_buffer(device, &BufferDesc::new(512, BufferUsage::UNIFORM))
         .expect("a buffer");
     let layout = [
-        LayoutEntry { binding: 0, kind: BindingKind::SampledTexture },
-        LayoutEntry { binding: 1, kind: BindingKind::Uniform },
+        LayoutEntry {
+            binding: 0,
+            kind: BindingKind::SampledTexture,
+        },
+        LayoutEntry {
+            binding: 1,
+            kind: BindingKind::Uniform,
+        },
     ];
     let set = |offset| {
         device
             .create_bind_set(
                 &layout,
                 &[
-                    (0, Resource::Sampled { texture: source, sampler }),
-                    (1, Resource::Uniform { buffer: uniforms, offset, size: 16 }),
+                    (
+                        0,
+                        Resource::Sampled {
+                            texture: source,
+                            sampler,
+                        },
+                    ),
+                    (
+                        1,
+                        Resource::Uniform {
+                            buffer: uniforms,
+                            offset,
+                            size: 16,
+                        },
+                    ),
                 ],
             )
             .expect("a set")
@@ -98,7 +123,10 @@ fn run(gpu: &common::Gpu) {
         &Graphics::<Vulkan> {
             sets: &[&layout],
             colors: &colors,
-            ..Graphics::new(Shader::new(spirv!("sample.vert")), Some(Shader::new(spirv!("sample.frag"))))
+            ..Graphics::new(
+                Shader::new(spirv!("sample.vert")),
+                Some(Shader::new(spirv!("sample.frag"))),
+            )
         },
     )
     .expect("a pipeline");
@@ -107,7 +135,10 @@ fn run(gpu: &common::Gpu) {
         &Graphics::<Vulkan> {
             push: 48,
             colors: &colors,
-            ..Graphics::new(Shader::new(spirv!("quad.vert")), Some(Shader::new(spirv!("quad.frag"))))
+            ..Graphics::new(
+                Shader::new(spirv!("quad.vert")),
+                Some(Shader::new(spirv!("quad.frag"))),
+            )
         },
     )
     .expect("a pipeline");
@@ -125,14 +156,22 @@ fn run(gpu: &common::Gpu) {
         None,
     )
     .expect("a pass");
-    let direct_target = Target::new(&pass, &[target_texture.view().expect("a colour target's view")], None).expect("a target");
+    let direct_target = Target::new(
+        &pass,
+        &[target_texture.view().expect("a colour target's view")],
+        None,
+    )
+    .expect("a target");
     let clear = [vk::ClearValue {
         color: vk::ClearColorValue { float32: [0.0; 4] },
     }];
     let constants = [0.5f32; 12];
     let into = ImageBarrier::whole(
         target_texture.image(),
-        Scope::new(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT, vk::AccessFlags2::NONE),
+        Scope::new(
+            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+            vk::AccessFlags2::NONE,
+        ),
         Scope::new(
             vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
             vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
@@ -146,7 +185,10 @@ fn run(gpu: &common::Gpu) {
             vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
             vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
         ),
-        Scope::new(vk::PipelineStageFlags2::FRAGMENT_SHADER, vk::AccessFlags2::SHADER_SAMPLED_READ),
+        Scope::new(
+            vk::PipelineStageFlags2::FRAGMENT_SHADER,
+            vk::AccessFlags2::SHADER_SAMPLED_READ,
+        ),
         vk::ImageLayout::ATTACHMENT_OPTIMAL,
         vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
     );
@@ -176,7 +218,11 @@ fn run(gpu: &common::Gpu) {
             if neutral_barriers {
                 majestix_core::backend::Recording::barrier(
                     &mut rec,
-                    &[Barrier::texture(target_texture, Access::NONE, Access::COLOR_WRITE)],
+                    &[Barrier::texture(
+                        target_texture,
+                        Access::NONE,
+                        Access::COLOR_WRITE,
+                    )],
                 );
             } else {
                 rec.barrier(&Barriers {
@@ -193,13 +239,26 @@ fn run(gpu: &common::Gpu) {
                     ..vk::Viewport::default()
                 };
                 majestix_vk::Commands::set_viewport(&mut p, 0, &[viewport]);
-                majestix_vk::Commands::set_scissor(&mut p, 0, &[vk::Rect2D {
-                    extent: vk::Extent2D { width: SIZE, height: SIZE },
-                    ..vk::Rect2D::default()
-                }]);
+                majestix_vk::Commands::set_scissor(
+                    &mut p,
+                    0,
+                    &[vk::Rect2D {
+                        extent: vk::Extent2D {
+                            width: SIZE,
+                            height: SIZE,
+                        },
+                        ..vk::Rect2D::default()
+                    }],
+                );
                 majestix_vk::InPass::bind_pipeline(&mut p, with_sets);
                 for d in 0..draws {
-                    p.bind_descriptor_sets(graphics, sets_layout, 0, &[sets[(d % 2) as usize]], &[]);
+                    p.bind_descriptor_sets(
+                        graphics,
+                        sets_layout,
+                        0,
+                        &[sets[(d % 2) as usize]],
+                        &[],
+                    );
                     majestix_vk::InPass::draw(&mut p, 3, 1, 0, 0);
                 }
                 majestix_vk::InPass::bind_pipeline(&mut p, with_push);
@@ -211,7 +270,11 @@ fn run(gpu: &common::Gpu) {
             if neutral_barriers {
                 majestix_core::backend::Recording::barrier(
                     &mut rec,
-                    &[Barrier::texture(target_texture, Access::COLOR_WRITE, Access::SAMPLED_READ)],
+                    &[Barrier::texture(
+                        target_texture,
+                        Access::COLOR_WRITE,
+                        Access::SAMPLED_READ,
+                    )],
                 );
             } else {
                 rec.barrier(&Barriers {
@@ -226,7 +289,8 @@ fn run(gpu: &common::Gpu) {
                 &[Barrier::texture(texture, Access::NONE, Access::COLOR_WRITE)],
             );
             {
-                let mut p = majestix_core::backend::Recording::begin_pass(&mut rec, &target, &pass_desc);
+                let mut p =
+                    majestix_core::backend::Recording::begin_pass(&mut rec, &target, &pass_desc);
                 p.bind_pipeline(with_sets);
                 for d in 0..draws {
                     p.bind_set(0, &sets[(d % 2) as usize], &[]);
@@ -240,7 +304,11 @@ fn run(gpu: &common::Gpu) {
             }
             majestix_core::backend::Recording::barrier(
                 &mut rec,
-                &[Barrier::texture(texture, Access::COLOR_WRITE, Access::SAMPLED_READ)],
+                &[Barrier::texture(
+                    texture,
+                    Access::COLOR_WRITE,
+                    Access::SAMPLED_READ,
+                )],
             );
         }
         let done = rec.finish().expect("recorded");
@@ -248,7 +316,9 @@ fn run(gpu: &common::Gpu) {
         if i >= 20 {
             if i % 2 == 0 { &mut direct } else { &mut traits }.push(took);
         }
-        frame.submit(gpu.queue(), [done], &[], &[]).expect("submitted");
+        frame
+            .submit(gpu.queue(), [done], &[], &[])
+            .expect("submitted");
     }
     device.wait_idle().expect("idle");
     let (dm, da) = stats(direct);

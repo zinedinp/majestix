@@ -36,7 +36,12 @@ pub trait Presenter<B: Backend> {
     /// # Errors
     ///
     /// The device was lost; the image isn't to be shown then.
-    fn submit(&mut self, frame: B::Frame<'_>, recorded: B::Recorded, acquired: &B::Acquired) -> Result<(), B>;
+    fn submit(
+        &mut self,
+        frame: B::Frame<'_>,
+        recorded: B::Recorded,
+        acquired: &B::Acquired,
+    ) -> Result<(), B>;
 
     /// Shows `acquired`, whose frame was [submitted](Self::submit).
     ///
@@ -50,7 +55,12 @@ pub trait Presenter<B: Backend> {
     /// # Errors
     ///
     /// As theirs.
-    fn present(&mut self, frame: B::Frame<'_>, recorded: B::Recorded, acquired: B::Acquired) -> Result<(), B> {
+    fn present(
+        &mut self,
+        frame: B::Frame<'_>,
+        recorded: B::Recorded,
+        acquired: B::Acquired,
+    ) -> Result<(), B> {
         self.submit(frame, recorded, &acquired)?;
         self.show(acquired)
     }

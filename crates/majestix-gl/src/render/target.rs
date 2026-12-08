@@ -61,7 +61,10 @@ impl Device {
     /// With no attachment, more than eight colours, a stale texture, or one
     /// not made for its use.
     pub fn create_target(&self, colors: &[View], depth: Option<View>) -> Result<Target> {
-        assert!(!colors.is_empty() || depth.is_some(), "a target without attachments");
+        assert!(
+            !colors.is_empty() || depth.is_some(),
+            "a target without attachments"
+        );
         assert!(colors.len() <= 8, "more than eight colour attachments");
         let mut extent = Extent::new(u32::MAX, u32::MAX);
         let mut fit = |v: &View| {
@@ -92,7 +95,8 @@ impl Device {
                 self.attach(glow::COLOR_ATTACHMENT0 + i, v);
             }
             if let Some(v) = &depth {
-                let point = if v.texture.format.class() == majestix_core::desc::Class::DepthStencil {
+                let point = if v.texture.format.class() == majestix_core::desc::Class::DepthStencil
+                {
                     glow::DEPTH_STENCIL_ATTACHMENT
                 } else {
                     glow::DEPTH_ATTACHMENT

@@ -200,13 +200,15 @@ pub fn gpu_with(wanted: &[Cap], surface: bool) -> Option<Gpu> {
             .iter()
             .filter_map(|e| e.extension_name_as_c_str().ok()),
     )
-    .with_instance(plan_instance.extensions().iter().copied().chain(
-        // What the surface needs, which device extensions (HDR metadata) depend on.
-        surface
-            .then_some([ash::khr::surface::NAME, ash::khr::win32_surface::NAME])
-            .into_iter()
-            .flatten(),
-    ));
+    .with_instance(
+        plan_instance.extensions().iter().copied().chain(
+            // What the surface needs, which device extensions (HDR metadata) depend on.
+            surface
+                .then_some([ash::khr::surface::NAME, ash::khr::win32_surface::NAME])
+                .into_iter()
+                .flatten(),
+        ),
+    );
     let at_1_0 = offer.api() < ApiVersion::V1_1;
     let mut probe = Probe::new(offer, wanted);
     // SAFETY: the probe's chains are the plain C structs.

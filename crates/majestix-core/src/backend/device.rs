@@ -117,7 +117,12 @@ pub trait Device<B: Backend>: Clone {
     /// # Errors
     ///
     /// Out of memory.
-    fn create_mapped_for<T: Pod>(&self, slot: Slot, len: usize, usage: BufferUsage) -> Result<B::Mapped<T>, B>;
+    fn create_mapped_for<T: Pod>(
+        &self,
+        slot: Slot,
+        len: usize,
+        usage: BufferUsage,
+    ) -> Result<B::Mapped<T>, B>;
 
     /// A ring of `len` `T`s per slot of `frames` that the GPU writes
     /// (copies, storage) and the CPU reads once the frame has finished.
@@ -140,7 +145,12 @@ pub trait Device<B: Backend>: Clone {
     /// # Errors
     ///
     /// Out of memory.
-    fn create_readback_for<T: Pod>(&self, slot: Slot, len: usize, usage: BufferUsage) -> Result<B::Mapped<T>, B>;
+    fn create_readback_for<T: Pod>(
+        &self,
+        slot: Slot,
+        len: usize,
+        usage: BufferUsage,
+    ) -> Result<B::Mapped<T>, B>;
 
     /// Upload space per slot of `frames`, keeping up to `keep` bytes
     /// between frames and growing by at least `min`.

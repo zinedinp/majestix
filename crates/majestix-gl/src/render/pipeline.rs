@@ -71,7 +71,11 @@ impl Device {
     /// # Panics
     ///
     /// As [`create_graphics_pipeline`](Self::create_graphics_pipeline).
-    pub fn create_graphics_pipeline_named(&self, desc: &Graphics<'_>, aliases: &[Alias<'_>]) -> Result<Pipeline> {
+    pub fn create_graphics_pipeline_named(
+        &self,
+        desc: &Graphics<'_>,
+        aliases: &[Alias<'_>],
+    ) -> Result<Pipeline> {
         self.check_sets(desc.sets)?;
         for a in desc.vertex_attributes {
             assert!(
@@ -157,7 +161,9 @@ impl Device {
         if kinds().any(|k| k == BindingKind::Storage) && !self.has(Capability::StorageBuffer) {
             return Err(Error::Unsupported("storage buffers".into()));
         }
-        if kinds().any(|k| k == BindingKind::StorageTexture) && !self.has(Capability::ImageLoadStore) {
+        if kinds().any(|k| k == BindingKind::StorageTexture)
+            && !self.has(Capability::ImageLoadStore)
+        {
             return Err(Error::Unsupported("storage images".into()));
         }
         if kinds().any(|k| k == BindingKind::TexelBuffer) && !self.has(Capability::TextureBuffer) {
@@ -190,7 +196,11 @@ impl Fixed {
                 Cull::None => gl.disable(glow::CULL_FACE),
                 Cull::Front | Cull::Back => {
                     gl.enable(glow::CULL_FACE);
-                    gl.cull_face(if self.cull == Cull::Front { glow::FRONT } else { glow::BACK });
+                    gl.cull_face(if self.cull == Cull::Front {
+                        glow::FRONT
+                    } else {
+                        glow::BACK
+                    });
                 }
             }
             gl.front_face(match self.front_face {
@@ -238,7 +248,12 @@ impl Fixed {
                     None => gl.disable(glow::BLEND),
                 }
                 let m = self.colors.first().map_or(M::ALL, |c| c.mask);
-                gl.color_mask(m.contains(M::R), m.contains(M::G), m.contains(M::B), m.contains(M::A));
+                gl.color_mask(
+                    m.contains(M::R),
+                    m.contains(M::G),
+                    m.contains(M::B),
+                    m.contains(M::A),
+                );
                 return;
             }
             for (i, c) in (0u32..).zip(&self.colors) {

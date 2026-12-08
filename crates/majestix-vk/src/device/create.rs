@@ -4,11 +4,11 @@ use ash::vk::{self, Handle as _};
 use numerobis::vulkan::alloc::Tiling;
 
 use super::{Device, Shared, lock};
+use crate::base::Dead;
 use crate::base::handle::{
     Buffer, DescriptorSetLayout, Handle, Image, ImageView, Kind, Pipeline, PipelineCache,
     PipelineLayout, QueryPool, Sampler, Semaphore, ShaderModule, Simple, Swapchain, TexelView,
 };
-use crate::base::Dead;
 use crate::error::Result;
 use crate::memory::{Allocation, MemoryUse, Owner, Priority, Request};
 use majestix_core::Spirv;
@@ -285,7 +285,9 @@ impl Device {
             range
         };
         assert!(
-            len > 0 && buffer.contains(offset, len) && offset.is_multiple_of(s.limits.texel_align.max(1)),
+            len > 0
+                && buffer.contains(offset, len)
+                && offset.is_multiple_of(s.limits.texel_align.max(1)),
             "texel view {offset}+{len} past a buffer of {} or unaligned to {}",
             buffer.size,
             s.limits.texel_align
@@ -712,7 +714,10 @@ impl Shared {
     fn image_requirements(&self, raw: vk::Image) -> (vk::MemoryRequirements, (bool, bool)) {
         if !self.allocator.dedicated_info {
             // SAFETY: `raw` is a live image of this device.
-            return (unsafe { self.raw.get_image_memory_requirements(raw) }, (false, false));
+            return (
+                unsafe { self.raw.get_image_memory_requirements(raw) },
+                (false, false),
+            );
         }
         let mut dedicated = vk::MemoryDedicatedRequirements::default();
         let mut req = vk::MemoryRequirements2::default().push_next(&mut dedicated);
@@ -734,7 +739,10 @@ impl Shared {
     fn buffer_requirements(&self, raw: vk::Buffer) -> (vk::MemoryRequirements, (bool, bool)) {
         if !self.allocator.dedicated_info {
             // SAFETY: `raw` is a live buffer of this device.
-            return (unsafe { self.raw.get_buffer_memory_requirements(raw) }, (false, false));
+            return (
+                unsafe { self.raw.get_buffer_memory_requirements(raw) },
+                (false, false),
+            );
         }
         let mut dedicated = vk::MemoryDedicatedRequirements::default();
         let mut req = vk::MemoryRequirements2::default().push_next(&mut dedicated);

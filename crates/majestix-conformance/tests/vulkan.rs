@@ -45,7 +45,10 @@ fn main() {
             println!("no Vulkan device: skipped");
             return;
         };
-        println!("\n== Vulkan, {route} route, validation {} ==", gpu.validated);
+        println!(
+            "\n== Vulkan, {route} route, validation {} ==",
+            gpu.validated
+        );
         let mut frames = majestix_vk::Frames::new(gpu.device(), gpu.queue(), 1).expect("frames");
         cases::run_cases::<Vulkan>(gpu.device(), &mut frames, &mut ran, &mut failed);
         gpu.device().wait_idle().expect("idle");

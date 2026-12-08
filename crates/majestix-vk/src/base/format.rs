@@ -235,7 +235,11 @@ mod tests {
         for f in F::ALL {
             let aspect = aspect(from_desc(f));
             if aspect == vk::ImageAspectFlags::COLOR {
-                assert_eq!(block(from_desc(f), aspect).map(|b| b.bytes), Some(f.bytes()), "{f:?}");
+                assert_eq!(
+                    block(from_desc(f), aspect).map(|b| b.bytes),
+                    Some(f.bytes()),
+                    "{f:?}"
+                );
             }
         }
     }

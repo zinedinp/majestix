@@ -36,7 +36,13 @@ impl<T: Pod> Arena<T> {
     /// # Panics
     ///
     /// With `capacity` 0 or a zero-sized `T`, or past 2 GiB.
-    pub fn new(device: &Device, capacity: u32, usage: BufferUsage, memory: Memory, priority: Priority) -> Result<Self> {
+    pub fn new(
+        device: &Device,
+        capacity: u32,
+        usage: BufferUsage,
+        memory: Memory,
+        priority: Priority,
+    ) -> Result<Self> {
         assert!(capacity > 0 && size_of::<T>() > 0, "empty arena");
         let buffer = device.create_buffer(&BufferDesc {
             size: size_of::<T>() as u64 * u64::from(capacity),

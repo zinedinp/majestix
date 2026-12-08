@@ -9,13 +9,8 @@ use numerobis::gl::{Capability, Plan, Route};
 type ClipControl = unsafe extern "system" fn(origin: u32, depth: u32);
 type MultiDrawArraysIndirect =
     unsafe extern "system" fn(mode: u32, indirect: *const c_void, count: i32, stride: i32);
-type MultiDrawElementsIndirect = unsafe extern "system" fn(
-    mode: u32,
-    ty: u32,
-    indirect: *const c_void,
-    count: i32,
-    stride: i32,
-);
+type MultiDrawElementsIndirect =
+    unsafe extern "system" fn(mode: u32, ty: u32, indirect: *const c_void, count: i32, stride: i32);
 type MultiDrawArraysIndirectCount = unsafe extern "system" fn(
     mode: u32,
     indirect: *const c_void,
@@ -95,7 +90,10 @@ impl Extra {
         let mdi = plan.route(Capability::MultiDrawIndirect);
         let count = plan.route(Capability::IndirectCount);
         let offer = &plan.offer;
-        let clear = (offer.info.version.at_least(numerobis::gl::GlVersion::gl(4, 3))
+        let clear = (offer
+            .info
+            .version
+            .at_least(numerobis::gl::GlVersion::gl(4, 3))
             || offer.has_extension("GL_ARB_clear_buffer_object"))
         .then_some(Route::Core(offer.info.version));
         Self {
@@ -129,12 +127,7 @@ impl Extra {
                 count,
                 MultiDrawElementsIndirectCount
             ),
-            clear_buffer_sub_data: load!(
-                loader,
-                "glClearBufferSubData",
-                clear,
-                ClearBufferSubData
-            ),
+            clear_buffer_sub_data: load!(loader, "glClearBufferSubData", clear, ClearBufferSubData),
         }
     }
 }
@@ -164,7 +157,10 @@ mod tests {
         assert!(address(&mut loader, "glClipControl", None).is_none());
         assert_eq!(
             asked,
-            ["glMultiDrawElementsIndirectCount", "glMultiDrawElementsIndirectCountARB"]
+            [
+                "glMultiDrawElementsIndirectCount",
+                "glMultiDrawElementsIndirectCountARB"
+            ]
         );
     }
 }

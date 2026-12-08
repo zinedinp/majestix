@@ -5,9 +5,9 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use majestix_gl::desc::{
-    Access, BindingKind, BufferCopy, BufferDesc, BufferUsage, Cull, Format, FrontFace,
-    IndexType, LayoutEntry, Load, Memory, PassDesc, Priority, Rate, Region, SamplerDesc, Store,
-    TextureDesc, TextureUsage, Transition, VertexAttribute, VertexBinding,
+    Access, BindingKind, BufferCopy, BufferDesc, BufferUsage, Cull, Format, FrontFace, IndexType,
+    LayoutEntry, Load, Memory, PassDesc, Priority, Rate, Region, SamplerDesc, Store, TextureDesc,
+    TextureUsage, Transition, VertexAttribute, VertexBinding,
 };
 use majestix_gl::numerobis::gl::Capability;
 use majestix_gl::{
@@ -109,7 +109,9 @@ fn color_target(device: &Device) -> (Texture, Target) {
             TextureUsage::COLOR_TARGET | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
         ))
         .expect("a texture");
-    let target = device.create_target(&[View::whole(texture)], None).expect("a target");
+    let target = device
+        .create_target(&[View::whole(texture)], None)
+        .expect("a target");
     (texture, target)
 }
 
@@ -136,12 +138,22 @@ fn vertices(device: &Device, data: &[f32]) -> majestix_gl::Buffer {
 const CLEAR: (Load, Store) = (Load::ClearColor([0.0, 0.0, 0.0, 0.0]), Store::Keep);
 
 /// One frame that runs `body` in a pass on `target`.
-fn frame_pass(device: &Device, target: &Target, body: impl FnOnce(&mut majestix_gl::InPass<'_, '_>)) {
+fn frame_pass(
+    device: &Device,
+    target: &Target,
+    body: impl FnOnce(&mut majestix_gl::InPass<'_, '_>),
+) {
     let mut frames = Frames::new(device, 1);
     let frame = frames.begin().expect("a frame");
     let mut rec = frame.record();
     {
-        let mut pass = rec.begin_pass(target, &PassDesc { colors: &[CLEAR], depth: None });
+        let mut pass = rec.begin_pass(
+            target,
+            &PassDesc {
+                colors: &[CLEAR],
+                depth: None,
+            },
+        );
         body(&mut pass);
     }
     let done = rec.finish().expect("recorded");
@@ -153,8 +165,17 @@ fn rows_lie_as_in_vulkan(device: &Device) {
     let (texture, target) = color_target(device);
     // The top half in Vulkan's NDC: y from -1 to 0.
     let quad = vertices(device, &[-1.0, -1.0, 3.0, -1.0, -1.0, 0.0]);
-    let binding = [VertexBinding { binding: 0, stride: 8, rate: Rate::Vertex }];
-    let attribute = [VertexAttribute { location: 0, binding: 0, format: Format::Rg32Sfloat, offset: 0 }];
+    let binding = [VertexBinding {
+        binding: 0,
+        stride: 8,
+        rate: Rate::Vertex,
+    }];
+    let attribute = [VertexAttribute {
+        location: 0,
+        binding: 0,
+        format: Format::Rg32Sfloat,
+        offset: 0,
+    }];
     let colors = [majestix_gl::desc::ColorTarget::new(Format::Rgba8Unorm)];
     let pipeline = device
         .create_graphics_pipeline(&Graphics {
@@ -172,7 +193,11 @@ fn rows_lie_as_in_vulkan(device: &Device) {
     });
     let px = read(device, texture);
     assert_eq!(px[0], [255, 0, 0, 255], "row 0 is the top");
-    assert_eq!(px[(SIZE * (SIZE - 1)) as usize], [0, 0, 0, 0], "the last row is the bottom");
+    assert_eq!(
+        px[(SIZE * (SIZE - 1)) as usize],
+        [0, 0, 0, 0],
+        "the last row is the bottom"
+    );
     device.retire(pipeline);
     device.retire(quad);
     device.retire(target);
@@ -183,10 +208,22 @@ fn winding_follows_vulkan(device: &Device) {
     let (texture, target) = color_target(device);
     // Top-left, top-right, bottom-left: clockwise on a y-down screen.
     let tri = vertices(device, &[-1.0, -1.0, 3.0, -1.0, -1.0, 3.0]);
-    let binding = [VertexBinding { binding: 0, stride: 8, rate: Rate::Vertex }];
-    let attribute = [VertexAttribute { location: 0, binding: 0, format: Format::Rg32Sfloat, offset: 0 }];
+    let binding = [VertexBinding {
+        binding: 0,
+        stride: 8,
+        rate: Rate::Vertex,
+    }];
+    let attribute = [VertexAttribute {
+        location: 0,
+        binding: 0,
+        format: Format::Rg32Sfloat,
+        offset: 0,
+    }];
     let colors = [majestix_gl::desc::ColorTarget::new(Format::Rgba8Unorm)];
-    for (front, drawn) in [(FrontFace::CounterClockwise, false), (FrontFace::Clockwise, true)] {
+    for (front, drawn) in [
+        (FrontFace::CounterClockwise, false),
+        (FrontFace::Clockwise, true),
+    ] {
         let pipeline = device
             .create_graphics_pipeline(&Graphics {
                 vertex_bindings: &binding,
@@ -222,9 +259,13 @@ fn sets_bind_by_name(device: &Device) {
             TextureUsage::SAMPLED | TextureUsage::COPY_DST,
         ))
         .expect("a texture");
-    let texels: [u8; 16] = [200, 0, 0, 255, 0, 200, 0, 255, 0, 0, 200, 255, 200, 200, 200, 255];
+    let texels: [u8; 16] = [
+        200, 0, 0, 255, 0, 200, 0, 255, 0, 0, 200, 255, 200, 200, 200, 255,
+    ];
     device.write_texture(source, Region::whole(source.extent()), &texels);
-    let sampler = device.create_sampler(&SamplerDesc::default()).expect("a sampler");
+    let sampler = device
+        .create_sampler(&SamplerDesc::default())
+        .expect("a sampler");
     let uniform = device
         .create_buffer(&BufferDesc {
             size: 16,
@@ -235,8 +276,14 @@ fn sets_bind_by_name(device: &Device) {
         .expect("a buffer");
     device.write_buffer(uniform, 0, &bytes_of(&[0.5f32, 1.0, 1.0, 1.0]));
     let layout = [
-        LayoutEntry { binding: 0, kind: BindingKind::SampledTexture },
-        LayoutEntry { binding: 1, kind: BindingKind::Uniform },
+        LayoutEntry {
+            binding: 0,
+            kind: BindingKind::SampledTexture,
+        },
+        LayoutEntry {
+            binding: 1,
+            kind: BindingKind::Uniform,
+        },
     ];
     let colors = [majestix_gl::desc::ColorTarget::new(Format::Rgba8Unorm)];
     let pipeline = device
@@ -246,10 +293,26 @@ fn sets_bind_by_name(device: &Device) {
             ..Graphics::new(Shader::new(FLAT_VS), Some(Shader::new(SAMPLE_FS)))
         })
         .expect("a pipeline");
-    let set = device.create_bind_set(&layout, &[
-        (0, Resource::Sampled { texture: source, sampler }),
-        (1, Resource::Uniform { buffer: uniform, offset: 0, size: 16 }),
-    ]);
+    let set = device.create_bind_set(
+        &layout,
+        &[
+            (
+                0,
+                Resource::Sampled {
+                    texture: source,
+                    sampler,
+                },
+            ),
+            (
+                1,
+                Resource::Uniform {
+                    buffer: uniform,
+                    offset: 0,
+                    size: 16,
+                },
+            ),
+        ],
+    );
     frame_pass(device, &target, |pass| {
         // Bound before the pipeline: it goes to the pipeline's slots.
         pass.bind_set(0, &set, &[]);
@@ -271,7 +334,12 @@ fn sets_bind_by_name(device: &Device) {
 fn instances_and_vertex_offsets(device: &Device) {
     let (texture, target) = color_target(device);
     // Two triangles' worth: the second (from vertex 3) covers the screen.
-    let tri = vertices(device, &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, -1.0, 3.0, -1.0, -1.0, 3.0]);
+    let tri = vertices(
+        device,
+        &[
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, -1.0, 3.0, -1.0, -1.0, 3.0,
+        ],
+    );
     let tints = vertices(device, &[1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0]);
     let indices = device
         .create_buffer(&BufferDesc {
@@ -283,12 +351,30 @@ fn instances_and_vertex_offsets(device: &Device) {
         .expect("a buffer");
     device.write_buffer(indices, 0, &bytes_of(&[0u16, 1, 2, 0]));
     let bindings = [
-        VertexBinding { binding: 0, stride: 8, rate: Rate::Vertex },
-        VertexBinding { binding: 1, stride: 16, rate: Rate::Instance },
+        VertexBinding {
+            binding: 0,
+            stride: 8,
+            rate: Rate::Vertex,
+        },
+        VertexBinding {
+            binding: 1,
+            stride: 16,
+            rate: Rate::Instance,
+        },
     ];
     let attributes = [
-        VertexAttribute { location: 0, binding: 0, format: Format::Rg32Sfloat, offset: 0 },
-        VertexAttribute { location: 1, binding: 1, format: Format::Rgba32Sfloat, offset: 0 },
+        VertexAttribute {
+            location: 0,
+            binding: 0,
+            format: Format::Rg32Sfloat,
+            offset: 0,
+        },
+        VertexAttribute {
+            location: 1,
+            binding: 1,
+            format: Format::Rgba32Sfloat,
+            offset: 0,
+        },
     ];
     let colors = [majestix_gl::desc::ColorTarget::new(Format::Rgba8Unorm)];
     let pipeline = device
@@ -318,8 +404,13 @@ fn instances_and_vertex_offsets(device: &Device) {
 
 fn mapped_rings_per_frame(device: &Device) {
     let mut frames = Frames::new(device, 2);
-    let mut ring: Mapped<u32> =
-        Mapped::new(device, &frames, 4, BufferUsage::COPY_SRC | BufferUsage::UNIFORM).expect("a ring");
+    let mut ring: Mapped<u32> = Mapped::new(
+        device,
+        &frames,
+        4,
+        BufferUsage::COPY_SRC | BufferUsage::UNIFORM,
+    )
+    .expect("a ring");
     let out = device
         .create_buffer(&BufferDesc {
             size: 16 * 4,
@@ -330,13 +421,18 @@ fn mapped_rings_per_frame(device: &Device) {
         .expect("a buffer");
     for n in 0..4u32 {
         let frame = frames.begin().expect("a frame");
-        ring.write(&frame).copy_from_slice(&[n, n + 1, n + 2, n + 3]);
+        ring.write(&frame)
+            .copy_from_slice(&[n, n + 1, n + 2, n + 3]);
         let mut rec = frame.record();
         let src = ring.offset(frame.slot());
         rec.copy_buffer(
             ring.buffer(),
             out,
-            &[BufferCopy { src_offset: src, dst_offset: u64::from(n) * 16, size: 16 }],
+            &[BufferCopy {
+                src_offset: src,
+                dst_offset: u64::from(n) * 16,
+                size: 16,
+            }],
         );
         let done = rec.finish().expect("recorded");
         frame.submit(done).expect("submitted");
@@ -344,7 +440,12 @@ fn mapped_rings_per_frame(device: &Device) {
     frames.wait_idle().expect("idle");
     let mut back = [0u8; 64];
     device.read_buffer(out, 0, &mut back);
-    let words: Vec<u32> = back.as_chunks::<4>().0.iter().map(|c| u32::from_ne_bytes(*c)).collect();
+    let words: Vec<u32> = back
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_ne_bytes(*c))
+        .collect();
     let want: Vec<u32> = (0..4).flat_map(|n| [n, n + 1, n + 2, n + 3]).collect();
     assert_eq!(words, want);
     println!("        (ring persistent: {})", ring.is_persistent());
@@ -365,7 +466,15 @@ fn copies_and_fills(device: &Device) {
     let mut rec = frame.record();
     rec.fill_buffer(a, 0, 64, 0xAABB_CCDD);
     rec.update_buffer(a, 8, &[7u32, 8]);
-    rec.copy_buffer(a, b, &[BufferCopy { src_offset: 0, dst_offset: 0, size: 64 }]);
+    rec.copy_buffer(
+        a,
+        b,
+        &[BufferCopy {
+            src_offset: 0,
+            dst_offset: 0,
+            size: 64,
+        }],
+    );
     let done = rec.finish().expect("recorded");
     frame.submit(done).expect("submitted");
     frames.wait_idle().expect("idle");
@@ -390,11 +499,28 @@ fn compute_writes_storage(device: &Device) {
             priority: Priority::Normal,
         })
         .expect("a buffer");
-    let layout = [LayoutEntry { binding: 0, kind: BindingKind::Storage }];
+    let layout = [LayoutEntry {
+        binding: 0,
+        kind: BindingKind::Storage,
+    }];
     let pipeline = device
-        .create_compute_pipeline(&Compute { shader: Shader::new(FILL_CS), sets: &[&layout], push: 0 })
+        .create_compute_pipeline(&Compute {
+            shader: Shader::new(FILL_CS),
+            sets: &[&layout],
+            push: 0,
+        })
         .expect("a pipeline");
-    let set = device.create_bind_set(&layout, &[(0, Resource::Storage { buffer, offset: 0, size: 256 * 4 })]);
+    let set = device.create_bind_set(
+        &layout,
+        &[(
+            0,
+            Resource::Storage {
+                buffer,
+                offset: 0,
+                size: 256 * 4,
+            },
+        )],
+    );
     let mut frames = Frames::new(device, 1);
     let frame = frames.begin().expect("a frame");
     let mut rec = frame.record();
@@ -431,8 +557,17 @@ fn indirect_draws(device: &Device) {
         })
         .expect("a buffer");
     device.write_buffer(indirect, 0, &bytes_of(&commands));
-    let binding = [VertexBinding { binding: 0, stride: 8, rate: Rate::Vertex }];
-    let attribute = [VertexAttribute { location: 0, binding: 0, format: Format::Rg32Sfloat, offset: 0 }];
+    let binding = [VertexBinding {
+        binding: 0,
+        stride: 8,
+        rate: Rate::Vertex,
+    }];
+    let attribute = [VertexAttribute {
+        location: 0,
+        binding: 0,
+        format: Format::Rg32Sfloat,
+        offset: 0,
+    }];
     let colors = [majestix_gl::desc::ColorTarget::new(Format::Rgba8Unorm)];
     let pipeline = device
         .create_graphics_pipeline(&Graphics {
@@ -458,7 +593,12 @@ fn indirect_draws(device: &Device) {
 
 fn stale_handles_panic(device: &Device) {
     let buffer = device
-        .create_buffer(&BufferDesc { size: 4, usage: BufferUsage::COPY_DST, memory: Memory::Device, priority: Priority::Normal })
+        .create_buffer(&BufferDesc {
+            size: 4,
+            usage: BufferUsage::COPY_DST,
+            memory: Memory::Device,
+            priority: Priority::Normal,
+        })
         .expect("a buffer");
     device.retire(buffer);
     let stale = catch_unwind(AssertUnwindSafe(|| device.write_buffer(buffer, 0, &[0; 4])));

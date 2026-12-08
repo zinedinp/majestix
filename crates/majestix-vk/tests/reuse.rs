@@ -19,7 +19,11 @@ fn arena_reuses_ranges_after_their_epoch() {
         let device = gpu.device();
         let queue = gpu.queue();
         let mut frames = Frames::new(device, queue, 2).unwrap();
-        for memory in [MemoryUse::Device, MemoryUse::DeviceMapped, MemoryUse::Upload] {
+        for memory in [
+            MemoryUse::Device,
+            MemoryUse::DeviceMapped,
+            MemoryUse::Upload,
+        ] {
             let mut arena = Arena::<u32>::new(
                 device,
                 16,
@@ -42,7 +46,10 @@ fn arena_reuses_ranges_after_their_epoch() {
             assert_eq!((a.offset, b.offset), (0, 8));
             assert!(arena.alloc(&[3]).is_none(), "full");
             arena.free(a);
-            assert!(arena.alloc(&[3]).is_none(), "freed in the epoch being recorded");
+            assert!(
+                arena.alloc(&[3]).is_none(),
+                "freed in the epoch being recorded"
+            );
             let mut copied_in = None;
             for n in 0..6 {
                 let frame = frames.begin().unwrap();
@@ -84,7 +91,11 @@ fn arena_reuses_ranges_after_their_epoch() {
                 frame.submit(queue, [recorded], &[], &[]).unwrap();
                 arena.submitted();
             }
-            assert_eq!(arena.alloc(&[3; 8]).map(|r| r.offset), Some(0), "back after its frame");
+            assert_eq!(
+                arena.alloc(&[3; 8]).map(|r| r.offset),
+                Some(0),
+                "back after its frame"
+            );
             assert!(!arena.is_unused());
         }
         drop(frames);
@@ -163,9 +174,15 @@ fn descriptor_pools_are_reused() {
             device.retire(set);
         }
         device.wait_idle().unwrap();
-        assert!(device.descriptor_pools() <= before.max(1), "emptied pools go");
+        assert!(
+            device.descriptor_pools() <= before.max(1),
+            "emptied pools go"
+        );
         let sets = make();
-        assert!(device.descriptor_pools() <= grown, "no more than the first time");
+        assert!(
+            device.descriptor_pools() <= grown,
+            "no more than the first time"
+        );
         drop(sets);
         device.retire(buffer);
         device.wait_idle().unwrap();

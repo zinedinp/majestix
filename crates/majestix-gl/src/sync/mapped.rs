@@ -78,7 +78,12 @@ impl<T: Pod> Mapped<T> {
     /// # Panics
     ///
     /// As [`new`](Self::new).
-    pub fn readback(device: &Device, frames: &Frames, len: usize, usage: BufferUsage) -> Result<Self> {
+    pub fn readback(
+        device: &Device,
+        frames: &Frames,
+        len: usize,
+        usage: BufferUsage,
+    ) -> Result<Self> {
         Self::make(device, (frames.count(), None), len, usage, true)
     }
 
@@ -92,7 +97,12 @@ impl<T: Pod> Mapped<T> {
     /// # Panics
     ///
     /// As [`new`](Self::new).
-    pub fn readback_for_slot(device: &Device, slot: Slot, len: usize, usage: BufferUsage) -> Result<Self> {
+    pub fn readback_for_slot(
+        device: &Device,
+        slot: Slot,
+        len: usize,
+        usage: BufferUsage,
+    ) -> Result<Self> {
         Self::make(device, (slot.count, Some(slot.index)), len, usage, true)
     }
 
@@ -114,13 +124,21 @@ impl<T: Pod> Mapped<T> {
             let raw = gl.create_buffer().map_err(Error::Create)?;
             gl.bind_buffer(glow::COPY_WRITE_BUFFER, Some(raw));
             let mapped = if persistent {
-                let access = if readback { glow::MAP_READ_BIT } else { glow::MAP_WRITE_BIT };
+                let access = if readback {
+                    glow::MAP_READ_BIT
+                } else {
+                    glow::MAP_WRITE_BIT
+                };
                 let flags = access | glow::MAP_PERSISTENT_BIT | glow::MAP_COHERENT_BIT;
                 gl.buffer_storage(glow::COPY_WRITE_BUFFER, int(size), None, flags);
                 let p = gl.map_buffer_range(glow::COPY_WRITE_BUFFER, 0, int(size), flags);
                 Some(NonNull::new(p).ok_or_else(|| Error::Create("a persistent mapping".into()))?)
             } else {
-                let hint = if readback { glow::STREAM_READ } else { glow::DYNAMIC_DRAW };
+                let hint = if readback {
+                    glow::STREAM_READ
+                } else {
+                    glow::DYNAMIC_DRAW
+                };
                 gl.buffer_data_size(glow::COPY_WRITE_BUFFER, int(size), hint);
                 None
             };
@@ -140,7 +158,11 @@ impl<T: Pod> Mapped<T> {
             slots,
             only,
             mapping: mapped,
-            shadow: if mapped.is_none() { vec![zeroed(); len] } else { Vec::new() },
+            shadow: if mapped.is_none() {
+                vec![zeroed(); len]
+            } else {
+                Vec::new()
+            },
             readback,
             _t: PhantomData,
         })
@@ -156,7 +178,10 @@ impl<T: Pod> Mapped<T> {
     pub fn write<'f>(&'f mut self, frame: &Frame<'_>) -> Write<'f, T> {
         assert!(!self.readback, "writing a readback ring");
         let offset = self.slot_offset(frame);
-        let upload = self.mapping.is_none().then(|| (self.device.clone(), self.buffer, offset));
+        let upload = self
+            .mapping
+            .is_none()
+            .then(|| (self.device.clone(), self.buffer, offset));
         Write {
             slice: self.slice(offset),
             upload,
@@ -175,7 +200,9 @@ impl<T: Pod> Mapped<T> {
         if self.mapping.is_none() {
             let bytes = size_of_val(self.shadow.as_slice());
             // SAFETY: the shadow's own bytes; `Pod` takes any bit pattern.
-            let out = unsafe { std::slice::from_raw_parts_mut(self.shadow.as_mut_ptr().cast::<u8>(), bytes) };
+            let out = unsafe {
+                std::slice::from_raw_parts_mut(self.shadow.as_mut_ptr().cast::<u8>(), bytes)
+            };
             self.device.read_buffer(self.buffer, offset, out);
         }
         self.slice(offset)
@@ -195,7 +222,9 @@ impl<T: Pod> Mapped<T> {
             // the slot's previous frame has finished.
             Some(base) => unsafe {
                 std::slice::from_raw_parts_mut(
-                    base.as_ptr().add(usize::try_from(offset).expect("2 GiB fits usize")).cast::<T>(),
+                    base.as_ptr()
+                        .add(usize::try_from(offset).expect("2 GiB fits usize"))
+                        .cast::<T>(),
                     self.len,
                 )
             },
@@ -218,7 +247,11 @@ impl<T: Pod> Mapped<T> {
         match self.only {
             None => self.stride * u64::from(slot.index),
             Some(only) => {
-                assert_eq!(slot.index, only, "a region of slot {only} reached from slot {}", slot.index);
+                assert_eq!(
+                    slot.index, only,
+                    "a region of slot {only} reached from slot {}",
+                    slot.index
+                );
                 0
             }
         }

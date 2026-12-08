@@ -277,7 +277,10 @@ impl Presenter {
     /// # Errors
     ///
     /// The surface is lost.
-    pub fn surface_format(&self, encoding: policy::Encoding) -> Result<Option<majestix_core::desc::Format>> {
+    pub fn surface_format(
+        &self,
+        encoding: policy::Encoding,
+    ) -> Result<Option<majestix_core::desc::Format>> {
         let chosen = policy::surface_format(&offered(&self.surface_formats()?), encoding);
         Ok(chosen.and_then(|f| {
             crate::format::to_desc(vk::Format::from_raw(i32::try_from(f.format).ok()?))
@@ -484,7 +487,10 @@ impl Presenter {
             self.stale = true;
         }
         for _ in 0..2 {
-            if (!self.has_chain() || self.stale || self.dxgi_resized(window) || self.window_resized(window))
+            if (!self.has_chain()
+                || self.stale
+                || self.dxgi_resized(window)
+                || self.window_resized(window))
                 && !self.recreate(window)?
             {
                 return Ok(None);
@@ -534,7 +540,10 @@ impl Presenter {
                         // compositor's feedback offers better modifiers, as for direct
                         // scanout). One new chain answers it; a chain that is itself
                         // suboptimal stays, so a driver that always says it can't loop.
-                        if !self.stale && current.is_none() && self.suboptimal == Suboptimal::Settled {
+                        if !self.stale
+                            && current.is_none()
+                            && self.suboptimal == Suboptimal::Settled
+                        {
                             self.stale = true;
                             self.suboptimal = Suboptimal::Remaking;
                         }
@@ -640,7 +649,10 @@ impl Presenter {
         let Some(extent) = caps.extent(window) else {
             return Ok(false);
         };
-        let sized_by_window = caps.current().is_none().then_some((window.width, window.height));
+        let sized_by_window = caps
+            .current()
+            .is_none()
+            .then_some((window.width, window.height));
         // SAFETY: a live surface of the instance.
         let (formats, modes) = unsafe {
             (
@@ -689,9 +701,10 @@ impl Presenter {
         drop(self.dxgi.chain.take());
         let old = self.chain.take();
         // FreeSync 2's local dimming, only where the display has it.
-        let mut native = vk::SwapchainDisplayNativeHdrCreateInfoAMD::default().local_dimming_enable(
-            self.config.local_dimming && self.local_dimming_supported() == Some(true),
-        );
+        let mut native = vk::SwapchainDisplayNativeHdrCreateInfoAMD::default()
+            .local_dimming_enable(
+                self.config.local_dimming && self.local_dimming_supported() == Some(true),
+            );
         let native_hdr = output == Output::DisplayNative && self.native_caps.is_some();
         let mut info = vk::SwapchainCreateInfoKHR::default()
             .surface(self.surface)
@@ -803,12 +816,16 @@ impl Presenter {
         window: Extent,
         extent: Extent,
     ) -> Result<bool> {
-        let wanted = self.config.dynamic_hdr && matches!(output, Output::Hdr10(_)) && self.dxgi.error.is_none();
+        let wanted = self.config.dynamic_hdr
+            && matches!(output, Output::Hdr10(_))
+            && self.dxgi.error.is_none();
         let Some(target) = self.dxgi.target.clone().filter(|_| wanted) else {
             return Ok(false);
         };
         if !dxgi::supported(&self.device) {
-            self.dxgi.error = Some("the device lacks Vulkan 1.1, timeline semaphores or Win32 handles".to_owned());
+            self.dxgi.error = Some(
+                "the device lacks Vulkan 1.1, timeline semaphores or Win32 handles".to_owned(),
+            );
             return Ok(false);
         }
         self.device.wait_idle()?;
@@ -862,7 +879,13 @@ impl Presenter {
     /// The device is idle and nothing recorded since names the chain's images.
     unsafe fn destroy_now(&self, chain: Chain) {
         let s = &*self.device.shared;
-        let Chain { handle, images, views, ready, .. } = chain;
+        let Chain {
+            handle,
+            images,
+            views,
+            ready,
+            ..
+        } = chain;
         for image in images {
             self.device.retire(image);
         }
@@ -895,7 +918,10 @@ impl Presenter {
     pub fn usage(&self) -> vk::ImageUsageFlags {
         #[cfg(windows)]
         if let Some(c) = &self.dxgi.chain {
-            return c.images.first().map_or(vk::ImageUsageFlags::empty(), |i| i.usage);
+            return c
+                .images
+                .first()
+                .map_or(vk::ImageUsageFlags::empty(), |i| i.usage);
         }
         self.chain
             .as_ref()

@@ -94,7 +94,8 @@ impl Texture {
     ///
     /// For a format `majestix-core` doesn't name.
     pub(crate) fn of_swapchain(image: Image, view: ImageView) -> Self {
-        Self::borrowed(image, view).unwrap_or_else(|| panic!("swapchain format {:?}", image.format()))
+        Self::borrowed(image, view)
+            .unwrap_or_else(|| panic!("swapchain format {:?}", image.format()))
     }
 }
 
@@ -123,7 +124,10 @@ impl Device {
             "a cube texture needs six layers"
         );
         let deep = desc.dimension == Dimension::D3;
-        assert!(!deep || desc.extent.depth > 1, "a 3D texture one texel deep");
+        assert!(
+            !deep || desc.extent.depth > 1,
+            "a 3D texture one texel deep"
+        );
         let format = crate::format::from_desc(desc.format);
         let mut image = ImageDesc::d2(
             format,
@@ -177,7 +181,12 @@ impl Device {
     /// # Errors
     ///
     /// Out of memory.
-    pub(crate) fn subview(&self, texture: Texture, mip: u32, layer: Option<u32>) -> Result<ImageView> {
+    pub(crate) fn subview(
+        &self,
+        texture: Texture,
+        mip: u32,
+        layer: Option<u32>,
+    ) -> Result<ImageView> {
         let image = texture.image;
         let single = image.layers() == 1 && layer.is_none_or(|l| l == 0);
         if mip == 0 && image.mips() == 1 && (single || layer.is_none()) {
@@ -193,7 +202,11 @@ impl Device {
             base_mip_level: mip,
             level_count: 1,
             base_array_layer: layer.unwrap_or(0),
-            layer_count: if layer.is_some() { 1 } else { vk::REMAINING_ARRAY_LAYERS },
+            layer_count: if layer.is_some() {
+                1
+            } else {
+                vk::REMAINING_ARRAY_LAYERS
+            },
         };
         let ty = if layer.is_some() {
             vk::ImageViewType::TYPE_2D

@@ -106,8 +106,12 @@ impl Compositor {
     pub fn label(&self) -> String {
         match self {
             Self::Dwm => "DWM".to_owned(),
-            Self::Wayland(name) => name.as_deref().map_or("Wayland".to_owned(), |n| format!("Wayland ({n})")),
-            Self::X11(name) => name.as_deref().map_or("X11".to_owned(), |n| format!("X11 ({n})")),
+            Self::Wayland(name) => name
+                .as_deref()
+                .map_or("Wayland".to_owned(), |n| format!("Wayland ({n})")),
+            Self::X11(name) => name
+                .as_deref()
+                .map_or("X11".to_owned(), |n| format!("X11 ({n})")),
             Self::Quartz => "Quartz".to_owned(),
             Self::Unknown => "unknown".to_owned(),
         }
@@ -155,7 +159,9 @@ fn compositor() -> Compositor {
     if cfg!(target_os = "macos") {
         return Compositor::Quartz;
     }
-    let desktop = std::env::var("XDG_CURRENT_DESKTOP").ok().filter(|d| !d.is_empty());
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP")
+        .ok()
+        .filter(|d| !d.is_empty());
     if std::env::var_os("WAYLAND_DISPLAY").is_some() {
         Compositor::Wayland(desktop)
     } else if std::env::var_os("DISPLAY").is_some() {
@@ -174,7 +180,12 @@ impl DisplayInfo {
         self.output
             .map(|o| o.mastering.max_luminance)
             .filter(positive)
-            .or_else(|| self.compositor_hdr()?.target.map(|t| t.max_luminance).filter(positive))
+            .or_else(|| {
+                self.compositor_hdr()?
+                    .target
+                    .map(|t| t.max_luminance)
+                    .filter(positive)
+            })
             .or_else(|| self.edid.as_ref()?.hdr?.max_luminance)
     }
 
@@ -224,7 +235,11 @@ impl DisplayInfo {
         if let Some(o) = self.output {
             lines.push(format!(
                 "dxgi: hdr {}, {} bits, peak {:.0} cd/m2 ({:.0} full frame), black {:.4}",
-                o.hdr, o.bits_per_color, o.mastering.max_luminance, o.max_full_frame, o.mastering.min_luminance
+                o.hdr,
+                o.bits_per_color,
+                o.mastering.max_luminance,
+                o.max_full_frame,
+                o.mastering.min_luminance
             ));
         }
         if let Some(os) = self.os {
@@ -285,16 +300,27 @@ mod tests {
             }),
             ..Edid::default()
         });
-        assert_eq!((info.peak(), info.display_hdr_hint()), (Some(650.0), Some(600)));
+        assert_eq!(
+            (info.peak(), info.display_hdr_hint()),
+            (Some(650.0), Some(600))
+        );
         info.output = Some(Output {
             hdr: true,
             bits_per_color: 10,
-            mastering: MasteringDisplay { max_luminance: 1499.0, ..Default::default() },
+            mastering: MasteringDisplay {
+                max_luminance: 1499.0,
+                ..Default::default()
+            },
             max_full_frame: 800.0,
         });
-        assert_eq!((info.peak(), info.display_hdr_hint(), info.hdr_on()), (Some(1499.0), Some(1400), Some(true)));
+        assert_eq!(
+            (info.peak(), info.display_hdr_hint(), info.hdr_on()),
+            (Some(1499.0), Some(1400), Some(true))
+        );
         let os = AdvancedColor(0b0011);
-        assert!(os.supported() && os.enabled() && !os.wide_color_enforced() && !os.force_disabled());
+        assert!(
+            os.supported() && os.enabled() && !os.wide_color_enforced() && !os.force_disabled()
+        );
         assert!(info.lines().iter().any(|l| l.starts_with("dxgi: hdr true")));
     }
 
@@ -310,11 +336,21 @@ mod tests {
             compositor_color: Some(collect.finish()),
             ..DisplayInfo::default()
         };
-        assert_eq!((info.peak(), info.sdr_white(), info.hdr_on()), (Some(800.0), Some(203.0), Some(true)));
-        assert!(info.lines().iter().any(|l| l.starts_with("compositor: PQ, white 203")));
+        assert_eq!(
+            (info.peak(), info.sdr_white(), info.hdr_on()),
+            (Some(800.0), Some(203.0), Some(true))
+        );
+        assert!(
+            info.lines()
+                .iter()
+                .any(|l| l.starts_with("compositor: PQ, white 203"))
+        );
         if let Some(c) = &mut info.compositor_color {
             c.transfer = Some(Transfer::Gamma22);
         }
-        assert_eq!((info.peak(), info.sdr_white(), info.hdr_on()), (None, None, Some(false)));
+        assert_eq!(
+            (info.peak(), info.sdr_white(), info.hdr_on()),
+            (None, None, Some(false))
+        );
     }
 }

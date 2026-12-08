@@ -92,10 +92,7 @@ impl<B: Backend> Barrier<B> {
     #[must_use]
     pub const fn transition(&self) -> Transition {
         match *self {
-            Self::Memory(t)
-            | Self::Buffer(_, t)
-            | Self::Texture(_, t)
-            | Self::Discard(_, t) => t,
+            Self::Memory(t) | Self::Buffer(_, t) | Self::Texture(_, t) | Self::Discard(_, t) => t,
         }
     }
 }

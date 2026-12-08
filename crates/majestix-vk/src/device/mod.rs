@@ -14,9 +14,9 @@ use ash::vk::{self, Handle as _};
 use numerobis::vulkan::alloc::AllocationCount;
 use numerobis::vulkan::{Capability, Memory, Plan};
 
+use crate::base::Retired;
 use crate::base::handle::{Handle, Id, Kind};
 use crate::base::{Dead, Registry};
-use crate::base::Retired;
 use crate::error::{Error, Result};
 use crate::memory::{Allocator, Warning};
 
@@ -305,14 +305,20 @@ impl Device {
     pub fn format_properties(&self, format: vk::Format) -> vk::FormatProperties {
         let s = &*self.shared;
         // SAFETY: the instance's own physical device (`adopt`'s promise).
-        unsafe { s.instance.get_physical_device_format_properties(s.physical, format) }
+        unsafe {
+            s.instance
+                .get_physical_device_format_properties(s.physical, format)
+        }
     }
 
     /// The first of numerobis's depth formats for `wish` the device
     /// attaches (and samples, where asked) with optimal tiling, by
     /// majestix-core's name.
     #[must_use]
-    pub fn depth_format(&self, wish: numerobis::vulkan::format::Depth) -> Option<majestix_core::desc::Format> {
+    pub fn depth_format(
+        &self,
+        wish: numerobis::vulkan::format::Depth,
+    ) -> Option<majestix_core::desc::Format> {
         let optimal = |raw: u32| {
             i32::try_from(raw).map_or(0, |raw| {
                 self.format_properties(vk::Format::from_raw(raw))

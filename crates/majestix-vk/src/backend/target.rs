@@ -94,19 +94,35 @@ impl RenderTarget {
     ///
     /// With no attachment, a stale texture, one not made for its use, or
     /// attachments of different sizes.
-    pub(crate) fn new(device: &Device, colors: &[View<Vulkan>], depth: Option<View<Vulkan>>) -> Result<Self> {
+    pub(crate) fn new(
+        device: &Device,
+        colors: &[View<Vulkan>],
+        depth: Option<View<Vulkan>>,
+    ) -> Result<Self> {
         use majestix_core::desc::TextureUsage as U;
-        assert!(!colors.is_empty() || depth.is_some(), "a target without attachments");
+        assert!(
+            !colors.is_empty() || depth.is_some(),
+            "a target without attachments"
+        );
         let view = |v: &View<Vulkan>, usage: U| -> Result<(ImageView, Format)> {
-            assert!(v.texture.usage.contains(usage), "an attachment without {usage:?}");
-            Ok((device.subview(v.texture, v.mip, Some(v.layer))?, v.texture.format))
+            assert!(
+                v.texture.usage.contains(usage),
+                "an attachment without {usage:?}"
+            );
+            Ok((
+                device.subview(v.texture, v.mip, Some(v.layer))?,
+                v.texture.format,
+            ))
         };
         let colors = colors
             .iter()
             .map(|v| view(v, U::COLOR_TARGET))
             .collect::<Result<Vec<_>>>()?;
         let depth = depth.map(|v| view(&v, U::DEPTH_TARGET)).transpose()?;
-        let e = colors.first().or(depth.as_ref()).map_or_else(vk::Extent3D::default, |(v, _)| v.extent());
+        let e = colors
+            .first()
+            .or(depth.as_ref())
+            .map_or_else(vk::Extent3D::default, |(v, _)| v.extent());
         Ok(Self {
             device: device.clone(),
             colors,
@@ -130,8 +146,12 @@ impl RenderTarget {
 
     /// Where in `passes` `desc`'s combination is, made if it is new.
     fn made(&self, passes: &mut Vec<Made>, desc: &PassDesc<'_>) -> Result<usize> {
-        let ops_of: Small<_, 9> =
-            Small::collect(desc.colors.iter().chain(&desc.depth).map(|&(l, s)| ops(l, s)));
+        let ops_of: Small<_, 9> = Small::collect(
+            desc.colors
+                .iter()
+                .chain(&desc.depth)
+                .map(|&(l, s)| ops(l, s)),
+        );
         if let Some(at) = passes.iter().position(|(o, _, _)| o[..] == ops_of[..]) {
             return Ok(at);
         }
@@ -146,7 +166,9 @@ impl RenderTarget {
             .zip(ops_of.iter())
             .map(|(&(_, f), &o)| attachment(f, o))
             .collect();
-        let depth = self.depth.map(|(_, f)| attachment(f, ops_of[self.colors.len()]));
+        let depth = self
+            .depth
+            .map(|(_, f)| attachment(f, ops_of[self.colors.len()]));
         let pass = Pass::new(&self.device, &colors, depth)?;
         let views: Vec<ImageView> = self.colors.iter().map(|&(v, _)| v).collect();
         let target = Target::new(&pass, &views, self.depth.map(|(v, _)| v))?;
@@ -161,24 +183,46 @@ impl RenderTarget {
     ///
     /// When the loads don't match the attachments, or the pass or
     /// framebuffer for a new combination can't be made (out of memory).
-    pub(crate) fn begin<'r, 'a>(&self, rec: &'r mut Recording<'a>, desc: &PassDesc<'_>) -> InPass<'r, 'a> {
-        assert_eq!(desc.colors.len(), self.colors.len(), "a load and store per colour attachment");
-        assert_eq!(desc.depth.is_some(), self.depth.is_some(), "a depth load and store iff depth");
-        let clears: Small<vk::ClearValue, 9> = Small::collect(desc
-            .colors
-            .iter()
-            .zip(&self.colors)
-            .map(|(&(l, _), &(_, f))| clear(l, f))
-            .chain(desc.depth.zip(self.depth).map(|((l, _), (_, f))| clear(l, f))));
+    pub(crate) fn begin<'r, 'a>(
+        &self,
+        rec: &'r mut Recording<'a>,
+        desc: &PassDesc<'_>,
+    ) -> InPass<'r, 'a> {
+        assert_eq!(
+            desc.colors.len(),
+            self.colors.len(),
+            "a load and store per colour attachment"
+        );
+        assert_eq!(
+            desc.depth.is_some(),
+            self.depth.is_some(),
+            "a depth load and store iff depth"
+        );
+        let clears: Small<vk::ClearValue, 9> = Small::collect(
+            desc.colors
+                .iter()
+                .zip(&self.colors)
+                .map(|(&(l, _), &(_, f))| clear(l, f))
+                .chain(
+                    desc.depth
+                        .zip(self.depth)
+                        .map(|((l, _), (_, f))| clear(l, f)),
+                ),
+        );
         let mut passes = lock(&self.passes);
-        let at = self.made(&mut passes, desc).expect("a render pass and framebuffer");
+        let at = self
+            .made(&mut passes, desc)
+            .expect("a render pass and framebuffer");
         let mut pass = rec.begin_pass(&passes[at].2, &clears);
         drop(passes);
         let full = vk::Rect2D {
             offset: vk::Offset2D::default(),
             extent: self.extent,
         };
-        #[expect(clippy::cast_precision_loss, reason = "framebuffer sizes are far below 2^24")]
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "framebuffer sizes are far below 2^24"
+        )]
         let viewport = vk::Viewport {
             x: 0.0,
             y: 0.0,

@@ -65,8 +65,7 @@ impl<T: Pod> Arena<T> {
     ) -> Result<Self> {
         assert!(capacity > 0 && size_of::<T>() > 0, "empty arena");
         let size = size_of::<T>() as u64 * u64::from(capacity);
-        let usage =
-            usage | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC;
+        let usage = usage | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC;
         let s = &*device.shared;
         let (raw, at) = s.buffer(size, usage, memory, priority, 0, align_of::<T>() as u64)?;
         let id = s

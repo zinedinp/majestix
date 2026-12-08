@@ -92,5 +92,10 @@ pub trait Staging<B: Backend> {
     fn remaining(&self, frame: &B::Frame<'_>) -> usize;
 
     /// `bytes` copied in at a multiple of `align`; `None` when they don't fit.
-    fn push(&mut self, frame: &B::Frame<'_>, bytes: &[u8], align: usize) -> Option<(B::Buffer, u64)>;
+    fn push(
+        &mut self,
+        frame: &B::Frame<'_>,
+        bytes: &[u8],
+        align: usize,
+    ) -> Option<(B::Buffer, u64)>;
 }

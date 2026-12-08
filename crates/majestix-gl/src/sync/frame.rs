@@ -188,8 +188,8 @@ impl Frame<'_> {
         assert_eq!(recorded.frame, self.number, "a recording of another frame");
         let gl = self.device.gl();
         // SAFETY: a fresh fence after this frame's commands.
-        let fence = unsafe { gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0) }
-            .map_err(Error::Create)?;
+        let fence =
+            unsafe { gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0) }.map_err(Error::Create)?;
         // SAFETY: plain flush.
         unsafe { gl.flush() };
         self.state.fence = Some(fence);

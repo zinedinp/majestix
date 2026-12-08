@@ -67,7 +67,9 @@ impl Stream {
             // frame in flight reads (the slot's last frame finished); the
             // mapping is coherent, so the draws after see it.
             unsafe {
-                let to = mapping.as_ptr().add(usize::try_from(at).unwrap_or(usize::MAX));
+                let to = mapping
+                    .as_ptr()
+                    .add(usize::try_from(at).unwrap_or(usize::MAX));
                 std::ptr::copy_nonoverlapping(bytes.as_ptr(), to, bytes.len());
             }
         } else {
@@ -75,7 +77,9 @@ impl Stream {
             // no frame in flight reads it, so the write needs no sync.
             unsafe {
                 gl.bind_buffer(glow::COPY_WRITE_BUFFER, Some(chunk.buffer));
-                let flags = glow::MAP_WRITE_BIT | glow::MAP_UNSYNCHRONIZED_BIT | glow::MAP_INVALIDATE_RANGE_BIT;
+                let flags = glow::MAP_WRITE_BIT
+                    | glow::MAP_UNSYNCHRONIZED_BIT
+                    | glow::MAP_INVALIDATE_RANGE_BIT;
                 let p = gl.map_buffer_range(glow::COPY_WRITE_BUFFER, int(at), int(len), flags);
                 if p.is_null() {
                     gl.buffer_sub_data_u8_slice(glow::COPY_WRITE_BUFFER, int(at), bytes);

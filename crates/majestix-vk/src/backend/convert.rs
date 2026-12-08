@@ -261,7 +261,10 @@ pub(crate) fn scopes(t: Transition) -> (Scope, Scope) {
     let src = if !t.before.is_empty() {
         scope(t.before)
     } else if dst.stages.is_empty() {
-        Scope::new(vk::PipelineStageFlags2::ALL_COMMANDS, vk::AccessFlags2::NONE)
+        Scope::new(
+            vk::PipelineStageFlags2::ALL_COMMANDS,
+            vk::AccessFlags2::NONE,
+        )
     } else {
         Scope::new(dst.stages, vk::AccessFlags2::NONE)
     };
@@ -274,9 +277,17 @@ pub(crate) fn scope(access: Access) -> Scope {
     use vk::PipelineStageFlags2 as S;
     let tests = S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS;
     let table = [
-        (Access::VERTEX_READ, S::VERTEX_ATTRIBUTE_INPUT, A::VERTEX_ATTRIBUTE_READ),
+        (
+            Access::VERTEX_READ,
+            S::VERTEX_ATTRIBUTE_INPUT,
+            A::VERTEX_ATTRIBUTE_READ,
+        ),
         (Access::INDEX_READ, S::INDEX_INPUT, A::INDEX_READ),
-        (Access::INDIRECT_READ, S::DRAW_INDIRECT, A::INDIRECT_COMMAND_READ),
+        (
+            Access::INDIRECT_READ,
+            S::DRAW_INDIRECT,
+            A::INDIRECT_COMMAND_READ,
+        ),
         (Access::UNIFORM_READ, SHADERS, A::UNIFORM_READ),
         (Access::STORAGE_READ, SHADERS, A::SHADER_STORAGE_READ),
         (Access::STORAGE_WRITE, SHADERS, A::SHADER_STORAGE_WRITE),
@@ -326,7 +337,10 @@ pub(crate) fn layout(access: Access) -> vk::ImageLayout {
         (Access::HOST_WRITE, L::GENERAL),
         (Access::PRESENT, L::PRESENT_SRC_KHR),
     ];
-    let mut layouts = table.iter().filter(|(a, _)| access.contains(*a)).map(|&(_, l)| l);
+    let mut layouts = table
+        .iter()
+        .filter(|(a, _)| access.contains(*a))
+        .map(|&(_, l)| l);
     match layouts.next() {
         Some(first) if layouts.all(|l| l == first) => first,
         _ => L::GENERAL,
@@ -340,7 +354,10 @@ mod tests {
     #[test]
     fn accesses_pick_their_layouts() {
         assert_eq!(layout(Access::NONE), vk::ImageLayout::UNDEFINED);
-        assert_eq!(layout(Access::SAMPLED_READ), vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        assert_eq!(
+            layout(Access::SAMPLED_READ),
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+        );
         assert_eq!(
             layout(Access::DEPTH_WRITE | Access::DEPTH_READ),
             vk::ImageLayout::ATTACHMENT_OPTIMAL
@@ -361,7 +378,10 @@ mod tests {
         let (src, _) = scopes(Transition::new(Access::NONE, Access::PRESENT));
         assert_eq!(src.stages, vk::PipelineStageFlags2::ALL_COMMANDS);
         assert_eq!(scope(Access::NONE), Scope::NONE);
-        assert_eq!(scope(Access::COPY_WRITE).access, vk::AccessFlags2::TRANSFER_WRITE);
+        assert_eq!(
+            scope(Access::COPY_WRITE).access,
+            vk::AccessFlags2::TRANSFER_WRITE
+        );
     }
 
     #[test]

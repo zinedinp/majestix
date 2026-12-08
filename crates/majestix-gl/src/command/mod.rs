@@ -105,7 +105,9 @@ impl<'a> Recording<'a> {
     /// With a label still open.
     pub fn finish(self) -> Result<Recorded> {
         assert_eq!(self.0.labels, 0, "a debug label left open");
-        Ok(Recorded { frame: self.0.frame })
+        Ok(Recorded {
+            frame: self.0.frame,
+        })
     }
 }
 
@@ -178,12 +180,20 @@ impl Commands<'_> {
         let push = &self.bound.push;
         let align = u64::from(device.limits().uniform_offset_alignment.max(16));
         let persistent = device.has(Capability::BufferStorage);
-        let (buffer, offset) = self.stream.borrow_mut().push(device.gl(), persistent, push, align);
+        let (buffer, offset) = self
+            .stream
+            .borrow_mut()
+            .push(device.gl(), persistent, push, align);
         let size = int(push.len() as u64);
         // SAFETY: a stream chunk, the range just written.
         unsafe {
-            self.gl()
-                .bind_buffer_range(glow::UNIFORM_BUFFER, PUSH_SLOT, Some(buffer), int(offset), size);
+            self.gl().bind_buffer_range(
+                glow::UNIFORM_BUFFER,
+                PUSH_SLOT,
+                Some(buffer),
+                int(offset),
+                size,
+            );
         }
     }
 
@@ -198,7 +208,8 @@ impl Commands<'_> {
                 viewport.width as i32,
                 viewport.height as i32,
             );
-            self.gl().depth_range_f32(viewport.min_depth, viewport.max_depth);
+            self.gl()
+                .depth_range_f32(viewport.min_depth, viewport.max_depth);
         }
     }
 
@@ -220,7 +231,10 @@ impl Commands<'_> {
     /// For an index past 7, a stale handle in the set, the wrong number of
     /// dynamic offsets, or an offset past its alignment.
     pub fn bind_set(&mut self, index: u32, set: &BindSet, dynamic_offsets: &[u32]) {
-        assert!((index as usize) < MAX_SETS, "set {index} past the eight tracked");
+        assert!(
+            (index as usize) < MAX_SETS,
+            "set {index} past the eight tracked"
+        );
         assert_eq!(
             dynamic_offsets.len(),
             set.dynamic_count(),
@@ -237,7 +251,10 @@ impl Commands<'_> {
         self.labels += 1;
         if self.device.has(Capability::Debug) {
             // SAFETY: plain debug call.
-            unsafe { self.gl().push_debug_group(glow::DEBUG_SOURCE_APPLICATION, 0, name) };
+            unsafe {
+                self.gl()
+                    .push_debug_group(glow::DEBUG_SOURCE_APPLICATION, 0, name)
+            };
         }
     }
 
@@ -292,22 +309,48 @@ impl Commands<'_> {
             // SAFETY: live resources (checked), bound to the program's slots.
             unsafe {
                 match resource {
-                    Resource::Uniform { buffer, offset, size } => {
+                    Resource::Uniform {
+                        buffer,
+                        offset,
+                        size,
+                    } => {
                         self.device.check(buffer.id, "buffer");
-                        assert!(offset.is_multiple_of(align), "uniform offset {offset} not a multiple of {align}");
+                        assert!(
+                            offset.is_multiple_of(align),
+                            "uniform offset {offset} not a multiple of {align}"
+                        );
                         buffer.check_range(offset, size, "bind");
-                        gl.bind_buffer_range(glow::UNIFORM_BUFFER, unit, Some(buffer.raw), int(offset), int(size));
+                        gl.bind_buffer_range(
+                            glow::UNIFORM_BUFFER,
+                            unit,
+                            Some(buffer.raw),
+                            int(offset),
+                            int(size),
+                        );
                     }
-                    Resource::Storage { buffer, offset, size } => {
+                    Resource::Storage {
+                        buffer,
+                        offset,
+                        size,
+                    } => {
                         self.device.check(buffer.id, "buffer");
                         buffer.check_range(offset, size, "bind");
-                        gl.bind_buffer_range(glow::SHADER_STORAGE_BUFFER, unit, Some(buffer.raw), int(offset), int(size));
+                        gl.bind_buffer_range(
+                            glow::SHADER_STORAGE_BUFFER,
+                            unit,
+                            Some(buffer.raw),
+                            int(offset),
+                            int(size),
+                        );
                     }
                     Resource::Sampled { texture, sampler } => {
                         self.device.check(texture.id, "texture");
                         self.device.check(sampler.id, "sampler");
                         gl.active_texture(glow::TEXTURE0 + unit);
-                        gl.bind_texture(crate::handle::target(texture.dimension), Some(texture.raw));
+                        gl.bind_texture(
+                            crate::handle::target(texture.dimension),
+                            Some(texture.raw),
+                        );
                         gl.bind_sampler(unit, Some(sampler.raw));
                     }
                     Resource::Texels(view) => {

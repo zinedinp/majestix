@@ -25,11 +25,17 @@ pub fn quirks() -> Vec<Quirk> {
     let mut quirks = vec![
         Quirk {
             vendor: Some(Vendor::Nvidia),
-            ..Quirk::new(Cap::BufferStorage, "off on NVIDIA, as in vanilla's GlHeuristics")
+            ..Quirk::new(
+                Cap::BufferStorage,
+                "off on NVIDIA, as in vanilla's GlHeuristics",
+            )
         },
         Quirk {
             architecture: Some(Architecture::Intel(IntelArch::Gen7)),
-            ..Quirk::new(Cap::BufferStorage, "off on Intel Gen7, as in vanilla's GlHeuristics")
+            ..Quirk::new(
+                Cap::BufferStorage,
+                "off on Intel Gen7, as in vanilla's GlHeuristics",
+            )
         },
         Quirk {
             layer: Some(Layer::D3d12),
@@ -87,7 +93,12 @@ mod tests {
 
     #[test]
     fn vanilla_heuristics_apply() {
-        let nv = plan("4.6.0 NVIDIA 566.36", "NVIDIA Corporation", "NVIDIA GeForce GTX 970/PCIe/SSE2", &[]);
+        let nv = plan(
+            "4.6.0 NVIDIA 566.36",
+            "NVIDIA Corporation",
+            "NVIDIA GeForce GTX 970/PCIe/SSE2",
+            &[],
+        );
         assert!(!nv.has(Cap::BufferStorage));
         assert!(nv.has(Cap::MultiDrawIndirect));
         let ivb = plan(
@@ -98,7 +109,12 @@ mod tests {
         );
         assert!(!ivb.has(Cap::BufferStorage));
         assert!(!ivb.has(Cap::MultiDrawIndirect));
-        let arc = plan("4.6 (Core Profile) Mesa 24.3.1", "Intel", "Mesa Intel(R) Arc(tm) B580 Graphics (BMG G21)", &[]);
+        let arc = plan(
+            "4.6 (Core Profile) Mesa 24.3.1",
+            "Intel",
+            "Mesa Intel(R) Arc(tm) B580 Graphics (BMG G21)",
+            &[],
+        );
         assert!(arc.has(Cap::BufferStorage) && arc.has(Cap::MultiDrawIndirect));
         let on12 = plan(
             "4.6 (Core Profile) Mesa 24.3.1",

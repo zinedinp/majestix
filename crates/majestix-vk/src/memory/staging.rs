@@ -46,7 +46,11 @@ impl Staging {
     /// With frames of another device.
     #[must_use]
     pub fn new(device: &Device, frames: &Frames, keep: usize, min: usize) -> Self {
-        assert_eq!(frames.device_id(), device.shared.id, "frames of another device");
+        assert_eq!(
+            frames.device_id(),
+            device.shared.id,
+            "frames of another device"
+        );
         let count = frames.count() as usize;
         Self {
             device: device.clone(),
@@ -98,7 +102,9 @@ impl Staging {
     #[must_use]
     pub fn remaining(&self, frame: &Frame<'_>) -> usize {
         let i = frame.slot().index() as usize;
-        self.slots[i].as_ref().map_or(0, |m| m.len().saturating_sub(self.at))
+        self.slots[i]
+            .as_ref()
+            .map_or(0, |m| m.len().saturating_sub(self.at))
     }
 
     /// Writes `bytes` into `frame`'s buffer at the next offset aligned to

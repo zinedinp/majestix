@@ -2,12 +2,12 @@
 //! renderer generic over its backend calls. Each method is the inherent
 //! one of the same name.
 
-use majestix_core::backend::{self as b, Backend, Barrier, Features, Slot};
 use majestix_core::arena::Range;
+use majestix_core::backend::{self as b, Backend, Barrier, Features, Slot};
 use majestix_core::desc::{
-    Access, BufferCopy, BufferDesc, BufferUsage, Class, ClearValue, Extent, Filter, Format, IndexType, LayoutEntry,
-    Memory, PassDesc, Priority, Rect, Region, SamplerDesc, TextureDesc, TextureUsage, Transition,
-    Viewport,
+    Access, BufferCopy, BufferDesc, BufferUsage, Class, ClearValue, Extent, Filter, Format,
+    IndexType, LayoutEntry, Memory, PassDesc, Priority, Rect, Region, SamplerDesc, TextureDesc,
+    TextureUsage, Transition, Viewport,
 };
 use numerobis::elem::Pod;
 use numerobis::gl::{Api, Capability};
@@ -96,15 +96,24 @@ impl Device {
             Features::COMPUTE,
             self.has(Capability::ComputeShader) && self.has(Capability::StorageBuffer),
         );
-        set(Features::STORAGE_IN_VERTEX, self.has(Capability::StorageInVertex));
+        set(
+            Features::STORAGE_IN_VERTEX,
+            self.has(Capability::StorageInVertex),
+        );
         set(Features::DRAW_INDIRECT, self.has(Capability::DrawIndirect));
         set(
             Features::MULTI_DRAW_INDIRECT,
             self.has(Capability::MultiDrawIndirect) && self.has(Capability::BaseInstance),
         );
-        set(Features::INDIRECT_COUNT, self.has(Capability::IndirectCount));
+        set(
+            Features::INDIRECT_COUNT,
+            self.has(Capability::IndirectCount),
+        );
         set(Features::TEXEL_BUFFER, self.has(Capability::TextureBuffer));
-        set(Features::STORAGE_TEXTURE, self.has(Capability::ImageLoadStore));
+        set(
+            Features::STORAGE_TEXTURE,
+            self.has(Capability::ImageLoadStore),
+        );
         set(Features::DEPTH_ZERO_TO_ONE, self.depth_zero_to_one());
         f
     }
@@ -132,7 +141,9 @@ impl Device {
             format,
             Format::R32Sfloat | Format::Rg32Sfloat | Format::Rgb32Sfloat | Format::Rgba32Sfloat
         );
-        !format.is_integer() && !(es && (float32 || format.is_depth())) && self.supports(format, TextureUsage::SAMPLED)
+        !format.is_integer()
+            && !(es && (float32 || format.is_depth()))
+            && self.supports(format, TextureUsage::SAMPLED)
     }
 
     /// Whether drawing into `format` blends: colour that can be drawn into
@@ -374,7 +385,9 @@ impl b::Device<OpenGl> for Device {
             Resource::Uniform { buffer, .. }
             | Resource::UniformDynamic { buffer, .. }
             | Resource::Storage { buffer, .. } => self.is_live(buffer),
-            Resource::Sampled { texture, sampler } => self.is_live(texture) && self.is_live(sampler),
+            Resource::Sampled { texture, sampler } => {
+                self.is_live(texture) && self.is_live(sampler)
+            }
             Resource::Texels(view) => self.is_live(view),
             Resource::Image { texture, .. } => self.is_live(texture),
         })
@@ -461,7 +474,14 @@ impl<'a> b::Recording<'a, OpenGl> for Recording<'a> {
         Self::copy_texture(self, src, src_region, dst, dst_region);
     }
 
-    fn blit_texture(&mut self, src: Texture, src_region: Region, dst: Texture, dst_region: Region, filter: Filter) {
+    fn blit_texture(
+        &mut self,
+        src: Texture,
+        src_region: Region,
+        dst: Texture,
+        dst_region: Region,
+        filter: Filter,
+    ) {
         Self::blit_texture(self, src, src_region, dst, dst_region, filter);
     }
 
@@ -520,7 +540,14 @@ impl<'r, 'a: 'r> b::InPass<'r, 'a, OpenGl> for InPass<'r, 'a> {
         vertex_offset: i32,
         first_instance: u32,
     ) {
-        Self::draw_indexed(self, indices, instances, first_index, vertex_offset, first_instance);
+        Self::draw_indexed(
+            self,
+            indices,
+            instances,
+            first_index,
+            vertex_offset,
+            first_instance,
+        );
     }
 
     fn draw_indirect(&mut self, buffer: Buffer, offset: u64, count: u32, stride: u32) {
@@ -685,7 +712,12 @@ impl b::Presenter<OpenGl> for Presenter {
         self.texture().into_iter().collect()
     }
 
-    fn submit(&mut self, frame: Frame<'_>, recorded: Recorded, acquired: &Acquired) -> crate::Result<()> {
+    fn submit(
+        &mut self,
+        frame: Frame<'_>,
+        recorded: Recorded,
+        acquired: &Acquired,
+    ) -> crate::Result<()> {
         Self::submit(self, frame, recorded, acquired)
     }
 
