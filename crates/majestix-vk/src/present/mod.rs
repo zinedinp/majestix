@@ -28,6 +28,23 @@ use crate::device::{Device, Queue};
 use crate::error::{Error, Result};
 use crate::sync::frame::{Frame, Frames};
 
+/// How long [`Presenter::acquire`] waits for an image, in ns: past a frame at
+/// any refresh rate, short enough that a window the compositor stopped
+/// showing still gets its events handled (FIFO on Wayland then blocks
+/// without end, holding the device's naming lock with it).
+pub const ACQUIRE_TIMEOUT_NS: u64 = 100_000_000;
+
+/// A window-sized surface's `SUBOPTIMAL` (Wayland), answered by one new chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Suboptimal {
+    /// None answered: the next one makes a new chain.
+    Settled,
+    /// The next chain answers one.
+    Remaking,
+    /// This chain answered one: another keeps it.
+    Remade,
+}
+
 /// numerobis's [`SurfaceCapabilities`] from ash's struct (the same layout).
 #[must_use]
 pub fn surface_capabilities(caps: &vk::SurfaceCapabilitiesKHR) -> SurfaceCapabilities {
@@ -132,6 +149,8 @@ pub struct Presenter {
     outstanding: Vec<bool>,
     /// The surface asked for a new swapchain.
     stale: bool,
+    /// Where a `SUBOPTIMAL` from a window-sized surface stands.
+    suboptimal: Suboptimal,
     #[cfg(windows)]
     dxgi: Dxgi,
 }
@@ -216,6 +235,7 @@ impl Presenter {
             outstanding: vec![false; acquire.len()],
             acquire,
             stale: false,
+            suboptimal: Suboptimal::Settled,
             #[cfg(windows)]
             dxgi: Dxgi::default(),
         })
@@ -435,8 +455,9 @@ impl Presenter {
     }
 
     /// The next image for `frame`, the window being `window` pixels;
-    /// `None` while the window has none (minimized): skip drawing to the
-    /// screen.
+    /// `None` while the window has none (minimized) or no image came within
+    /// [`ACQUIRE_TIMEOUT_NS`] (a hidden window under FIFO): skip drawing to
+    /// the screen.
     ///
     /// # Errors
     ///
@@ -494,7 +515,7 @@ impl Presenter {
             let acquired = unsafe {
                 self.fns.acquire_next_image(
                     chain.handle.raw,
-                    u64::MAX,
+                    ACQUIRE_TIMEOUT_NS,
                     semaphore.raw,
                     vk::Fence::null(),
                 )
@@ -508,6 +529,15 @@ impl Presenter {
                         self.stale =
                             policy::recreate(policy::result::SUBOPTIMAL, extent, || current)
                                 .unwrap_or(true);
+                        // Where the window sets the size (Wayland) there is no size to
+                        // compare: SUBOPTIMAL asks for other buffers (Mesa, when the
+                        // compositor's feedback offers better modifiers, as for direct
+                        // scanout). One new chain answers it; a chain that is itself
+                        // suboptimal stays, so a driver that always says it can't loop.
+                        if !self.stale && current.is_none() && self.suboptimal == Suboptimal::Settled {
+                            self.stale = true;
+                            self.suboptimal = Suboptimal::Remaking;
+                        }
                     }
                     let i = index as usize;
                     self.outstanding[slot] = true;
@@ -523,6 +553,9 @@ impl Presenter {
                     }));
                 }
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => self.stale = true,
+                // No image in time: the compositor holds them (a hidden window on
+                // Wayland under FIFO). The semaphore stayed unsignalled; skip the frame.
+                Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) => return Ok(None),
                 Err(e) => return Err(e.into()),
             }
         }
@@ -720,6 +753,10 @@ impl Presenter {
             window: sized_by_window,
         });
         self.stale = false;
+        self.suboptimal = match self.suboptimal {
+            Suboptimal::Remaking => Suboptimal::Remade,
+            Suboptimal::Settled | Suboptimal::Remade => Suboptimal::Settled,
+        };
         self.send_hdr();
         Ok(true)
     }
