@@ -2,12 +2,20 @@
 //! policy in [`numerobis::vulkan::swapchain`].
 //!
 //! [`Presenter`] owns the swapchain of one surface, its images and views,
-//! a semaphore per frame slot for acquiring and one per image for
-//! presenting. It recreates the swapchain when the surface says so
-//! (`OUT_OF_DATE`, or `SUBOPTIMAL` with a changed size), keeps the old one
-//! while the window has no pixels, and waits for the device to go idle
-//! before a recreate, as a present has no fence to say when the
-//! presentation engine is done with its semaphore.
+//! a semaphore and a fence per frame slot for acquiring and a semaphore
+//! per image for presenting. It recreates the swapchain when the surface
+//! says so (`OUT_OF_DATE`, or `SUBOPTIMAL` with a changed size) and keeps
+//! the old one while the window has no pixels.
+//!
+//! A recreate never idles the device: work on other queues (compute
+//! beside the window) goes on. With swapchain maintenance
+//! ([`Capability::SwapchainMaintenance1`], in [`CAPABILITIES`]) every
+//! present gets a fence, and an old swapchain goes once the fences of its
+//! presents signalled; an image acquired and dropped is released, and a
+//! new pacing switches the present mode, both without a new swapchain.
+//! Without it the presenter waits for its present queue alone before an
+//! old swapchain goes, as a present then has no fence to say when the
+//! presentation engine is done with its semaphores.
 
 #[cfg(feature = "display")]
 pub mod display;
@@ -34,6 +42,19 @@ use crate::sync::frame::{Frame, Frames};
 /// showing still gets its events handled (FIFO on Wayland then blocks
 /// without end, holding the device's naming lock with it).
 pub const ACQUIRE_TIMEOUT_NS: u64 = 100_000_000;
+
+/// The capabilities a presenter makes use of where granted: hosts add them
+/// to what they ask [`Instance::gpus`](crate::Instance::gpus) for. Swapchain
+/// maintenance (no idle device on a resize, present modes switched in
+/// place, scaling while a resize settles), present ids and waits
+/// ([`PresentConfig::max_queued`]), and `FIFO_LATEST_READY`
+/// ([`Pacing::LowLatency`]).
+pub const CAPABILITIES: &[Capability] = &[
+    Capability::SwapchainMaintenance1,
+    Capability::PresentId,
+    Capability::PresentWait,
+    Capability::FifoLatestReady,
+];
 
 /// A window-sized surface's `SUBOPTIMAL` (Wayland), answered by one new chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +94,13 @@ pub struct PresentConfig {
     /// (`Presenter::set_dxgi_window`, Windows): only DXGI takes HDR10+'s
     /// dynamic metadata ([`Presenter::set_hdr10_plus`]).
     pub dynamic_hdr: bool,
+    /// At most this many presents on their way to the screen when the next
+    /// image is acquired: `acquire` first waits (up to
+    /// [`ACQUIRE_TIMEOUT_NS`]) until the present this many before the last
+    /// reached it. `Some(1)` keeps input latency to about a frame under
+    /// FIFO. Needs [`Capability::PresentWait`]
+    /// ([`Presenter::paced`]); `None`, the default, doesn't wait.
+    pub max_queued: Option<u32>,
 }
 
 impl Default for PresentConfig {
@@ -84,6 +112,7 @@ impl Default for PresentConfig {
             usage: vk::ImageUsageFlags::empty(),
             local_dimming: true,
             dynamic_hdr: false,
+            max_queued: None,
         }
     }
 }
@@ -103,6 +132,62 @@ struct Chain {
     /// window (`currentExtent` 0xFFFFFFFF, as on Wayland): such a driver never
     /// reports the chain out of date, so a new window size must replace it.
     window: Option<(u32, u32)>,
+    /// The present modes the surface offered when it was made, raw.
+    offered: Vec<u32>,
+    /// The modes a present switches between without a new chain
+    /// (`VkSwapchainPresentModesCreateInfoEXT`); empty without swapchain
+    /// maintenance.
+    modes: Vec<PresentMode>,
+    /// Its presents whose fences haven't signalled.
+    presenting: u32,
+    /// Tells it from the others in [`Presenter::fences`].
+    generation: u64,
+    /// The id of its last present (`VK_KHR_present_id`), 0 before the first.
+    last_id: u64,
+}
+
+/// What a fence of the presenter's says when it signals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Signals {
+    /// A present to the chain of this generation finished with its
+    /// semaphore and image.
+    Present(u64),
+}
+
+/// `VK_EXT_swapchain_maintenance1` (or KHR, the same entry points) and
+/// the surface queries it goes with.
+struct Maintenance {
+    /// `vkReleaseSwapchainImagesKHR` or `…EXT`, by the route granted.
+    release: vk::PFN_vkReleaseSwapchainImagesEXT,
+    caps2: ash::khr::get_surface_capabilities2::Instance,
+}
+
+/// [`Maintenance`] for the route `plan` granted; `None` without it, or
+/// where the driver doesn't give the entry point.
+fn maintenance(entry: &ash::Entry, s: &crate::device::Shared) -> Option<Maintenance> {
+    let route = s.plan.route(Capability::SwapchainMaintenance1)?;
+    let khr = matches!(route, numerobis::vulkan::Route::Extension { name, .. }
+        if name.to_bytes().starts_with(b"VK_KHR"));
+    let name = if khr {
+        c"vkReleaseSwapchainImagesKHR"
+    } else {
+        c"vkReleaseSwapchainImagesEXT"
+    };
+    // SAFETY: a live device of the instance; the name is NUL-terminated.
+    let raw = unsafe {
+        s.instance
+            .get_device_proc_addr(s.raw.handle(), name.as_ptr())
+    }?;
+    Some(Maintenance {
+        // SAFETY: the entry point of that name, whose signature the KHR and
+        // EXT commands share.
+        release: unsafe {
+            std::mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkReleaseSwapchainImagesEXT>(
+                raw,
+            )
+        },
+        caps2: ash::khr::get_surface_capabilities2::Instance::new(entry, &s.instance),
+    })
 }
 
 /// One acquired swapchain image: draw into it in the frame it was acquired
@@ -145,9 +230,34 @@ pub struct Presenter {
     chain: Option<Chain>,
     /// Per frame slot.
     acquire: Vec<Semaphore>,
-    /// Per frame slot: acquired and not yet presented. The semaphore is
-    /// signalled with nothing to wait on it, and the image stays acquired.
-    outstanding: Vec<bool>,
+    /// Per frame slot: signalled with the acquire's semaphore, so a slot
+    /// whose image was dropped knows when its semaphore has no signal
+    /// pending; `true` while an acquire may still signal it.
+    acquire_fences: Vec<(vk::Fence, bool)>,
+    /// Per frame slot: acquired and not yet presented, from the chain of
+    /// this generation, at this index. The semaphore is signalled with
+    /// nothing to wait on it, and the image stays acquired.
+    outstanding: Vec<Option<(u64, u32)>>,
+    /// Swapchain maintenance, where the plan has it.
+    maintenance: Option<Maintenance>,
+    /// `vkWaitForPresentKHR`, where the plan has present ids and waits.
+    present_wait: Option<ash::khr::present_wait::Device>,
+    /// Fences of presents in flight, and what each signals.
+    fences: Vec<(vk::Fence, Signals)>,
+    /// Unsignalled fences to use again.
+    spare_fences: Vec<vk::Fence>,
+    /// Old chains waiting for the fences of their presents.
+    old: Vec<Chain>,
+    /// The queue of the last present: what an old chain waits for without
+    /// present fences.
+    present_queue: Option<Queue>,
+    /// A present failed in a way that may leave its fence unsignalled: old
+    /// chains wait for the queue instead.
+    fences_doubtful: bool,
+    /// The next chain's generation.
+    generation: u64,
+    /// Swapchains made, for tests.
+    recreations: u64,
     /// The surface asked for a new swapchain.
     stale: bool,
     /// The output the last rebuild changed to, until taken
@@ -229,6 +339,22 @@ impl Presenter {
         let acquire = (0..frames.count())
             .map(|_| device.create_semaphore())
             .collect::<Result<Vec<_>>>()?;
+        let mut acquire_fences = Vec::with_capacity(acquire.len());
+        for _ in 0..acquire.len() {
+            // SAFETY: an empty create info.
+            let fence = s.vk(unsafe { s.raw.create_fence(&vk::FenceCreateInfo::default(), None) });
+            match fence {
+                Ok(f) => acquire_fences.push((f, false)),
+                Err(e) => {
+                    for (f, _) in acquire_fences {
+                        // SAFETY: unused.
+                        unsafe { s.raw.destroy_fence(f, None) };
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        let maintenance = maintenance(entry, s);
         Ok(Self {
             device: device.clone(),
             queue: frames.queue.clone(),
@@ -247,8 +373,20 @@ impl Presenter {
                 .has(Capability::DisplayNativeHdr)
                 .then(|| ash::khr::get_surface_capabilities2::Instance::new(entry, &s.instance)),
             chain: None,
-            outstanding: vec![false; acquire.len()],
+            outstanding: vec![None; acquire.len()],
             acquire,
+            acquire_fences,
+            maintenance,
+            present_wait: (s.plan.has(Capability::PresentId)
+                && s.plan.has(Capability::PresentWait))
+            .then(|| ash::khr::present_wait::Device::new(&s.instance, &s.raw)),
+            fences: Vec::new(),
+            spare_fences: Vec::new(),
+            old: Vec::new(),
+            present_queue: None,
+            fences_doubtful: false,
+            generation: 0,
+            recreations: 0,
             stale: false,
             output_change: None,
             suboptimal: Suboptimal::Settled,
@@ -476,13 +614,78 @@ impl Presenter {
     }
 
     /// Changes the config; the next acquire makes a swapchain with it.
+    /// Where only the pacing, the mode asked for or
+    /// [`max_queued`](PresentConfig::max_queued) changed, the swapchain
+    /// keeps going if it can switch its present mode
+    /// ([`set_pacing`](Self::set_pacing)).
     pub fn set_config(&mut self, config: PresentConfig) {
+        let same_chain = config.outputs == self.config.outputs
+            && config.usage == self.config.usage
+            && config.local_dimming == self.config.local_dimming
+            && config.dynamic_hdr == self.config.dynamic_hdr;
+        let (pacing, requested) = (config.pacing, config.requested);
         self.config = config;
+        if same_chain {
+            self.switch_mode(pacing, requested);
+            return;
+        }
         self.stale = true;
         #[cfg(all(windows, feature = "dxgi"))]
         {
             self.dxgi.error = None;
         }
+    }
+
+    /// Changes how frames meet the display (vsync on or off). Returns
+    /// whether the swapchain switched its present mode in place (swapchain
+    /// maintenance, the mode among those it was made able to switch to);
+    /// otherwise the next acquire makes a new swapchain.
+    pub fn set_pacing(&mut self, pacing: Pacing) -> bool {
+        self.switch_mode(pacing, self.config.requested)
+    }
+
+    fn switch_mode(&mut self, pacing: Pacing, requested: Option<PresentMode>) -> bool {
+        self.config.pacing = pacing;
+        self.config.requested = requested;
+        #[cfg(all(windows, feature = "dxgi"))]
+        if self.dxgi.chain.is_some() {
+            self.stale = true;
+            return false;
+        }
+        let Some(chain) = &mut self.chain else {
+            return false;
+        };
+        let mode = policy::present_mode(&chain.offered, pacing, requested, self.latest_ready);
+        if mode == chain.mode {
+            return true;
+        }
+        if chain.modes.contains(&mode) {
+            chain.mode = mode;
+            return true;
+        }
+        self.stale = true;
+        false
+    }
+
+    /// Whether [`PresentConfig::max_queued`] can hold frames back: the
+    /// device has present ids and waits.
+    #[must_use]
+    pub fn paced(&self) -> bool {
+        self.present_wait.is_some()
+    }
+
+    /// Whether old swapchains go by present fences and acquired images can
+    /// be given back ([`Capability::SwapchainMaintenance1`]).
+    #[must_use]
+    pub fn has_maintenance(&self) -> bool {
+        self.maintenance.is_some()
+    }
+
+    /// Swapchains made so far (for tests).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn recreations(&self) -> u64 {
+        self.recreations
     }
 
     /// The next image for `frame`, the window being `window` pixels;
@@ -504,16 +707,11 @@ impl Presenter {
             "frame of another device"
         );
         let slot = slot.index as usize;
-        if self.outstanding[slot] {
-            // Acquired and dropped: its semaphore is signalled with no
-            // wait to come, and the image is held. A new swapchain gives
-            // every image back.
-            let old = std::mem::replace(&mut self.acquire[slot], self.device.create_semaphore()?);
-            self.device.wait_idle()?;
-            self.device.retire(old);
-            self.outstanding[slot] = false;
-            self.stale = true;
+        self.reap()?;
+        if let Some(held) = self.outstanding[slot] {
+            self.give_back(slot, held)?;
         }
+        self.pace()?;
         for _ in 0..2 {
             if (!self.has_chain()
                 || self.stale
@@ -528,7 +726,7 @@ impl Presenter {
             if let Some(chain) = &mut self.dxgi.chain {
                 let semaphore = self.acquire[slot];
                 let index = chain.acquire(semaphore.raw)?;
-                self.outstanding[slot] = true;
+                self.outstanding[slot] = Some((u64::MAX, u32::try_from(index).unwrap_or(0)));
                 return Ok(Some(Acquired {
                     index: u32::try_from(index).unwrap_or(0),
                     image: chain.images[index],
@@ -540,22 +738,27 @@ impl Presenter {
                     slot,
                 }));
             }
+            let fence = self.arm_acquire_fence(slot)?;
             let chain = self.chain.as_ref().expect("made above");
             let semaphore = self.acquire[slot];
             // The semaphore is shown in `Acquired`: not named meanwhile.
             let external = crate::device::lock(&self.device.shared.external);
-            // SAFETY: a live swapchain and semaphore of this device; the
-            // semaphore has no signal pending (its last acquire was waited
-            // by its frame, whose fence `Frames::begin` waited).
+            // SAFETY: a live swapchain, semaphore and fence of this device;
+            // the semaphore has no signal pending (its last acquire was
+            // waited by its frame, whose fence `Frames::begin` waited, or
+            // dropped and replaced by `give_back`), the fence is unsignalled.
             let acquired = unsafe {
                 self.fns.acquire_next_image(
                     chain.handle.raw,
                     ACQUIRE_TIMEOUT_NS,
                     semaphore.raw,
-                    vk::Fence::null(),
+                    fence,
                 )
             };
             drop(external);
+            // Only an acquired image signals the fence.
+            self.acquire_fences[slot].1 = acquired.is_ok();
+            let chain = self.chain.as_ref().expect("made above");
             match acquired {
                 Ok((index, suboptimal)) => {
                     if suboptimal {
@@ -578,7 +781,7 @@ impl Presenter {
                         }
                     }
                     let i = index as usize;
-                    self.outstanding[slot] = true;
+                    self.outstanding[slot] = Some((chain.generation, index));
                     return Ok(Some(Acquired {
                         index,
                         image: chain.images[i],
@@ -600,6 +803,174 @@ impl Presenter {
         Ok(None)
     }
 
+    /// The image slot `slot` acquired and dropped, and its semaphore,
+    /// which is signalled with no wait to come. With swapchain maintenance
+    /// the image goes back to the swapchain; without, a new swapchain gives
+    /// every image back. The frame that held it finished (its slot's fence
+    /// was waited for this frame), so the device doesn't use it.
+    fn give_back(&mut self, slot: usize, (generation, index): (u64, u32)) -> Result<()> {
+        self.outstanding[slot] = None;
+        let old = std::mem::replace(&mut self.acquire[slot], self.device.create_semaphore()?);
+        let (fence, armed) = self.acquire_fences[slot];
+        if armed {
+            // Signalled with the semaphore: once it is, the semaphore has
+            // no signal pending, and may go.
+            let s = &*self.device.shared;
+            // SAFETY: a fence of this device an acquire signals.
+            match unsafe { s.raw.wait_for_fences(&[fence], true, fence_ns(s)) } {
+                Ok(()) => {}
+                Err(vk::Result::TIMEOUT) => return Err(Error::Timeout),
+                Err(e) => return Err(s.note(e)),
+            }
+        } else {
+            // A DXGI chain's: its own submit signals it.
+            self.device.wait_idle()?;
+        }
+        self.device.retire(old);
+        let released = match (&self.maintenance, &self.chain) {
+            (Some(m), Some(chain)) if chain.generation == generation => {
+                let indices = [index];
+                let info = vk::ReleaseSwapchainImagesInfoEXT::default()
+                    .swapchain(chain.handle.raw)
+                    .image_indices(&indices);
+                let s = &*self.device.shared;
+                // SAFETY: an image acquired from this live swapchain and
+                // never presented, which the device no longer uses.
+                let r = unsafe { (m.release)(s.raw.handle(), &raw const info) };
+                if r != vk::Result::SUCCESS {
+                    return Err(s.note(r));
+                }
+                true
+            }
+            // An old chain's image goes with that chain.
+            (Some(_), _) => generation != u64::MAX,
+            (None, _) => false,
+        };
+        if !released {
+            self.stale = true;
+        }
+        Ok(())
+    }
+
+    /// The acquire fence of `slot`, unsignalled, for the next acquire.
+    fn arm_acquire_fence(&mut self, slot: usize) -> Result<vk::Fence> {
+        let s = &*self.device.shared;
+        let (fence, armed) = self.acquire_fences[slot];
+        if armed {
+            // Signalled when the image came, which the frame waited for.
+            // SAFETY: a fence of this device.
+            match unsafe { s.raw.wait_for_fences(&[fence], true, fence_ns(s)) } {
+                Ok(()) => {}
+                Err(vk::Result::TIMEOUT) => return Err(Error::Timeout),
+                Err(e) => return Err(s.note(e)),
+            }
+            // SAFETY: signalled, no acquire pending on it.
+            s.vk(unsafe { s.raw.reset_fences(&[fence]) })?;
+            self.acquire_fences[slot].1 = false;
+        }
+        Ok(fence)
+    }
+
+    /// Waits until at most [`PresentConfig::max_queued`] presents are on
+    /// their way, where the device has present waits.
+    fn pace(&mut self) -> Result<()> {
+        let (Some(wait), Some(queued), Some(chain)) =
+            (&self.present_wait, self.config.max_queued, &self.chain)
+        else {
+            return Ok(());
+        };
+        let Some(id) = chain
+            .last_id
+            .checked_sub(u64::from(queued))
+            .filter(|&id| id > 0)
+        else {
+            return Ok(());
+        };
+        // SAFETY: a live swapchain of this device, presented with ids up
+        // to `last_id`; only this presenter touches it.
+        match unsafe { wait.wait_for_present(chain.handle.raw, id, ACQUIRE_TIMEOUT_NS) } {
+            // Late or not shown (a hidden window): acquire all the same.
+            Ok(()) | Err(vk::Result::TIMEOUT) => Ok(()),
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                self.stale = true;
+                Ok(())
+            }
+            Err(e) => Err(self.device.shared.note(e)),
+        }
+    }
+
+    /// A fence for a present: a spare one, else a new one.
+    fn take_fence(&mut self) -> Result<vk::Fence> {
+        if let Some(f) = self.spare_fences.pop() {
+            return Ok(f);
+        }
+        let s = &*self.device.shared;
+        // SAFETY: an empty create info.
+        s.vk(unsafe { s.raw.create_fence(&vk::FenceCreateInfo::default(), None) })
+    }
+
+    /// Takes in the present fences that signalled: their chains' counts go
+    /// down, and old chains with none left go to the device's retire queue.
+    fn reap(&mut self) -> Result<()> {
+        let s = &*self.device.shared;
+        let mut i = 0;
+        while i < self.fences.len() {
+            let (fence, signals) = self.fences[i];
+            // SAFETY: a fence of this device.
+            let done = s.vk(unsafe { s.raw.get_fence_status(fence) })?;
+            if !done {
+                i += 1;
+                continue;
+            }
+            self.fences.swap_remove(i);
+            // SAFETY: signalled, nothing pending on it.
+            s.vk(unsafe { s.raw.reset_fences(&[fence]) })?;
+            self.spare_fences.push(fence);
+            let Signals::Present(generation) = signals;
+            if let Some(c) = self
+                .chain
+                .iter_mut()
+                .chain(self.old.iter_mut())
+                .find(|c| c.generation == generation)
+            {
+                c.presenting = c.presenting.saturating_sub(1);
+            }
+        }
+        let mut k = 0;
+        while k < self.old.len() {
+            if self.old[k].presenting == 0 {
+                let chain = self.old.swap_remove(k);
+                self.retire(chain);
+            } else {
+                k += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Waits until the presentation engine is done with every present so
+    /// far: through their fences, else the present queue.
+    fn wait_presents(&mut self) -> Result<()> {
+        let s = &*self.device.shared;
+        if self.maintenance.is_some() && !self.fences_doubtful {
+            let pending: Vec<vk::Fence> = self.fences.iter().map(|&(f, _)| f).collect();
+            if !pending.is_empty() {
+                // SAFETY: fences of this device.
+                match unsafe { s.raw.wait_for_fences(&pending, true, fence_ns(s)) } {
+                    Ok(()) => {}
+                    Err(vk::Result::TIMEOUT) => return Err(Error::Timeout),
+                    Err(e) => return Err(s.note(e)),
+                }
+            }
+            return self.reap();
+        }
+        if let Some(queue) = &self.present_queue {
+            // SAFETY: a queue of this device, locked for the call.
+            queue.with_raw(|q| s.vk(unsafe { s.raw.queue_wait_idle(q) }))?;
+        }
+        Ok(())
+    }
+
     /// Presents `acquired` on `queue`, after its frame was submitted.
     ///
     /// # Errors
@@ -614,7 +985,7 @@ impl Presenter {
         reason = "taken, so an image is presented once"
     )]
     pub fn present(&mut self, queue: &Queue, acquired: Acquired) -> Result<()> {
-        self.outstanding[acquired.slot] = false;
+        self.outstanding[acquired.slot] = None;
         #[cfg(all(windows, feature = "dxgi"))]
         if let Some(chain) = &mut self.dxgi.chain {
             assert!(acquired.swapchain.is_none(), "image of an old swapchain");
@@ -634,13 +1005,40 @@ impl Presenter {
             Some(chain.handle),
             "image of an old swapchain"
         );
+        let fence = if self.maintenance.is_some() {
+            Some(self.take_fence()?)
+        } else {
+            None
+        };
+        let chain = self.chain.as_mut().expect("present without a swapchain");
         let waits = [acquired.signal.raw];
         let swapchains = [chain.handle.raw];
         let indices = [acquired.index];
-        let info = vk::PresentInfoKHR::default()
+        let fences = [fence.unwrap_or_default()];
+        let modes = [vk::PresentModeKHR::from_raw(
+            i32::try_from(chain.mode.raw()).unwrap_or(2),
+        )];
+        let ids = [chain.last_id + 1];
+        let mut fence_info = vk::SwapchainPresentFenceInfoEXT::default().fences(&fences);
+        let mut mode_info = vk::SwapchainPresentModeInfoEXT::default().present_modes(&modes);
+        let mut id_info = vk::PresentIdKHR::default().present_ids(&ids);
+        let mut info = vk::PresentInfoKHR::default()
             .wait_semaphores(&waits)
             .swapchains(&swapchains)
             .image_indices(&indices);
+        if fence.is_some() {
+            info = info.push_next(&mut fence_info);
+        }
+        // The mode `set_pacing` switched to, for this present and on.
+        if chain.modes.len() > 1 {
+            info = info.push_next(&mut mode_info);
+        }
+        if self.present_wait.is_some() {
+            info = info.push_next(&mut id_info);
+            chain.last_id += 1;
+        }
+        let generation = chain.generation;
+        self.present_queue = Some(queue.clone());
         let presented = queue.with_raw(|q| {
             let _external = crate::device::lock(&self.device.shared.external);
             // SAFETY: a live swapchain, an image acquired from it, the
@@ -653,6 +1051,24 @@ impl Presenter {
             Ok(true) => vk::Result::SUBOPTIMAL_KHR,
             Err(e) => e,
         };
+        if let Some(fence) = fence {
+            // Out of date still runs the present's waits and signals the
+            // fence; past other errors it may never signal.
+            if matches!(
+                result,
+                vk::Result::SUCCESS
+                    | vk::Result::SUBOPTIMAL_KHR
+                    | vk::Result::ERROR_OUT_OF_DATE_KHR
+            ) {
+                self.fences.push((fence, Signals::Present(generation)));
+                if let Some(c) = &mut self.chain {
+                    c.presenting += 1;
+                }
+            } else {
+                self.fences_doubtful = true;
+            }
+        }
+        let chain = self.chain.as_ref().expect("present without a swapchain");
         let extent = Extent::new(chain.extent.width, chain.extent.height);
         match policy::recreate(result.as_raw(), extent, || {
             self.capabilities().ok().and_then(|c| c.current())
@@ -730,6 +1146,9 @@ impl Presenter {
             self.config.requested,
             self.latest_ready,
         );
+        // The modes to switch between in place, and how a frame of the old
+        // size is shown while a resize settles.
+        let (switchable, scaling) = self.maintenance_info(mode, &modes);
         let wanted = self.config.usage.as_raw();
         let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT
             | vk::ImageUsageFlags::from_raw(wanted & caps.supported_usage_flags);
@@ -739,9 +1158,6 @@ impl Presenter {
             width: extent.width,
             height: extent.height,
         };
-        // The presentation engine may still wait on the old swapchain's
-        // semaphores, and nothing says when it is done but an idle device.
-        self.device.wait_idle()?;
         // A DXGI chain leaves the window before Vulkan's comes.
         #[cfg(all(windows, feature = "dxgi"))]
         drop(self.dxgi.chain.take());
@@ -778,12 +1194,26 @@ impl Presenter {
         if native_hdr {
             info = info.push_next(&mut native);
         }
-        // SAFETY: a live surface; the old swapchain is live and retired below.
+        let raw_modes: Vec<vk::PresentModeKHR> = switchable
+            .iter()
+            .map(|m| vk::PresentModeKHR::from_raw(i32::try_from(m.raw()).unwrap_or(2)))
+            .collect();
+        let mut modes_info =
+            vk::SwapchainPresentModesCreateInfoEXT::default().present_modes(&raw_modes);
+        if switchable.len() > 1 {
+            info = info.push_next(&mut modes_info);
+        }
+        let mut scaling_info = scaling;
+        if let Some(scaling) = &mut scaling_info {
+            info = info.push_next(scaling);
+        }
+        // SAFETY: a live surface; the old swapchain is live and goes below.
         let created = unsafe { self.fns.create_swapchain(&info, None) };
         if let Some(old) = old {
-            self.retire(old);
+            self.let_go(old)?;
         }
         let raw = s.vk(created)?;
+        self.recreations += 1;
         let handle = Swapchain {
             raw,
             id: s.registry.insert(Kind::Swapchain, raw.as_raw(), 0, 0),
@@ -810,7 +1240,13 @@ impl Presenter {
             extent,
             usage,
             window: sized_by_window,
+            offered: modes,
+            modes: switchable,
+            presenting: 0,
+            generation: self.generation,
+            last_id: 0,
         });
+        self.generation += 1;
         self.stale = false;
         self.suboptimal = match self.suboptimal {
             Suboptimal::Remaking => Suboptimal::Remade,
@@ -941,7 +1377,10 @@ impl Presenter {
     ///
     /// # Safety
     ///
-    /// The device is idle and nothing recorded since names the chain's images.
+    /// The device no longer uses the chain: its presents finished (the
+    /// device is idle, or [`wait_presents`](Self::wait_presents) returned
+    /// with no image acquired and unpresented), and nothing recorded since
+    /// names its images.
     unsafe fn destroy_now(&self, chain: Chain) {
         let s = &*self.device.shared;
         let Chain {
@@ -966,6 +1405,124 @@ impl Presenter {
         }
     }
 
+    /// An old chain, which its successor replaced: it goes once the
+    /// presentation engine is done with it, by its present fences, else
+    /// after the present queue is idle (not the device: other queues go
+    /// on). The frames that drew into its images signalled what its
+    /// presents waited for, so they are done by then too.
+    fn let_go(&mut self, old: Chain) -> Result<()> {
+        if self.maintenance.is_some() && !self.fences_doubtful {
+            if old.presenting == 0 {
+                self.retire(old);
+            } else {
+                self.old.push(old);
+            }
+            return Ok(());
+        }
+        self.wait_presents()?;
+        self.retire(old);
+        Ok(())
+    }
+
+    /// With swapchain maintenance: the modes a chain presenting with
+    /// `mode` can switch to in place (with `mode` first), of those
+    /// `offered`, and the scaling of a frame of the old size while a
+    /// resize settles, where every one of them has it.
+    fn maintenance_info(
+        &self,
+        mode: PresentMode,
+        offered: &[u32],
+    ) -> (
+        Vec<PresentMode>,
+        Option<vk::SwapchainPresentScalingCreateInfoEXT<'static>>,
+    ) {
+        let Some(m) = &self.maintenance else {
+            return (Vec::new(), None);
+        };
+        let physical = self.device.shared.physical;
+        let raw =
+            |m: PresentMode| vk::PresentModeKHR::from_raw(i32::try_from(m.raw()).unwrap_or(2));
+        // What the surface says for one present mode.
+        let query = |mode: PresentMode, room: &mut [vk::PresentModeKHR]| {
+            let mut present_mode = vk::SurfacePresentModeEXT::default().present_mode(raw(mode));
+            let info = vk::PhysicalDeviceSurfaceInfo2KHR::default()
+                .surface(self.surface)
+                .push_next(&mut present_mode);
+            let mut compatible = vk::SurfacePresentModeCompatibilityEXT {
+                present_mode_count: u32::try_from(room.len()).unwrap_or(0),
+                p_present_modes: if room.is_empty() {
+                    std::ptr::null_mut()
+                } else {
+                    room.as_mut_ptr()
+                },
+                ..Default::default()
+            };
+            let mut scaling = vk::SurfacePresentScalingCapabilitiesEXT::default();
+            let mut caps = vk::SurfaceCapabilities2KHR::default()
+                .push_next(&mut compatible)
+                .push_next(&mut scaling);
+            // SAFETY: a live surface of the instance, which has
+            // VK_*_surface_maintenance1 (the capability's dependency); the
+            // chains live across the call.
+            unsafe {
+                m.caps2
+                    .get_physical_device_surface_capabilities2(physical, &info, &mut caps)
+            }
+            .ok()?;
+            Some((compatible.present_mode_count, scaling))
+        };
+        let Some((count, _)) = query(mode, &mut []) else {
+            return (Vec::new(), None);
+        };
+        let mut room = vec![vk::PresentModeKHR::default(); count as usize];
+        let Some((count, _)) = query(mode, &mut room) else {
+            return (Vec::new(), None);
+        };
+        room.truncate(count as usize);
+        let mut modes = vec![mode];
+        for &r in &room {
+            #[expect(
+                clippy::cast_sign_loss,
+                reason = "VkPresentModeKHR values are positive"
+            )]
+            let r = r.as_raw() as u32;
+            if let Some(other) = PresentMode::from_raw(r)
+                && other != mode
+                && offered.contains(&r)
+            {
+                modes.push(other);
+            }
+        }
+        // Scaling every mode has: centred, keeping the aspect ratio, else
+        // one to one.
+        let mut behaviour = vk::PresentScalingFlagsEXT::ASPECT_RATIO_STRETCH
+            | vk::PresentScalingFlagsEXT::ONE_TO_ONE;
+        let mut gravity_x = vk::PresentGravityFlagsEXT::CENTERED;
+        let mut gravity_y = vk::PresentGravityFlagsEXT::CENTERED;
+        for &each in &modes {
+            let Some((_, scaling)) = query(each, &mut []) else {
+                return (modes, None);
+            };
+            behaviour &= scaling.supported_present_scaling;
+            gravity_x &= scaling.supported_present_gravity_x;
+            gravity_y &= scaling.supported_present_gravity_y;
+        }
+        let scaling = [
+            vk::PresentScalingFlagsEXT::ASPECT_RATIO_STRETCH,
+            vk::PresentScalingFlagsEXT::ONE_TO_ONE,
+        ]
+        .into_iter()
+        .find(|&b| behaviour.contains(b))
+        .filter(|_| !gravity_x.is_empty() && !gravity_y.is_empty())
+        .map(|b| {
+            vk::SwapchainPresentScalingCreateInfoEXT::default()
+                .scaling_behavior(b)
+                .present_gravity_x(gravity_x)
+                .present_gravity_y(gravity_y)
+        });
+        (modes, scaling)
+    }
+
     fn retire(&self, chain: Chain) {
         for view in chain.views {
             self.device.retire(view);
@@ -975,7 +1532,14 @@ impl Presenter {
         }
         // Retires its images with it.
         self.device.retire(chain.handle);
-        let _ = (chain.format, chain.output, chain.mode, chain.usage);
+        let _ = (
+            chain.format,
+            chain.output,
+            chain.mode,
+            chain.usage,
+            chain.offered,
+            chain.modes,
+        );
     }
 
     /// The image usage the swapchain was made with.
@@ -996,18 +1560,33 @@ impl Presenter {
 
 impl Drop for Presenter {
     fn drop(&mut self) {
-        let idle = self.device.wait_idle().is_ok();
         #[cfg(all(windows, feature = "dxgi"))]
         drop(self.dxgi.chain.take());
         // The surface must outlive the swapchain, and the host destroys it
-        // or makes the next presenter on it right after: the chain goes now.
-        // Retired, it waited for the next frame's collection (`wait_idle`
-        // collects only up to the epoch before), and a second presenter on
-        // the surface failed: NVIDIA on Wayland with a protocol error
-        // (`wp_surface_tearing_control_v1` twice), which ends the connection.
-        if let Some(chain) = self.chain.take() {
-            if idle {
-                // SAFETY: the device is idle, and a presenter is dropped
+        // or makes the next presenter on it right after: the chains go now.
+        // Retired, they waited for the next frame's collection, and a
+        // second presenter on the surface failed: NVIDIA on Wayland with a
+        // protocol error (`wp_surface_tearing_control_v1` twice), which
+        // ends the connection.
+        //
+        // An image acquired and never presented may still be drawn into
+        // by a frame in flight, which no present waited for: then only an
+        // idle device says the chain is unused. Otherwise its presents.
+        let held = self.outstanding.iter().any(Option::is_some);
+        let unused = if held {
+            self.device.wait_idle().is_ok()
+        } else {
+            self.wait_presents().is_ok()
+        };
+        let chains: Vec<Chain> = self
+            .chain
+            .take()
+            .into_iter()
+            .chain(self.old.drain(..))
+            .collect();
+        for chain in chains {
+            if unused {
+                // SAFETY: unused (above), and a presenter is dropped
                 // between frames: nothing recorded names its images.
                 unsafe { self.destroy_now(chain) };
             } else {
@@ -1017,13 +1596,42 @@ impl Drop for Presenter {
         for semaphore in self.acquire.drain(..) {
             self.device.retire(semaphore);
         }
-        let _ = self.device.wait_idle();
+        let s = &*self.device.shared;
+        // Fences an acquire or present may still signal wait for them.
+        let pending: Vec<vk::Fence> = self
+            .acquire_fences
+            .iter()
+            .filter(|&&(_, armed)| armed)
+            .map(|&(f, _)| f)
+            .chain(self.fences.iter().map(|&(f, _)| f))
+            .collect();
+        // SAFETY: fences of this device.
+        let settled = pending.is_empty()
+            || unsafe { s.raw.wait_for_fences(&pending, true, fence_ns(s)) }.is_ok()
+            || self.device.wait_idle().is_ok();
+        if settled {
+            let all = self
+                .acquire_fences
+                .drain(..)
+                .map(|(f, _)| f)
+                .chain(self.fences.drain(..).map(|(f, _)| f))
+                .chain(self.spare_fences.drain(..));
+            for fence in all {
+                // SAFETY: nothing signals it any more.
+                unsafe { s.raw.destroy_fence(fence, None) };
+            }
+        }
         // After every swapchain on it (destroyed above, or retired before
         // now): the device drops it once those are destroyed.
         if let Some(surface) = self.owned_surface.take() {
             self.device.shared.park(std::sync::Arc::new(surface));
         }
     }
+}
+
+/// The device's wait bound in nanoseconds, for `vkWaitForFences`.
+fn fence_ns(s: &crate::device::Shared) -> u64 {
+    u64::try_from(s.wait_bound().as_nanos()).unwrap_or(u64::MAX)
 }
 
 /// The surface's formats as numerobis reads them.

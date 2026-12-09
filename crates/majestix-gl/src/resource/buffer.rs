@@ -76,6 +76,55 @@ impl Device {
         }
     }
 
+    /// Whether a buffer of `memory` takes a write mapping: not one in
+    /// immutable storage (buffer storage, device memory), which isn't
+    /// made mappable for writes.
+    pub(crate) fn maps_for_writes(&self, memory: Memory) -> bool {
+        !(self.has(Capability::BufferStorage)
+            && matches!(memory, Memory::Device | Memory::DeviceMapped))
+    }
+
+    /// [`write_buffer`](Self::write_buffer) without GL's implicit wait:
+    /// the range mapped unsynchronized (and its old bytes invalidated),
+    /// `glBufferSubData` where the driver maps nothing. A driver can't
+    /// tell which part of a buffer the GPU still reads, so a plain write
+    /// to a busy buffer waits or copies.
+    ///
+    /// # Safety
+    ///
+    /// No command the GPU may still run reads or writes the range: its
+    /// frame finished (a slot's fence, an arena's epoch). `buffer` maps
+    /// for writes ([`maps_for_writes`](Self::maps_for_writes)).
+    ///
+    /// # Panics
+    ///
+    /// As [`write_buffer`](Self::write_buffer).
+    pub(crate) unsafe fn write_unsynchronized(&self, buffer: Buffer, offset: u64, bytes: &[u8]) {
+        self.check(buffer.id, "buffer");
+        buffer.check_range(offset, bytes.len() as u64, "write");
+        if bytes.is_empty() {
+            return;
+        }
+        let gl = self.gl();
+        let flags =
+            glow::MAP_WRITE_BIT | glow::MAP_UNSYNCHRONIZED_BIT | glow::MAP_INVALIDATE_RANGE_BIT;
+        // SAFETY: a live buffer, in range; the caller's promise that the
+        // GPU is done with the range, so writing it without a wait races
+        // nothing; unmapped before anything else touches the buffer.
+        unsafe {
+            gl.bind_buffer(glow::COPY_WRITE_BUFFER, Some(buffer.raw));
+            let len = int(bytes.len() as u64);
+            let p = gl.map_buffer_range(glow::COPY_WRITE_BUFFER, int(offset), len, flags);
+            if p.is_null() {
+                gl.buffer_sub_data_u8_slice(glow::COPY_WRITE_BUFFER, int(offset), bytes);
+            } else {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+                gl.unmap_buffer(glow::COPY_WRITE_BUFFER);
+            }
+            gl.bind_buffer(glow::COPY_WRITE_BUFFER, None);
+        }
+    }
+
     /// Reads `out.len()` bytes from `offset`, waiting for the GPU.
     ///
     /// # Panics

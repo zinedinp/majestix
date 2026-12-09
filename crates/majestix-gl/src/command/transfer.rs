@@ -164,7 +164,7 @@ impl Recording<'_> {
         // bound for the read alone.
         unsafe {
             gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(dst.raw));
-            texture::read_pixels(gl, src, region, glow::PixelPackData::BufferOffset(at));
+            texture::read_pixels(device, src, region, glow::PixelPackData::BufferOffset(at));
             gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
         }
     }
@@ -255,11 +255,10 @@ impl Recording<'_> {
         };
         let (sx0, sy0, sx1, sy1) = corners(src_region);
         let (dx0, dy0, dx1, dy1) = corners(dst_region);
-        // SAFETY: two temporary framebuffers over live textures, deleted
-        // here; a raw copy (no scissor, no sRGB encoding).
+        let [read, draw] = device.scratch_framebuffers();
+        // SAFETY: the device's framebuffers over live textures, taken off
+        // after; a raw copy (no scissor, no sRGB encoding).
         unsafe {
-            let read = gl.create_framebuffer().expect("a framebuffer name");
-            let draw = gl.create_framebuffer().expect("a framebuffer name");
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(read));
             attach(gl, glow::READ_FRAMEBUFFER, point, src, src_region);
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(draw));
@@ -276,10 +275,10 @@ impl Recording<'_> {
             if desktop {
                 gl.enable(glow::FRAMEBUFFER_SRGB);
             }
+            crate::device::detach(gl, glow::READ_FRAMEBUFFER, point);
+            crate::device::detach(gl, glow::DRAW_FRAMEBUFFER, point);
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
-            gl.delete_framebuffer(read);
-            gl.delete_framebuffer(draw);
         }
     }
 
@@ -309,11 +308,11 @@ impl Recording<'_> {
             Class::Float | Class::Uint | Class::Sint => glow::COLOR_ATTACHMENT0,
         };
         let gl = device.gl();
-        // SAFETY: a temporary framebuffer over a live texture, deleted
-        // here; the write masks opened and no scissor, which passes and
-        // pipelines set again.
+        let [_, fbo] = device.scratch_framebuffers();
+        // SAFETY: the device's draw framebuffer over a live texture, taken
+        // off after; the write masks opened and no scissor, which passes
+        // and pipelines set again.
         unsafe {
-            let fbo = gl.create_framebuffer().expect("a framebuffer name");
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(fbo));
             if point == glow::COLOR_ATTACHMENT0 {
                 gl.draw_buffers(&[glow::COLOR_ATTACHMENT0]);
@@ -344,8 +343,8 @@ impl Recording<'_> {
                     }
                 }
             }
+            crate::device::detach(gl, glow::DRAW_FRAMEBUFFER, point);
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
-            gl.delete_framebuffer(fbo);
         }
     }
 

@@ -6,6 +6,7 @@
 
 use std::ffi::CString;
 use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use glutin::config::ConfigTemplateBuilder;
 use glutin::context::{ContextApi, ContextAttributesBuilder, GlProfile, Version};
@@ -20,6 +21,10 @@ use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::window::{Window, WindowId};
+
+/// High-severity debug messages (GL errors) so far, where the context has
+/// debug output: a case that adds to them fails.
+pub static GL_ERRORS: AtomicUsize = AtomicUsize::new(0);
 
 /// A context to run on.
 #[derive(Debug, Clone, Copy)]
@@ -134,13 +139,19 @@ impl App<'_> {
                 only,
             )
         };
-        let device = match device {
+        let mut device = match device {
             Ok(d) => d,
             Err(e) => {
                 println!("GL {}.{}: {e}", c.major, c.minor);
                 return;
             }
         };
+        device.set_debug_callback(|severity, text| {
+            if severity == majestix_gl::Severity::High {
+                GL_ERRORS.fetch_add(1, Ordering::SeqCst);
+                println!("        GL error: {text}");
+            }
+        });
         let floor = if c.floor { ", floor only" } else { "" };
         let plan = device.plan();
         let name = format!(

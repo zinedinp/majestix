@@ -209,5 +209,9 @@ impl Drop for Frame<'_> {
     fn drop(&mut self) {
         // The stream goes back to its slot, submitted or not.
         self.state.stream = std::mem::take(self.stream.get_mut());
+        // What is retired from now on goes under the next frame, which a
+        // ring made later starts at too: never under this one, which may
+        // finish (or have finished) before the GPU is done with it.
+        self.device.set_epoch(self.number + 1);
     }
 }

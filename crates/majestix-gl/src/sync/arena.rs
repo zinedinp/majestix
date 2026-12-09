@@ -12,15 +12,18 @@ use crate::error::Result;
 use crate::handle::Buffer;
 
 /// A buffer of `T`s that hands out ranges, each written as it is placed
-/// ([`alloc`](Self::alloc)) with `glBufferSubData`, which GL orders after
-/// every command issued before it: nothing is staged or copied. A freed
-/// range is handed out again only once its frame has finished.
+/// ([`alloc`](Self::alloc)): mapped unsynchronized where the buffer maps
+/// for writes, as a freed range is handed out again only once its frame
+/// has finished; else with `glBufferSubData`. Nothing is staged or
+/// copied.
 ///
 /// Dropping it retires its buffer.
 pub struct Arena<T: Pod> {
     device: Device,
     buffer: Buffer,
     ranges: Ranges,
+    /// The buffer maps for writes.
+    mappable: bool,
     _t: PhantomData<T>,
 }
 
@@ -54,6 +57,7 @@ impl<T: Pod> Arena<T> {
             device: device.clone(),
             buffer,
             ranges: Ranges::new(capacity),
+            mappable: device.maps_for_writes(memory),
             _t: PhantomData,
         })
     }
@@ -92,7 +96,13 @@ impl<T: Pod> Arena<T> {
         let device = &self.device;
         let range = self.ranges.take(len, |epoch| device.finished(epoch))?;
         let at = size_of::<T>() as u64 * u64::from(range.offset);
-        self.device.write_buffer(self.buffer, at, as_bytes(data));
+        if self.mappable {
+            // SAFETY: a range no frame in flight uses (taken only once
+            // the frame that freed it finished), of a buffer that maps.
+            unsafe { device.write_unsynchronized(self.buffer, at, as_bytes(data)) };
+        } else {
+            device.write_buffer(self.buffer, at, as_bytes(data));
+        }
         Some(range)
     }
 

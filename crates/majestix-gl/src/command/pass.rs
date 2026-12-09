@@ -199,9 +199,10 @@ pub(crate) fn blit_to_window(device: &crate::Device, texture: Texture, width: u3
     } else {
         glow::LINEAR
     };
-    // SAFETY: a temporary read framebuffer over a live texture.
+    let [fbo, _] = device.scratch_framebuffers();
+    // SAFETY: the device's read framebuffer over a live texture, taken off
+    // after.
     unsafe {
-        let fbo = gl.create_framebuffer().expect("a framebuffer name");
         gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(fbo));
         gl.framebuffer_texture_2d(
             glow::READ_FRAMEBUFFER,
@@ -231,8 +232,8 @@ pub(crate) fn blit_to_window(device: &crate::Device, texture: Texture, width: u3
             glow::COLOR_BUFFER_BIT,
             filter,
         );
+        crate::device::detach(gl, glow::READ_FRAMEBUFFER, glow::COLOR_ATTACHMENT0);
         gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
-        gl.delete_framebuffer(fbo);
         if srgb {
             gl.enable(glow::FRAMEBUFFER_SRGB);
         }

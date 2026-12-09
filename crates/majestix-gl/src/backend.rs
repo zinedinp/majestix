@@ -426,6 +426,10 @@ impl b::Device<OpenGl> for Device {
         Self::write(self, buffer, offset, data);
         Ok(())
     }
+
+    fn memory_budget(&self) -> Option<b::Budget> {
+        Self::memory_budget(self)
+    }
 }
 
 impl b::Submission<OpenGl> for Submission {
@@ -764,5 +768,18 @@ impl b::Presenter<OpenGl> for Presenter {
         Self::show(self, acquired)
     }
 
+    fn present(
+        &mut self,
+        frame: Frame<'_>,
+        recorded: Recorded,
+        acquired: Acquired,
+    ) -> crate::Result<()> {
+        Self::present(self, frame, recorded, acquired)
+    }
+
     fn invalidate(&mut self) {}
+
+    fn set_pacing(&mut self, pacing: b::Pacing) -> crate::Result<bool> {
+        Self::set_pacing(self, pacing)
+    }
 }

@@ -47,6 +47,7 @@ pub mod resource;
 pub mod sync;
 
 pub use glow;
+pub use majestix_core::backend::{Budget, Pacing};
 pub use majestix_core::desc;
 pub use numerobis;
 

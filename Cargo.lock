@@ -835,9 +835,9 @@ dependencies = [
 
 [[package]]
 name = "numerobis"
-version = "0.10.0"
+version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6707f4f6e3554e5de9da84486e53e999ebd1928ce4e3a215f9106fb2a63cb9bc"
+checksum = "79cbf0317330bcedfdddd0e5b7dfbd3a9261a031c87920736bd76800d5b3661b"
 dependencies = [
  "keinbonus",
  "libc",

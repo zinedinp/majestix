@@ -13,8 +13,13 @@ use ash::vk;
 #[non_exhaustive]
 pub enum Error {
     /// The driver's error (never `ERROR_DEVICE_LOST`, which is
-    /// [`DeviceLost`](Self::DeviceLost)).
+    /// [`DeviceLost`](Self::DeviceLost), nor `ERROR_SURFACE_LOST_KHR`, which
+    /// is [`SurfaceLost`](Self::SurfaceLost)).
     Vulkan(vk::Result),
+    /// The window's surface is gone (`VK_ERROR_SURFACE_LOST_KHR`: its native
+    /// window was destroyed under it). The device goes on: make a new
+    /// surface and presenter for the window.
+    SurfaceLost,
     /// The device is lost (`VK_ERROR_DEVICE_LOST`, or
     /// [`Device::mark_lost`](crate::Device::mark_lost)): every call that
     /// reaches the GPU fails with this from now on. Drop every clone of the
@@ -53,10 +58,10 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 impl From<vk::Result> for Error {
     fn from(e: vk::Result) -> Self {
-        if e == vk::Result::ERROR_DEVICE_LOST {
-            Self::DeviceLost
-        } else {
-            Self::Vulkan(e)
+        match e {
+            vk::Result::ERROR_DEVICE_LOST => Self::DeviceLost,
+            vk::Result::ERROR_SURFACE_LOST_KHR => Self::SurfaceLost,
+            e => Self::Vulkan(e),
         }
     }
 }
@@ -74,6 +79,7 @@ impl fmt::Display for Error {
         match self {
             Self::Vulkan(e) => write!(f, "vulkan: {e}"),
             Self::DeviceLost => f.write_str("the Vulkan device is lost"),
+            Self::SurfaceLost => f.write_str("the window's Vulkan surface is lost"),
             Self::Timeout => f.write_str("timed out waiting for the GPU"),
             Self::NotReady => f.write_str("the GPU hasn't finished the submission yet"),
             Self::OverBudget { heap } => {
@@ -113,5 +119,10 @@ mod tests {
             Error::Vulkan(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
         );
         assert!(!Error::Timeout.is_device_lost());
+        assert_eq!(
+            Error::from(vk::Result::ERROR_SURFACE_LOST_KHR),
+            Error::SurfaceLost
+        );
+        assert!(!Error::SurfaceLost.is_device_lost());
     }
 }

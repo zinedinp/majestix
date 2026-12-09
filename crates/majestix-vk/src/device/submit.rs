@@ -38,6 +38,7 @@ use ash::vk;
 use numerobis::vulkan::Capability;
 
 use super::{Device, IMMEDIATE, Queue, Shared, lock};
+use crate::base::Small;
 use crate::base::handle::Semaphore;
 use crate::command::Recording;
 use crate::error::{Error, Result};
@@ -88,6 +89,21 @@ struct Ticket {
     /// Seen finished (or the device lost): unpinned, its kit free to go
     /// back once nothing waits on its fence.
     done: AtomicBool,
+}
+
+/// A kit taken and an epoch pinned for a submission not (yet) made:
+/// dropped, by an error or a panic while recording, it gives both back.
+struct Unsubmitted<'a> {
+    shared: &'a Shared,
+    kit: Kit,
+    epoch: u64,
+}
+
+impl Drop for Unsubmitted<'_> {
+    fn drop(&mut self) {
+        self.shared.unpin(self.epoch);
+        self.shared.return_kit(self.kit);
+    }
 }
 
 /// The device's submissions: in flight (or done and not yet given back),
@@ -359,7 +375,6 @@ impl Device {
 
     /// [`submit_after`](Self::submit_after), handing back what `record`
     /// returned.
-    #[expect(clippy::too_many_lines, reason = "one submit, start to end")]
     pub(crate) fn submit_with<R>(
         &self,
         queue: &Queue,
@@ -391,19 +406,18 @@ impl Device {
         let mut kit = s.take_kit(queue.family())?;
         kit.value += 1;
         let epoch = s.pin_submission();
-        // Whatever goes wrong from here gives the kit back unsubmitted.
-        let fail = |e: Error| {
-            s.unpin(epoch);
-            s.return_kit(kit);
-            Err(e)
+        // Whatever goes wrong from here, an error or a panic in `record`,
+        // gives the kit back unsubmitted and the epoch unpinned.
+        let guard = Unsubmitted {
+            shared: s,
+            kit,
+            epoch,
         };
         let begin = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
         // SAFETY: the kit's buffer, in the initial state (its pool was
         // reset when the kit came back, or is new); only this thread has it.
-        if let Err(e) = unsafe { s.raw.begin_command_buffer(kit.cmd, &begin) } {
-            return fail(s.note(e));
-        }
+        unsafe { s.raw.begin_command_buffer(kit.cmd, &begin) }.map_err(|e| s.note(e))?;
         if !behind.is_empty() {
             // Everything submitted to the queue before (the earlier
             // submissions among it) finishes, and its writes are visible,
@@ -425,17 +439,8 @@ impl Device {
             }
         }
         let mut recording = Recording::new(s, kit.cmd, IMMEDIATE, None);
-        let out = match record(&mut recording) {
-            Ok(out) => out,
-            Err(e) => {
-                drop(recording);
-                return fail(e);
-            }
-        };
-        let cmd = match recording.finish() {
-            Ok(r) => r.raw,
-            Err(e) => return fail(e),
-        };
+        let out = record(&mut recording)?;
+        let cmd = recording.finish()?.raw;
         let cmds = [cmd];
         let batch = Batch::new(
             &timeline_waits,
@@ -466,17 +471,17 @@ impl Device {
         });
         if let Err(e) = submitted {
             let e = s.note(e);
-            {
-                let mut list = lock(&s.submissions);
-                list.in_flight.retain(|t| !Arc::ptr_eq(t, &ticket));
-            }
-            s.unpin(epoch);
+            lock(&s.submissions)
+                .in_flight
+                .retain(|t| !Arc::ptr_eq(t, &ticket));
             // A failed submit leaves the buffer and fence as they were
             // (Vulkan's rule for out of memory); on a lost device nothing
             // is reused anyway, and the device's drop destroys the kit.
-            s.return_kit(kit);
+            // The guard gives it back.
             return Err(e);
         }
+        // Submitted: the ticket owns the kit and the pin now.
+        std::mem::forget(guard);
         Ok((
             Submission {
                 shared: self.shared.clone(),
@@ -494,16 +499,20 @@ impl Device {
 }
 
 /// The semaphores of one `vkQueueSubmit` batch, with the values of the
-/// timeline ones (0 for binary ones, which ignore it).
+/// timeline ones (0 for binary ones, which ignore it): on the stack for
+/// the usual few, so a frame's submit doesn't allocate.
 pub(crate) struct Batch {
-    waits: Vec<vk::Semaphore>,
-    stages: Vec<vk::PipelineStageFlags>,
-    wait_values: Vec<u64>,
-    signals: Vec<vk::Semaphore>,
-    signal_values: Vec<u64>,
+    waits: Small<vk::Semaphore, BATCH>,
+    stages: Small<vk::PipelineStageFlags, BATCH>,
+    wait_values: Small<u64, BATCH>,
+    signals: Small<vk::Semaphore, BATCH>,
+    signal_values: Small<u64, BATCH>,
     /// A timeline semaphore is among them: the values go in the chain.
     pub timelines: bool,
 }
+
+/// Semaphores of a batch kept inline.
+const BATCH: usize = 8;
 
 impl Batch {
     /// Waits for `timelines` and `binary`, signals `own` (a timeline) and
@@ -514,48 +523,40 @@ impl Batch {
         own: Option<(vk::Semaphore, u64)>,
         signals: &[Semaphore],
     ) -> Self {
-        let mut batch = Self {
-            waits: Vec::new(),
-            stages: Vec::new(),
-            wait_values: Vec::new(),
-            signals: Vec::new(),
-            signal_values: Vec::new(),
-            timelines: !timelines.is_empty() || own.is_some(),
+        let waits = || {
+            let timeline = timelines
+                .iter()
+                .map(|&((raw, value), stage)| (raw, value, stage));
+            timeline.chain(
+                binary
+                    .iter()
+                    .map(|&(semaphore, stage)| (semaphore.raw, 0, stage)),
+            )
         };
-        for &((semaphore, value), stage) in timelines {
-            batch.waits.push(semaphore);
-            batch.stages.push(stage);
-            batch.wait_values.push(value);
+        let signalled = || own.into_iter().chain(signals.iter().map(|s| (s.raw, 0)));
+        Self {
+            waits: Small::collect(waits().map(|(raw, _, _)| raw)),
+            stages: Small::collect(waits().map(|(_, _, stage)| stage)),
+            wait_values: Small::collect(waits().map(|(_, value, _)| value)),
+            signals: Small::collect(signalled().map(|(raw, _)| raw)),
+            signal_values: Small::collect(signalled().map(|(_, value)| value)),
+            timelines: !timelines.is_empty() || own.is_some(),
         }
-        for &(semaphore, stage) in binary {
-            batch.waits.push(semaphore.raw);
-            batch.stages.push(stage);
-            batch.wait_values.push(0);
-        }
-        if let Some((semaphore, value)) = own {
-            batch.signals.push(semaphore);
-            batch.signal_values.push(value);
-        }
-        for semaphore in signals {
-            batch.signals.push(semaphore.raw);
-            batch.signal_values.push(0);
-        }
-        batch
     }
 
     /// The batch, without command buffers.
     pub fn info(&self) -> vk::SubmitInfo<'_> {
         vk::SubmitInfo::default()
-            .wait_semaphores(&self.waits)
-            .wait_dst_stage_mask(&self.stages)
-            .signal_semaphores(&self.signals)
+            .wait_semaphores(&self.waits[..])
+            .wait_dst_stage_mask(&self.stages[..])
+            .signal_semaphores(&self.signals[..])
     }
 
     /// The timeline values, to chain when [`timelines`](Self::timelines).
     pub fn values(&self) -> vk::TimelineSemaphoreSubmitInfo<'_> {
         vk::TimelineSemaphoreSubmitInfo::default()
-            .wait_semaphore_values(&self.wait_values)
-            .signal_semaphore_values(&self.signal_values)
+            .wait_semaphore_values(&self.wait_values[..])
+            .signal_semaphore_values(&self.signal_values[..])
     }
 }
 

@@ -70,6 +70,9 @@ struct Shared {
     pipelines: RefCell<HashMap<u32, Rc<PipelineData>>>,
     zero_to_one: bool,
     strings: Strings,
+    /// The read and draw framebuffers of copies, clears and reads: made
+    /// at the first, kept (a name and a driver object per use otherwise).
+    scratch: Cell<Option<[glow::NativeFramebuffer; 2]>>,
 }
 
 /// What the driver calls itself: `GL_VENDOR`, `GL_RENDERER`, `GL_VERSION`.
@@ -189,12 +192,74 @@ impl Device {
                     renderer,
                     version,
                 },
+                scratch: Cell::new(None),
             }),
         })
     }
 
     pub(crate) fn gl(&self) -> &glow::Context {
         &self.shared.gl
+    }
+
+    /// The video memory left, where the driver tells: through
+    /// `GL_NVX_gpu_memory_info` (NVIDIA, Mesa), with what the whole GPU
+    /// uses, else `GL_ATI_meminfo` (AMD), what is free alone. Queries
+    /// only; `None` with neither.
+    #[must_use]
+    pub fn memory_budget(&self) -> Option<majestix_core::backend::Budget> {
+        // The extensions' enums.
+        const TOTAL_AVAILABLE_MEMORY_NVX: u32 = 0x9048;
+        const CURRENT_AVAILABLE_VIDMEM_NVX: u32 = 0x9049;
+        const TEXTURE_FREE_MEMORY_ATI: u32 = 0x87FC;
+        let gl = self.gl();
+        let offer = &self.plan().offer;
+        let bytes = |kib: i32| u64::try_from(kib).ok().map(|k| k * 1024);
+        if offer.has_extension("GL_NVX_gpu_memory_info") {
+            // SAFETY: queries the extension defines, of one integer each.
+            let (total, free) = unsafe {
+                (
+                    gl.get_parameter_i32(TOTAL_AVAILABLE_MEMORY_NVX),
+                    gl.get_parameter_i32(CURRENT_AVAILABLE_VIDMEM_NVX),
+                )
+            };
+            let (total, available) = (bytes(total)?, bytes(free)?);
+            return Some(majestix_core::backend::Budget {
+                available,
+                used: Some(total.saturating_sub(available)),
+            });
+        }
+        if offer.has_extension("GL_ATI_meminfo") {
+            // The free pool, its largest block, and the same of the
+            // auxiliary (host) pool, in KiB.
+            let mut free = [0; 4];
+            // SAFETY: a query the extension defines, of four integers.
+            unsafe { gl.get_parameter_i32_slice(TEXTURE_FREE_MEMORY_ATI, &mut free) };
+            return Some(majestix_core::backend::Budget {
+                available: bytes(free[0])?,
+                used: None,
+            });
+        }
+        None
+    }
+
+    /// The device's read and draw framebuffers for one copy, clear or
+    /// read: whoever binds one attaches what it needs and
+    /// [`detach`](crate::device::detach)es it after, so no deleted texture is
+    /// held by a framebuffer that isn't bound.
+    pub(crate) fn scratch_framebuffers(&self) -> [glow::NativeFramebuffer; 2] {
+        if let Some(both) = self.shared.scratch.get() {
+            return both;
+        }
+        let gl = self.gl();
+        // SAFETY: names of the current context, deleted with the device.
+        let both = unsafe {
+            [
+                gl.create_framebuffer().expect("a framebuffer name"),
+                gl.create_framebuffer().expect("a framebuffer name"),
+            ]
+        };
+        self.shared.scratch.set(Some(both));
+        both
     }
 
     pub(crate) fn extra(&self) -> &Extra {
@@ -398,8 +463,24 @@ impl Device {
     }
 }
 
+/// Takes the texture at `point` off the framebuffer bound to `target`.
+///
+/// # Safety
+///
+/// A framebuffer of the current context is bound to `target`.
+pub(crate) unsafe fn detach(gl: &glow::Context, target: u32, point: u32) {
+    // SAFETY: the caller's promise; texture 0 detaches whatever is there.
+    unsafe { gl.framebuffer_texture_2d(target, point, glow::TEXTURE_2D, None, 0) };
+}
+
 impl Drop for Shared {
     fn drop(&mut self) {
+        if let Some(both) = self.scratch.take() {
+            for fbo in both {
+                // SAFETY: the device's own framebuffers, deleted once.
+                unsafe { self.gl.delete_framebuffer(fbo) };
+            }
+        }
         let pipelines = std::mem::take(&mut *self.pipelines.borrow_mut());
         for data in pipelines.into_values() {
             if let Some(vao) = data.vao {

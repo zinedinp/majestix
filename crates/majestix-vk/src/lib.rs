@@ -29,7 +29,16 @@
 //!   command buffer at a time, on its own thread (it is `!Sync`).
 //! - **Memory in shared blocks.** Buffers and images take ranges of
 //!   `vkAllocateMemory` blocks per memory type ([`MemoryUse`]), host memory
-//!   first past the VRAM budget; host-visible blocks stay mapped.
+//!   first past the VRAM budget; host-visible blocks stay mapped. The
+//!   driver is called outside the pools' locks; each pool keeps one empty
+//!   block for the next allocation until [`Device::trim_memory`] or the
+//!   budget runs short. Where the CPU writes VRAM directly (resizable
+//!   BAR, one memory for both), buffers made with data skip staging;
+//!   [`Device::memory_budget`] says what is left.
+//! - **Uploads in one submission.** [`Device::uploads`] gathers buffer
+//!   and image uploads, copies their bytes once into the device's staging
+//!   ring and submits them without waiting; uploads inside recordings
+//!   ([`Recording::write_image`]) take the same ring.
 //! - **Mapped memory as slices.** A [`Mapped`] ring (or one slot's buffer)
 //!   hands out the slice of the frame being recorded only, `T:`
 //!   [`Pod`](numerobis::elem::Pod), flushed and invalidated where the
@@ -58,7 +67,13 @@
 //!   spilling to host memory; `try_*` forms of the commands that take
 //!   computed ranges return errors instead of panicking.
 //! - **Swapchains** ([`Presenter`]) acquire, present and recreate by
-//!   numerobis's policy.
+//!   numerobis's policy. With the capabilities of [`present::CAPABILITIES`]
+//!   asked for (swapchain maintenance, present ids and waits), a resize
+//!   waits for nothing on the GPU, an image acquired and dropped goes
+//!   back without a new swapchain, [`Presenter::set_pacing`] switches the
+//!   present mode in place, and [`PresentConfig::max_queued`] bounds the
+//!   frames queued for the display. Without them each falls back to
+//!   waiting for the present queue alone.
 //! - **Debug names and labels** ([`Device::name`],
 //!   [`Commands::begin_label`]) through `VK_EXT_debug_utils`, no-ops
 //!   until [`Device::enable_debug_utils`].
@@ -89,7 +104,7 @@
 //! # After a lost surface
 //!
 //! [`Presenter::acquire`] and [`Presenter::present`] return
-//! [`Error::Vulkan`] with `ERROR_SURFACE_LOST_KHR` (the window's native
+//! [`Error::SurfaceLost`] (`ERROR_SURFACE_LOST_KHR`: the window's native
 //! surface went, as when a window is recreated). The device and its frames
 //! are untouched: drop the [`Presenter`] and the [`Surface`], make a new
 //! surface for the window and a presenter on it
@@ -143,6 +158,8 @@ pub mod sync;
 
 pub use ash;
 pub use backend::{RenderTarget, Texture, Vulkan};
+/// What [`Device::memory_budget`] returns.
+pub use majestix_core::backend::Budget;
 pub use numerobis;
 
 pub use base::format;

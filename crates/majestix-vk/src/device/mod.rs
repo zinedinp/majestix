@@ -32,13 +32,16 @@ mod immediate;
 mod query;
 mod route;
 mod submit;
+mod upload;
 
 use majestix_core::Deps;
-pub(crate) use route::{DrawCount, HostReset, Rendering, Sync2, Via};
+pub(crate) use route::{Address, DrawCount, HostReset, Rendering, Sync2, Via};
 
 pub use create::{Binding, BufferDesc, ImageDesc, ViewDesc};
 pub(crate) use submit::{Batch, Wait};
 pub use submit::{Submission, SubmitSync};
+pub use upload::Uploads;
+pub(crate) use upload::{check_image_upload, image_align};
 
 static NEXT_DEVICE: AtomicU32 = AtomicU32::new(1);
 
@@ -168,6 +171,8 @@ pub(crate) struct Shared {
     pub rendering: Option<Rendering>,
     pub draw_count: Option<DrawCount>,
     pub host_reset: Option<HostReset>,
+    /// `vkGetBufferDeviceAddress`, where `bufferDeviceAddress` is on.
+    pub address: Option<Address>,
     swapchain: OnceLock<Arc<ash::khr::swapchain::Device>>,
     /// `VK_EXT_debug_utils`, once the host turns it on.
     pub debug: OnceLock<ash::ext::debug_utils::Device>,
@@ -176,6 +181,8 @@ pub(crate) struct Shared {
     /// the semaphores [`Acquired`](crate::Acquired) shows.
     pub external: Mutex<()>,
     pub allocator: Allocator,
+    /// The staging ring uploads inside recordings and batches bump into.
+    pub scratch: Mutex<crate::memory::Scratch>,
     pub limits: Limits,
     /// What a pipeline cache's header has to name to be this device's.
     pub cache_id: CacheId,
@@ -316,6 +323,9 @@ impl Device {
         let host_reset = Via::of(&plan, Capability::HostQueryReset, || {
             ash::ext::host_query_reset::Device::new(instance, &device)
         });
+        let address = Via::of(&plan, Capability::BufferDeviceAddress, || {
+            ash::khr::buffer_device_address::Device::new(instance, &device)
+        });
         let l = &properties.limits;
         // SAFETY: `physical` belongs to `instance` (the caller's promise).
         let (max_allocation, max_buffer) = unsafe { size_limits(instance, physical, &plan) };
@@ -338,10 +348,12 @@ impl Device {
                 rendering,
                 draw_count,
                 host_reset,
+                address,
                 swapchain: OnceLock::new(),
                 debug: OnceLock::new(),
                 external: Mutex::new(()),
                 allocator,
+                scratch: Mutex::new(crate::memory::Scratch::default()),
                 limits: Limits::new(l, max_allocation, max_buffer),
                 cache_id: CacheId {
                     vendor: properties.vendor_id,
@@ -448,6 +460,72 @@ impl Device {
     #[must_use]
     pub fn memory_blocks(&self) -> (usize, usize) {
         self.shared.allocator.blocks()
+    }
+
+    /// Frees the empty blocks kept for the next allocation (one per
+    /// memory type at most, and none under a policy with a cap or past a
+    /// heap's budget): after a level is unloaded, say, to give the memory
+    /// back now.
+    pub fn trim_memory(&self) {
+        // The staging chunks nothing uses go to the retire queue, their
+        // memory with them once collected.
+        self.shared.trim_scratch();
+        self.shared.collect_done();
+        self.shared.allocator.release_spares(&self.shared.raw, None);
+    }
+
+    /// The staging chunks live (uploads inside recordings), for tests.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn staging_chunks(&self) -> usize {
+        self.shared.scratch_chunks()
+    }
+
+    /// The GPU address of `buffer` (`vkGetBufferDeviceAddress`), for a
+    /// shader to reach it through a pointer: `None` unless it was made
+    /// with `SHADER_DEVICE_ADDRESS`, which needs
+    /// [`Capability::BufferDeviceAddress`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Stale`] when `buffer` was retired.
+    pub fn buffer_address(&self, buffer: crate::Buffer) -> crate::Result<Option<u64>> {
+        let s = &*self.shared;
+        s.try_check(&buffer)?;
+        let Some(via) = &s.address else {
+            return Ok(None);
+        };
+        if !s.allocator.device_address
+            || !buffer
+                .usage
+                .contains(ash::vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS)
+        {
+            return Ok(None);
+        }
+        let info = ash::vk::BufferDeviceAddressInfo::default().buffer(buffer.raw);
+        // SAFETY: a live buffer of this device with the usage, whose memory
+        // was allocated with DEVICE_ADDRESS; the entry point of the route
+        // the plan granted.
+        Ok(Some(unsafe {
+            match via {
+                Via::Core => s.raw.get_buffer_device_address(&info),
+                Via::Ext(f) => f.get_buffer_device_address(&info),
+            }
+        }))
+    }
+
+    /// What the process may still allocate in the device's own memory,
+    /// and has allocated there: the device-local heaps' budgets summed
+    /// (`VK_EXT_memory_budget`, read again when a second old, this
+    /// device's allocations since counted in). `None` without it.
+    #[must_use]
+    pub fn memory_budget(&self) -> Option<majestix_core::backend::Budget> {
+        let s = &*self.shared;
+        let (available, used) = s.allocator.device_budget(&s.instance, s.physical)?;
+        Some(majestix_core::backend::Budget {
+            available,
+            used: Some(used),
+        })
     }
 
     /// The heaps with what the process may allocate and has allocated
@@ -961,6 +1039,18 @@ impl Shared {
     }
 
     /// See [`Device::finished`].
+    /// Whether what used something at `epoch` is done, submissions that
+    /// pin it included: what the retire queue would collect now.
+    pub fn released(&self, epoch: u64) -> bool {
+        let retired = lock(&self.retired);
+        let completed = if self.frames.load(SeqCst) == 0 {
+            u64::MAX
+        } else {
+            self.completed.load(SeqCst)
+        };
+        retired.limit(completed) >= epoch
+    }
+
     pub fn finished(&self, epoch: u64) -> bool {
         if self.frames.load(SeqCst) == 0 {
             lock(&self.retired).limit(u64::MAX) >= epoch

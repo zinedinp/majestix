@@ -50,9 +50,9 @@ pub mod submit;
 pub use arena::Arena;
 pub use command::{Commands, InPass, Recording};
 pub use desc::{Barrier, Compute, Graphics, Resource, Shader, View};
-pub use device::Device;
+pub use device::{Budget, Device};
 pub use frame::{Frame, Frames, Mapped, Slot, Staging};
-pub use present::{Acquired, Presenter};
+pub use present::{Acquired, Pacing, Presenter};
 pub use submit::Submission;
 
 /// The graphics API a backend drives.

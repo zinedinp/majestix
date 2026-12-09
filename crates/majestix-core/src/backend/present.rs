@@ -15,6 +15,20 @@ pub trait Acquired<B: Backend> {
     fn index(&self) -> u32;
 }
 
+/// How frames are paced against the display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Pacing {
+    /// Every frame shown, one per refresh: no tearing; frames queue up.
+    Vsync,
+    /// At most one per refresh, the newest finished frame shown: no
+    /// tearing, less latency than [`Vsync`](Self::Vsync); frames are
+    /// dropped.
+    LowLatency,
+    /// Shown as soon as finished: the least latency; may tear.
+    Uncapped,
+}
+
 /// What shows frames in a window.
 pub trait Presenter<B: Backend> {
     /// The next image for `frame`, the window being `window` pixels;
@@ -67,4 +81,16 @@ pub trait Presenter<B: Backend> {
 
     /// The next acquire makes new images (the window changed).
     fn invalidate(&mut self);
+
+    /// Paces the frames from the next one on as `pacing`: `true` when the
+    /// presenter took it, `false` when it can't (the window doesn't offer
+    /// it, or the host owns the swap interval) and the pacing stays.
+    ///
+    /// # Errors
+    ///
+    /// The window or device was lost.
+    fn set_pacing(&mut self, pacing: Pacing) -> Result<bool, B> {
+        let _ = pacing;
+        Ok(false)
+    }
 }

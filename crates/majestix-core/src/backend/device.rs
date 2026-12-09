@@ -8,6 +8,18 @@ use crate::desc::{
     TextureDesc, TextureUsage,
 };
 
+/// GPU memory for this process, summed over the device's own memory (not
+/// host memory the GPU reaches).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Budget {
+    /// Bytes still free for this process: what it may allocate before
+    /// the driver evicts or fails.
+    pub available: u64,
+    /// Bytes in use, where the driver says: this process's (Vulkan's
+    /// memory budget), or the whole GPU's (OpenGL's memory info).
+    pub used: Option<u64>,
+}
+
 /// What makes a backend's resources. Cheap to clone; every clone is the
 /// same device.
 pub trait Device<B: Backend>: Clone {
@@ -242,4 +254,10 @@ pub trait Device<B: Backend>: Clone {
     /// without waiting: what a host without a frame ring calls now and
     /// then. Nothing where the backend frees at once.
     fn collect(&self) {}
+
+    /// The device memory left for this process, where the driver tells:
+    /// what to size caches and streaming by. `None` where it doesn't.
+    fn memory_budget(&self) -> Option<Budget> {
+        None
+    }
 }

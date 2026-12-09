@@ -209,12 +209,7 @@ impl Device {
         assert_eq!(out.len() as u64, expected, "texel bytes for {region:?}");
         // SAFETY: a live texture, the region checked against it.
         unsafe {
-            read_pixels(
-                self.gl(),
-                texture,
-                region,
-                glow::PixelPackData::Slice(Some(out)),
-            );
+            read_pixels(self, texture, region, glow::PixelPackData::Slice(Some(out)));
         };
     }
 
@@ -260,8 +255,8 @@ impl Device {
     }
 }
 
-/// Reads `region` (one layer, colour) of `texture` through a temporary
-/// framebuffer into `data`: a slice, or an offset into the bound pixel pack
+/// Reads `region` (one layer, colour) of `texture` through the device's
+/// read framebuffer into `data`: a slice, or an offset into the bound pixel pack
 /// buffer.
 ///
 /// # Safety
@@ -269,7 +264,7 @@ impl Device {
 /// `texture` is live and the region lies in it; with an offset, a pack
 /// buffer is bound with room for it.
 pub(crate) unsafe fn read_pixels(
-    gl: &glow::Context,
+    device: &Device,
     texture: Texture,
     region: Region,
     data: glow::PixelPackData<'_>,
@@ -280,9 +275,10 @@ pub(crate) unsafe fn read_pixels(
     } else {
         region.layer
     };
-    // SAFETY: the caller's promise; the framebuffer is deleted here.
+    let gl = device.gl();
+    let [fbo, _] = device.scratch_framebuffers();
+    // SAFETY: the caller's promise; the texture is taken off after.
     unsafe {
-        let fbo = gl.create_framebuffer().expect("a framebuffer name");
         gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(fbo));
         match texture.dimension {
             Dimension::D2 => gl.framebuffer_texture_2d(
@@ -317,8 +313,8 @@ pub(crate) unsafe fn read_pixels(
             t.ty,
             data,
         );
+        crate::device::detach(gl, glow::READ_FRAMEBUFFER, glow::COLOR_ATTACHMENT0);
         gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
-        gl.delete_framebuffer(fbo);
     }
 }
 

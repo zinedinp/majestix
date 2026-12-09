@@ -274,6 +274,8 @@ impl Gpu {
 }
 
 const VALIDATION_LAYER: &CStr = c"VK_LAYER_KHRONOS_validation";
+/// `VK_KHR_surface_maintenance1`, which ash 0.38 doesn't name.
+const SURFACE_MAINTENANCE1_KHR: &CStr = c"VK_KHR_surface_maintenance1";
 const HEADLESS: &CStr = c"VK_EXT_headless_surface";
 const CRASH_LAYER: &CStr = c"VK_LAYER_LUNARG_crash_diagnostic";
 const LAYER_SETTINGS: &CStr = c"VK_EXT_layer_settings";
@@ -397,6 +399,22 @@ impl Instance {
                 if offers(name) {
                     extensions.push(name);
                 }
+            }
+        }
+        // Swapchain maintenance (a fence per present, so a resize needn't
+        // idle the device; present modes switched without a new chain)
+        // needs these on the instance; offered with surfaces only.
+        if extensions.contains(&ash::khr::surface::NAME)
+            && offers(ash::khr::get_surface_capabilities2::NAME)
+        {
+            let maintenance = [
+                SURFACE_MAINTENANCE1_KHR,
+                ash::ext::surface_maintenance1::NAME,
+            ]
+            .into_iter()
+            .find(|&name| offers(name));
+            if let Some(name) = maintenance {
+                extensions.extend([ash::khr::get_surface_capabilities2::NAME, name]);
             }
         }
         extensions.sort_unstable();

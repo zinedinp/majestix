@@ -767,6 +767,15 @@ impl Shared {
         if size > self.limits.max_buffer {
             return Err(Error::Invalid("a buffer past maxBufferSize"));
         }
+        if usage.contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS)
+            && !self.allocator.device_address
+        {
+            // Its memory would need VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+            // which only the feature allows.
+            return Err(Error::Invalid(
+                "SHADER_DEVICE_ADDRESS without Capability::BufferDeviceAddress",
+            ));
+        }
         let info = vk::BufferCreateInfo::default()
             .size(size)
             .usage(usage)

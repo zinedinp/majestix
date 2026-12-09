@@ -3,6 +3,7 @@
 //! into the window's framebuffer, flipped, and calls the host's swap
 //! (glutin's `swap_buffers`, which owns the surface).
 
+use majestix_core::backend::Pacing;
 use majestix_core::desc::{Extent, Format, TextureDesc, TextureUsage};
 
 use crate::command::Recorded;
@@ -31,12 +32,17 @@ impl Acquired {
     }
 }
 
+/// The host's setter of its surface's swap interval: `true` when it set
+/// one for the pacing.
+type Interval = Box<dyn FnMut(Pacing) -> Result<bool>>;
+
 /// What shows frames in a window.
 pub struct Presenter {
     device: Device,
     format: Format,
     texture: Option<Texture>,
     swap: Box<dyn FnMut() -> Result<()>>,
+    interval: Option<Interval>,
 }
 
 impl Presenter {
@@ -53,6 +59,31 @@ impl Presenter {
             format,
             texture: None,
             swap: Box::new(swap),
+            interval: None,
+        }
+    }
+
+    /// Lets [`set_pacing`](Self::set_pacing) reach the host's surface:
+    /// `interval` sets its swap interval for the pacing (with glutin,
+    /// `set_swap_interval`: [`Vsync`](Pacing::Vsync) a wait of 1,
+    /// [`Uncapped`](Pacing::Uncapped) no wait) and says whether it did.
+    #[must_use]
+    pub fn with_interval(mut self, interval: impl FnMut(Pacing) -> Result<bool> + 'static) -> Self {
+        self.interval = Some(Box::new(interval));
+        self
+    }
+
+    /// Paces the frames as `pacing` through the host's
+    /// [`with_interval`](Self::with_interval): whether it took it; `false`
+    /// without one, the swap interval being the host's.
+    ///
+    /// # Errors
+    ///
+    /// What the host's setter returns.
+    pub fn set_pacing(&mut self, pacing: Pacing) -> Result<bool> {
+        match &mut self.interval {
+            Some(interval) => interval(pacing),
+            None => Ok(false),
         }
     }
 
@@ -98,7 +129,8 @@ impl Presenter {
     }
 
     /// Blits `acquired` into the window's framebuffer and submits `frame`
-    /// with `recorded`; [`show`](Self::show) swaps it in.
+    /// with `recorded`; [`show`](Self::show) swaps it in. Its fence comes
+    /// before the swap: [`present`](Self::present) puts it after.
     ///
     /// # Errors
     ///
@@ -132,19 +164,33 @@ impl Presenter {
         (self.swap)()
     }
 
-    /// [`submit`](Self::submit), then [`show`](Self::show).
+    /// Blits `acquired`, swaps, and submits `frame` with `recorded`: its
+    /// fence after the swap, so the slot's next frame waits for the swap
+    /// as well, and the CPU runs no further ahead of the display than the
+    /// frame ring allows. Submitted even when the swap fails.
     ///
     /// # Errors
     ///
-    /// As theirs.
+    /// When the swap fails, or the frame can't be fenced.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "taken, so an image is presented once"
+    )]
     pub fn present(
         &mut self,
         frame: Frame<'_>,
         recorded: Recorded,
         acquired: Acquired,
     ) -> Result<()> {
-        self.submit(frame, recorded, &acquired)?;
-        self.show(acquired)
+        blit_to_window(
+            &self.device,
+            acquired.texture,
+            acquired.extent.width,
+            acquired.extent.height,
+        );
+        let swapped = (self.swap)();
+        let fenced = frame.submit(recorded);
+        swapped.and(fenced)
     }
 }
 

@@ -347,8 +347,8 @@ fn stale_handle_panics() {
 }
 
 /// Retired handles are destroyed by `wait_idle` without frames, their
-/// block with the last of them, and the device's drop destroys what is
-/// left.
+/// block with the last of them (or at the next trim, kept as a spare), and
+/// the device's drop destroys what is left.
 #[test]
 fn wait_idle_destroys() {
     both(|gpu| {
@@ -386,6 +386,12 @@ fn wait_idle_destroys() {
         );
         device.retire(buffers[3]);
         device.wait_idle().unwrap();
+        // Empty, it may stay as its pool's spare until a trim.
+        assert!(
+            device.allocations().live() <= before + 1,
+            "more than one spare"
+        );
+        device.trim_memory();
         assert_eq!(
             device.allocations().live(),
             before,

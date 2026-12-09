@@ -106,7 +106,7 @@ impl<T: Pod> Mapped<T> {
             device.shared.id,
             "frames of another device"
         );
-        Self::make(device, frames.count(), None, len, usage, memory)
+        Self::make(device, frames.count(), None, len, usage, memory, true)
     }
 
     /// One range of `len` `T`s that only frames of `slot` reach.
@@ -126,7 +126,38 @@ impl<T: Pod> Mapped<T> {
         memory: MemoryUse,
     ) -> Result<Self> {
         assert_eq!(slot.device, device.shared.id, "slot of another device");
-        Self::make(device, slot.count, Some(slot.index), len, usage, memory)
+        Self::make(
+            device,
+            slot.count,
+            Some(slot.index),
+            len,
+            usage,
+            memory,
+            true,
+        )
+    }
+
+    /// [`for_slot`](Self::for_slot) without the zeroing, for a buffer
+    /// the crate only writes before it is read (by a copy or a draw):
+    /// [`Staging`](crate::memory::Staging)'s, which grows within a frame.
+    /// Never handed out, as its bytes are whatever the memory held.
+    pub(crate) fn for_slot_unzeroed(
+        device: &Device,
+        slot: Slot,
+        len: usize,
+        usage: vk::BufferUsageFlags,
+        memory: MemoryUse,
+    ) -> Result<Self> {
+        assert_eq!(slot.device, device.shared.id, "slot of another device");
+        Self::make(
+            device,
+            slot.count,
+            Some(slot.index),
+            len,
+            usage,
+            memory,
+            false,
+        )
     }
 
     fn make(
@@ -136,6 +167,7 @@ impl<T: Pod> Mapped<T> {
         len: usize,
         usage: vk::BufferUsageFlags,
         memory: MemoryUse,
+        zeroed: bool,
     ) -> Result<Self> {
         assert!(len > 0 && size_of::<T>() > 0, "empty mapped buffer");
         assert!(memory.is_mapped(), "{memory:?} memory isn't mapped");
@@ -174,13 +206,16 @@ impl<T: Pod> Mapped<T> {
             s.retire_id(id);
             return Err(Error::NoMemoryType);
         };
-        #[expect(clippy::cast_possible_truncation, reason = "checked to fit above")]
-        // SAFETY: the range is `size` bytes of the block's mapping, fresh,
-        // which nothing else reaches.
-        unsafe {
-            ptr.as_ptr().write_bytes(0, size as usize);
+        if zeroed {
+            #[expect(clippy::cast_possible_truncation, reason = "checked to fit above")]
+            // SAFETY: the range is `size` bytes of the block's mapping,
+            // fresh, which nothing else reaches.
+            unsafe {
+                ptr.as_ptr().write_bytes(0, size as usize);
+            }
         }
-        if let Some(map) = &sync
+        if zeroed
+            && let Some(map) = &sync
             && let Err(e) = s.flush(map, size)
         {
             s.retire_id(id);

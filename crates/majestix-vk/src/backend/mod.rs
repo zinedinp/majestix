@@ -497,6 +497,10 @@ impl b::Device<Vulkan> for Device {
     fn collect(&self) {
         Self::collect(self);
     }
+
+    fn memory_budget(&self) -> Option<b::Budget> {
+        Self::memory_budget(self)
+    }
 }
 
 impl b::Submission<Vulkan> for Submission {
@@ -704,14 +708,12 @@ impl<'a> b::Recording<'a, Vulkan> for Recording<'a> {
     }
 
     fn copy_buffer(&mut self, src: Buffer, dst: Buffer, regions: &[BufferCopy]) {
-        let regions: Vec<vk::BufferCopy> = regions
-            .iter()
-            .map(|r| vk::BufferCopy {
+        let regions: Small<vk::BufferCopy, 8> =
+            Small::collect(regions.iter().map(|r| vk::BufferCopy {
                 src_offset: r.src_offset,
                 dst_offset: r.dst_offset,
                 size: r.size,
-            })
-            .collect();
+            }));
         Self::copy_buffer(self, src, dst, &regions);
     }
 
@@ -742,10 +744,11 @@ impl<'a> b::Recording<'a, Vulkan> for Recording<'a> {
         if regions.is_empty() {
             return;
         }
-        let copies: Vec<_> = regions
-            .iter()
-            .map(|&(offset, region)| image_copy(dst, region, offset))
-            .collect();
+        let copies: Small<_, 8> = Small::collect(
+            regions
+                .iter()
+                .map(|&(offset, region)| image_copy(dst, region, offset)),
+        );
         self.copy_buffer_to_image(
             src,
             dst.image,
@@ -1131,6 +1134,21 @@ impl b::Presenter<Vulkan> for Presenter {
 
     fn invalidate(&mut self) {
         Self::invalidate(self);
+    }
+
+    /// Always taken: in place where the swapchain can switch, else with
+    /// the next acquire's new swapchain; a mode the surface lacks falls
+    /// back along [`Pacing::order`](numerobis::vulkan::swapchain::Pacing::order).
+    fn set_pacing(&mut self, pacing: b::Pacing) -> Result<bool> {
+        use numerobis::vulkan::swapchain::Pacing as P;
+        let pacing = match pacing {
+            b::Pacing::LowLatency => P::LowLatency,
+            b::Pacing::Uncapped => P::Uncapped,
+            // Vsync, and what a later core adds: the safe one.
+            _ => P::Vsync,
+        };
+        Self::set_pacing(self, pacing);
+        Ok(true)
     }
 }
 

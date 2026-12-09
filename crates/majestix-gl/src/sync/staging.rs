@@ -2,8 +2,9 @@
 //! what a frame needs and given back after a while of needing little, as
 //! `majestix-vk`'s staging does.
 //!
-//! Pushes go in with `glBufferSubData`: the slot's previous frame has
-//! finished, so the driver doesn't wait.
+//! Pushes map their range unsynchronized: the slot's previous frame has
+//! finished, so nothing reads it, and the driver neither waits nor
+//! copies (as it may for a `glBufferSubData` into a buffer it sees busy).
 
 use majestix_core::desc::{BufferDesc, BufferUsage, Memory, Priority};
 
@@ -105,7 +106,10 @@ impl Staging {
         if end > Self::len(Some(&buffer)) {
             return None;
         }
-        self.device.write_buffer(buffer, at as u64, bytes);
+        // SAFETY: the slot's buffer, which only its frames use, and the
+        // slot's last frame finished (`Frames::begin` waited); this frame's
+        // pushes so far lie before `at`. Upload memory maps for writes.
+        unsafe { self.device.write_unsynchronized(buffer, at as u64, bytes) };
         self.at = end;
         Some((buffer, at as u64))
     }

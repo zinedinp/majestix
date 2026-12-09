@@ -40,6 +40,19 @@ const fn align_up(n: usize, align: usize) -> usize {
     (n + align - 1) & !(align - 1)
 }
 
+/// What a buffer grows to: half as large again, or what is needed if
+/// more; past 64 KiB in steps of it (a power of two would waste up to
+/// half of a large one), below in powers of two.
+fn grown(capacity: usize, needed: usize) -> usize {
+    const STEP: usize = 64 << 10;
+    let more = capacity.saturating_add(capacity / 2).max(needed);
+    if more <= STEP {
+        more.next_power_of_two()
+    } else {
+        more.checked_next_multiple_of(STEP).unwrap_or(more)
+    }
+}
+
 impl Staging {
     /// No buffers yet; each is at least `min` bytes, and one up to `keep`
     /// bytes is never trimmed.
@@ -116,10 +129,13 @@ impl Staging {
         } else {
             self.slack[i] = 0;
         }
-        if bytes > 0 && bytes > self.slots[i].as_ref().map_or(0, Mapped::len) {
-            let len = bytes.next_power_of_two().max(self.min);
-            // The old one, if any, is retired as it drops.
-            self.slots[i] = Some(Mapped::for_slot(
+        // Read again: a trim just now left none.
+        let capacity = self.slots[i].as_ref().map_or(0, Mapped::len);
+        if bytes > 0 && bytes > capacity {
+            let len = grown(capacity, bytes).max(self.min);
+            // The old one, if any, is retired as it drops. Not zeroed:
+            // pushes write what copies and draws read.
+            self.slots[i] = Some(Mapped::for_slot_unzeroed(
                 &self.device,
                 slot,
                 len,
@@ -164,5 +180,22 @@ impl Staging {
     #[must_use]
     pub fn bytes(&self) -> u64 {
         self.slots.iter().flatten().map(Mapped::bytes).sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::grown;
+
+    #[test]
+    fn growth_is_half_again_in_64_kib_steps_or_powers_of_two() {
+        const K: usize = 1 << 10;
+        assert_eq!(grown(0, 1), 1);
+        assert_eq!(grown(0, 3 * K), 4 * K);
+        assert_eq!(grown(32 * K, 40 * K), 64 * K);
+        assert_eq!(grown(0, 100 * K), 128 * K);
+        assert_eq!(grown(1024 * K, 1025 * K), 1536 * K);
+        assert_eq!(grown(1024 * K, 4000 * K), 4032 * K);
+        assert_eq!(grown(usize::MAX - 1, usize::MAX), usize::MAX);
     }
 }

@@ -1,6 +1,6 @@
-//! Uploads recorded into a frame or submission: the bytes go into a
-//! staging buffer of their own, copied from by the command buffer and
-//! retired at once, so they live exactly as long as the GPU needs them.
+//! Uploads recorded into a frame or submission: the bytes go into the
+//! device's staging ring (a buffer of their own past 16 MiB), which takes
+//! a range back once the frame or submission that copied from it is done.
 //!
 //! [`Recording::write_image`] changes part of an image and keeps the rest
 //! (the image goes from the layout it is in, not from `UNDEFINED`): a glyph
@@ -13,6 +13,7 @@ use super::Recording;
 use crate::base::handle::{Buffer, Image};
 use crate::error::{Error, Result};
 use crate::sync::barrier::{Barriers, ImageBarrier, Scope};
+use majestix_core::small::Small;
 
 /// Every access of everything recorded or submitted before.
 const ANYTHING: Scope = Scope::new(
@@ -36,14 +37,10 @@ impl Recording<'_> {
     ///
     /// # Errors
     ///
-    /// Out of memory for the staging buffer, [`Error::DeviceLost`],
+    /// Out of memory for the staging range, [`Error::DeviceLost`],
     /// [`Error::Stale`] for a retired image, [`Error::Invalid`] when the
-    /// image lacks `TRANSFER_DST`.
-    ///
-    /// # Panics
-    ///
-    /// As [`copy_buffer_to_image`](Self::copy_buffer_to_image) when a
-    /// region runs past the image or `bytes`.
+    /// image lacks `TRANSFER_DST` or a region runs past the image or
+    /// `bytes`.
     pub fn write_image(
         &mut self,
         image: Image,
@@ -54,13 +51,20 @@ impl Recording<'_> {
     ) -> Result<()> {
         let s = self.shared;
         s.try_check(&image)?;
-        if !image.usage.contains(vk::ImageUsageFlags::TRANSFER_DST) {
-            return Err(Error::Invalid("write into an image without TRANSFER_DST"));
+        // Each region against its own bytes: the staging ring holds others'
+        // next to them.
+        crate::device::check_image_upload(image, bytes, regions)?;
+        let staged = s.stage(bytes, crate::device::image_align(image, regions))?;
+        let moved: Small<vk::BufferImageCopy, 4> =
+            Small::collect(regions.iter().map(|r| vk::BufferImageCopy {
+                buffer_offset: staged.offset + r.buffer_offset,
+                ..*r
+            }));
+        self.copy_into_image(staged.buffer, image, &moved, from, to);
+        if staged.own {
+            // Destroyed once this recording's frame or submission is done.
+            s.retire_id(staged.buffer.id);
         }
-        let staging = s.staging_buffer(bytes)?;
-        self.copy_into_image(staging, image, regions, from, to);
-        // Destroyed once this recording's frame or submission is done.
-        s.retire_id(staging.id);
         Ok(())
     }
 
@@ -87,14 +91,16 @@ impl Recording<'_> {
         if !dst.contains(offset, bytes.len() as u64) {
             return Err(Error::Invalid("write past the end of the buffer"));
         }
-        let staging = s.staging_buffer(bytes)?;
+        let staged = s.stage(bytes, 4)?;
         let region = vk::BufferCopy {
-            src_offset: 0,
+            src_offset: staged.offset,
             dst_offset: offset,
             size: bytes.len() as u64,
         };
-        self.copy_buffer(staging, dst, &[region]);
-        s.retire_id(staging.id);
+        self.copy_buffer(staged.buffer, dst, &[region]);
+        if staged.own {
+            s.retire_id(staged.buffer.id);
+        }
         Ok(())
     }
 

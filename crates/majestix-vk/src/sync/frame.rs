@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use ash::vk;
 
+use crate::base::Small;
 use crate::base::handle::Semaphore;
 use crate::command::{Recorded, Recording};
 use crate::device::{Batch, Device, Queue, Shared, Submission, Wait};
@@ -377,16 +378,13 @@ impl Frame<'_> {
             frames.family,
             "queue of another family than the frames'"
         );
-        let cmds: Vec<vk::CommandBuffer> = commands
-            .into_iter()
-            .map(|r| {
-                assert!(
-                    r.device == s.id && r.epoch == self.epoch,
-                    "command buffer of another frame"
-                );
-                r.raw
-            })
-            .collect();
+        let cmds: Small<vk::CommandBuffer, 8> = Small::collect(commands.into_iter().map(|r| {
+            assert!(
+                r.device == s.id && r.epoch == self.epoch,
+                "command buffer of another frame"
+            );
+            r.raw
+        }));
         for (semaphore, _) in waits {
             s.try_check(semaphore)?;
         }
@@ -396,7 +394,7 @@ impl Frame<'_> {
         let after = std::mem::take(&mut *self.after.borrow_mut());
         let batch = Batch::new(&after, waits, None, signals);
         let mut values = batch.values();
-        let mut submit = batch.info().command_buffers(&cmds);
+        let mut submit = batch.info().command_buffers(&cmds[..]);
         if batch.timelines {
             submit = submit.push_next(&mut values);
         }

@@ -594,7 +594,23 @@ fn memory_cap_refuses_and_the_device_goes_on() {
     };
     let d = gpu.device();
     let q = gpu.queue();
-    let size = 256 << 20;
+    // Past 1 % of the largest device-local heap, whatever its size
+    // (lavapipe's is the host's memory).
+    let largest = d
+        .memory()
+        .heaps
+        .iter()
+        .filter(|h| h.device_local)
+        .map(|h| h.size)
+        .max()
+        .unwrap_or(0);
+    let size = (largest / 64).max(256 << 20);
+    if d.max_allocation_size().is_some_and(|max| size > max)
+        || d.max_buffer_size().is_some_and(|max| size > max)
+    {
+        eprintln!("{size} bytes past the device's largest allocation: skipped");
+        return;
+    }
     let vram = BufferDesc::new(size, BOTH_WAYS, MemoryUse::Device);
     d.set_memory_policy(MemoryPolicy::compute(1));
     match d.create_buffer(&vram) {
@@ -604,7 +620,7 @@ fn memory_cap_refuses_and_the_device_goes_on() {
             // to cap) takes it.
             assert!(
                 d.memory().heaps.iter().all(|h| !h.device_local),
-                "1 % of the VRAM held 256 MiB"
+                "1 % of the VRAM held {size} bytes"
             );
             d.retire(b);
         }
@@ -844,7 +860,10 @@ fn write_image_keeps_the_rest() {
                 vk::Format::R8G8B8A8_UNORM,
                 w,
                 h,
-                vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST,
+                // Sampled too: the view at the end needs a usage that views.
+                vk::ImageUsageFlags::TRANSFER_SRC
+                    | vk::ImageUsageFlags::TRANSFER_DST
+                    | vk::ImageUsageFlags::SAMPLED,
             ))
             .unwrap();
         let whole = vec![0x11u8; (w * h * 4) as usize];
@@ -933,6 +952,226 @@ fn write_image_keeps_the_rest() {
         d.retire(image);
         assert!(!d.is_live(&view), "the view went with its image");
         d.retire(back);
+    });
+}
+
+/// The whole of a 2D colour image of `w` × `h`, from `offset`.
+fn whole_image(offset: u64, w: u32, h: u32) -> vk::BufferImageCopy {
+    vk::BufferImageCopy {
+        buffer_offset: offset,
+        buffer_row_length: 0,
+        buffer_image_height: 0,
+        image_subresource: vk::ImageSubresourceLayers {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+        image_offset: vk::Offset3D::default(),
+        image_extent: vk::Extent3D {
+            width: w,
+            height: h,
+            depth: 1,
+        },
+    }
+}
+
+/// Many images and buffers in one batch: one submission, every byte where
+/// it belongs, the images' bytes aligned after odd-sized buffer bytes.
+#[test]
+fn uploads_go_in_one_submission() {
+    both(|gpu| {
+        let d = gpu.device();
+        let q = gpu.queue();
+        let (w, h) = (4u32, 4u32);
+        let texels = (w * h) as usize;
+        let count = 40usize;
+        let image_desc = ImageDesc::d2(
+            vk::Format::R8G8B8A8_UNORM,
+            w,
+            h,
+            vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST,
+        );
+        let images: Vec<_> = (0..count)
+            .map(|_| d.create_image(&image_desc).unwrap())
+            .collect();
+        let buffers: Vec<_> = (0..count)
+            .map(|_| {
+                d.create_buffer(&BufferDesc::new(64, BOTH_WAYS, MemoryUse::Device))
+                    .unwrap()
+            })
+            .collect();
+        // Image `i` is filled with `i + 1`, buffer `i` with `200 - i`, and
+        // buffer bytes come in odd lengths (`i % 7 + 1`).
+        let pixels: Vec<Vec<u8>> = (0..count)
+            .map(|i| vec![u8::try_from(i + 1).unwrap(); texels * 4])
+            .collect();
+        let bytes: Vec<Vec<u8>> = (0..count)
+            .map(|i| vec![u8::try_from(200 - i).unwrap(); i % 7 + 1])
+            .collect();
+        let all = [whole_image(0, w, h)];
+        let kept = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
+        let in_flight = d.submissions_in_flight();
+        let mut uploads = d.uploads();
+        assert!(uploads.is_empty());
+        for i in 0..count {
+            uploads.buffer(buffers[i], 0, &bytes[i]).unwrap();
+            uploads.image(images[i], &pixels[i], &all, kept).unwrap();
+        }
+        assert!(uploads.len() >= (count * texels * 4) as u64);
+        let sub = uploads.submit(q).unwrap();
+        assert_eq!(d.submissions_in_flight(), in_flight + 1, "one submission");
+
+        let image_bytes = (texels * 4) as u64;
+        let back = readback(d, count as u64 * (image_bytes + 64));
+        let read = d
+            // On the same queue: the uploads' last barrier orders them.
+            .submit(q, |rec| {
+                for (i, &image) in images.iter().enumerate() {
+                    rec.copy_image_to_buffer(
+                        image,
+                        kept,
+                        back,
+                        &[whole_image(i as u64 * image_bytes, w, h)],
+                    );
+                }
+                for (i, &buffer) in buffers.iter().enumerate() {
+                    let at = count as u64 * image_bytes + i as u64 * 64;
+                    rec.copy_buffer(buffer, back, &[region(0, at, 64)]);
+                }
+                to_host(rec);
+                Ok(())
+            })
+            .unwrap();
+        read.wait(TIMEOUT).unwrap();
+        let mut got = vec![0u8; usize::try_from(count as u64 * (image_bytes + 64)).unwrap()];
+        d.read(&read, back, 0, &mut got).unwrap();
+        let (got_images, got_buffers) = got.split_at(count * texels * 4);
+        for (i, image) in got_images.chunks(texels * 4).enumerate() {
+            assert_eq!(image, &pixels[i][..], "image {i}");
+        }
+        for (i, buffer) in got_buffers.chunks(64).enumerate() {
+            assert_eq!(&buffer[..bytes[i].len()], &bytes[i][..], "buffer {i}");
+        }
+        drop((sub, read));
+        for (image, buffer) in images.into_iter().zip(buffers) {
+            d.retire(image);
+            d.retire(buffer);
+        }
+        d.retire(back);
+        d.wait_idle().unwrap();
+    });
+}
+
+/// Uploads inside recordings take their bytes from the device's staging
+/// ring: no buffer of their own each, the ring's chunks reused once their
+/// submissions finished; a large one gets its own, freed after.
+#[test]
+fn write_image_reuses_the_staging_ring() {
+    both(|gpu| {
+        let d = gpu.device();
+        let q = gpu.queue();
+        let (w, h) = (128u32, 128u32);
+        let image = d
+            .create_image(&ImageDesc::d2(
+                vk::Format::R8G8B8A8_UNORM,
+                w,
+                h,
+                vk::ImageUsageFlags::TRANSFER_DST,
+            ))
+            .unwrap();
+        let target = d
+            .create_buffer(&BufferDesc::new(32 << 20, BOTH_WAYS, MemoryUse::Device))
+            .unwrap();
+        let kept = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+        let pixels = vec![0x5Au8; (w * h * 4) as usize];
+        d.upload_image(q, image, &pixels, &[whole_image(0, w, h)], kept)
+            .unwrap();
+        d.wait_idle().unwrap();
+        d.trim_memory();
+        let blocks = d.allocations().live();
+        let chunks = d.staging_chunks();
+        for _ in 0..200 {
+            d.run_now(q, |rec| {
+                rec.write_image(image, &pixels, &[whole_image(0, w, h)], kept, kept)?;
+                rec.write_buffer(target, 0, &pixels)
+            })
+            .unwrap()
+            .unwrap();
+        }
+        // 25 MiB in all, through a ring of two chunks: the one a submission
+        // fills and the one it spills into, as the first is still its own.
+        assert!(
+            (1..=chunks + 2).contains(&d.staging_chunks()),
+            "{} chunks for 200 small uploads",
+            d.staging_chunks()
+        );
+        assert!(
+            d.allocations().live() <= blocks + 1,
+            "an allocation per upload"
+        );
+        // Past the ring's largest: a buffer of its own, gone after.
+        let large = vec![7u8; 20 << 20];
+        let with_large = d.staging_chunks();
+        d.run_now(q, |rec| rec.write_buffer(target, 0, &large))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            d.staging_chunks(),
+            with_large,
+            "a large upload went in the ring"
+        );
+        d.wait_idle().unwrap();
+        d.trim_memory();
+        assert!(d.allocations().live() <= blocks, "the large staging stayed");
+        assert_eq!(d.staging_chunks(), 0, "a trim keeps no finished chunk");
+        d.retire(image);
+        d.retire(target);
+        d.wait_idle().unwrap();
+    });
+}
+
+/// A region past its bytes, or a buffer range past the buffer, is
+/// refused before anything is staged.
+#[test]
+fn uploads_past_their_bytes_are_invalid() {
+    both(|gpu| {
+        let d = gpu.device();
+        let q = gpu.queue();
+        let invalid = |r: majestix_vk::Result<()>| matches!(r, Err(Error::Invalid(_)));
+        let image = d
+            .create_image(&ImageDesc::d2(
+                vk::Format::R8G8B8A8_UNORM,
+                4,
+                4,
+                vk::ImageUsageFlags::TRANSFER_DST,
+            ))
+            .unwrap();
+        let buffer = d
+            .create_buffer(&BufferDesc::new(1024, BOTH_WAYS, MemoryUse::Device))
+            .unwrap();
+        let short = [0u8; 63];
+        let all = [whole_image(0, 4, 4)];
+        let shifted = [whole_image(4, 4, 4)];
+        let kept = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+        let mut uploads = d.uploads();
+        assert!(invalid(
+            uploads.image(image, &short, &all, kept).map(|_| ())
+        ));
+        assert!(invalid(
+            uploads.image(image, &[0u8; 64], &shifted, kept).map(|_| ())
+        ));
+        assert!(invalid(uploads.buffer(buffer, 1020, &[0u8; 8]).map(|_| ())));
+        assert!(uploads.is_empty(), "a refused upload was kept");
+        drop(uploads);
+        assert!(invalid(d.upload_image(q, image, &short, &all, kept)));
+        let recorded = d
+            .run_now(q, |rec| rec.write_image(image, &short, &all, kept, kept))
+            .unwrap();
+        assert!(invalid(recorded));
+        d.retire(image);
+        d.retire(buffer);
+        d.wait_idle().unwrap();
     });
 }
 
@@ -1442,23 +1681,42 @@ fn waits_time_out_and_the_job_still_finishes() {
         let d = gpu.device();
         let q = gpu.queue();
         let (spin, spin_out) = Spin::new(d);
-        let job = d
-            .submit(q, |rec| {
-                spin.record(rec, 30_000_000);
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(job.wait(Duration::ZERO), Err(Error::Timeout));
-        job.wait(TIMEOUT).unwrap();
-        assert!(job.is_done().unwrap());
+        // A fixed count may finish before the host looks (a fast GPU), and
+        // timing one is fooled by other tests on the GPU: the spin grows
+        // until a wait of zero sees it running. Waits that said done for
+        // unfinished work would reach the cap.
+        let mut long = 1_000_000u32;
+        loop {
+            let job = d
+                .submit(q, |rec| {
+                    spin.record(rec, long);
+                    Ok(())
+                })
+                .unwrap();
+            let first = job.wait(Duration::ZERO);
+            job.wait(TIMEOUT).unwrap();
+            assert!(job.is_done().unwrap());
+            if first == Err(Error::Timeout) {
+                break;
+            }
+            assert_eq!(first, Ok(()));
+            assert!(long < u32::MAX / 8, "never caught the spin running");
+            long *= 8;
+        }
 
         assert_eq!(d.wait_timeout(), None, "for ever by default");
         d.set_wait_timeout(Some(Duration::ZERO));
         assert_eq!(d.wait_timeout(), Some(Duration::ZERO));
-        assert_eq!(
-            d.run_now(q, |rec| spin.record(rec, 30_000_000)),
-            Err(Error::Timeout)
-        );
+        loop {
+            match d.run_now(q, |rec| spin.record(rec, long)) {
+                Err(Error::Timeout) => break,
+                Ok(()) => {
+                    assert!(long < u32::MAX / 8, "never caught the spin running");
+                    long *= 8;
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
         d.set_wait_timeout(Some(TIMEOUT));
         d.run_now(q, |rec| spin.record(rec, 1000)).unwrap();
         d.set_wait_timeout(None);

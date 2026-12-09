@@ -2,16 +2,20 @@
 //! core context, every case on each. Without a GL driver the run says so
 //! and passes.
 
+use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::rc::Rc;
+use std::sync::atomic::Ordering;
 
 use majestix_gl::desc::{
-    Access, BindingKind, BufferCopy, BufferDesc, BufferUsage, Cull, Format, FrontFace, IndexType,
-    LayoutEntry, Load, Memory, PassDesc, Priority, Rate, Region, SamplerDesc, Store, TextureDesc,
-    TextureUsage, Transition, VertexAttribute, VertexBinding,
+    Access, BindingKind, BufferCopy, BufferDesc, BufferUsage, Cull, Extent, Format, FrontFace,
+    IndexType, LayoutEntry, Load, Memory, PassDesc, Priority, Rate, Region, SamplerDesc, Store,
+    TextureDesc, TextureUsage, Transition, VertexAttribute, VertexBinding,
 };
 use majestix_gl::numerobis::gl::Capability;
 use majestix_gl::{
-    Compute, Device, Frames, Graphics, Mapped, Resource, Shader, Target, Texture, View,
+    Arena, Compute, Device, Error, Frames, Graphics, Mapped, Pacing, Presenter, Resource, Shader,
+    Staging, Target, Texture, View,
 };
 
 const SIZE: u32 = 8;
@@ -69,7 +73,7 @@ mod common;
 
 type Case = (&'static str, fn(&Device));
 
-const CASES: [Case; 9] = [
+const CASES: [Case; 12] = [
     ("rows lie as in Vulkan", rows_lie_as_in_vulkan),
     ("winding follows Vulkan", winding_follows_vulkan),
     ("sets bind by name", sets_bind_by_name),
@@ -79,6 +83,15 @@ const CASES: [Case; 9] = [
     ("compute writes storage", compute_writes_storage),
     ("indirect draws", indirect_draws),
     ("stale handles panic", stale_handles_panic),
+    (
+        "staging and arenas write unsynchronized",
+        staging_and_arenas_over_frames,
+    ),
+    (
+        "the presenter fences after the swap",
+        presenter_fences_after_the_swap,
+    ),
+    ("memory budget", memory_budget),
 ];
 
 fn main() {
@@ -87,7 +100,9 @@ fn main() {
         println!("\n== {name} ==");
         for (case, run) in CASES {
             ran += 1;
-            let ok = catch_unwind(AssertUnwindSafe(|| run(device))).is_ok();
+            let errors = common::GL_ERRORS.load(Ordering::SeqCst);
+            let ran_through = catch_unwind(AssertUnwindSafe(|| run(device))).is_ok();
+            let ok = ran_through && common::GL_ERRORS.load(Ordering::SeqCst) == errors;
             println!("  {} {case}", if ok { "ok  " } else { "FAIL" });
             if !ok {
                 failed += 1;
@@ -607,4 +622,134 @@ fn stale_handles_panic(device: &Device) {
 
 fn bytes_of<T: majestix_gl::numerobis::elem::Pod>(data: &[T]) -> Vec<u8> {
     majestix_gl::numerobis::elem::as_bytes(data).to_vec()
+}
+
+/// Staging pushes and arena ranges, mapped unsynchronized, over more
+/// frames than the ring has slots: each frame's bytes land, and ranges
+/// freed come back once their frame is done.
+fn staging_and_arenas_over_frames(device: &Device) {
+    for memory in [Memory::Upload, Memory::Device] {
+        let mut frames = Frames::new(device, 2);
+        let mut staging = Staging::new(device, &frames, 1 << 20, 256);
+        let mut arena: Arena<u32> =
+            Arena::new(device, 16, BufferUsage::COPY_SRC, memory, Priority::Normal)
+                .expect("an arena");
+        let rounds = 8u32;
+        let out = device
+            .create_buffer(&BufferDesc {
+                size: u64::from(rounds) * 32,
+                usage: BufferUsage::COPY_DST,
+                memory: Memory::Readback,
+                priority: Priority::Normal,
+            })
+            .expect("a buffer");
+        for n in 0..rounds {
+            let frame = frames.begin().expect("a frame");
+            staging.prepare(&frame, 64).expect("room");
+            let pushed: Vec<u8> = (0..4).flat_map(|k| (n * 10 + k).to_ne_bytes()).collect();
+            let (buffer, at) = staging.push(&frame, &pushed, 4).expect("pushed");
+            // 16 elements: the ranges of the frames in flight plus this
+            // one fit only if freed ones come back.
+            let range = arena
+                .alloc(&[n + 100, n + 101, n + 102, n + 103])
+                .expect("a range");
+            let mut rec = frame.record();
+            let dst = u64::from(n) * 32;
+            rec.copy_buffer(
+                buffer,
+                out,
+                &[BufferCopy {
+                    src_offset: at,
+                    dst_offset: dst,
+                    size: 16,
+                }],
+            );
+            rec.copy_buffer(
+                arena.buffer(),
+                out,
+                &[BufferCopy {
+                    src_offset: u64::from(range.offset) * 4,
+                    dst_offset: dst + 16,
+                    size: 16,
+                }],
+            );
+            let done = rec.finish().expect("recorded");
+            arena.free(range);
+            frame.submit(done).expect("submitted");
+        }
+        frames.wait_idle().expect("idle");
+        let mut back = vec![0u8; rounds as usize * 32];
+        device.read_buffer(out, 0, &mut back);
+        let words: Vec<u32> = back
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_ne_bytes(*c))
+            .collect();
+        let want: Vec<u32> = (0..rounds)
+            .flat_map(|n| {
+                [
+                    n * 10,
+                    n * 10 + 1,
+                    n * 10 + 2,
+                    n * 10 + 3,
+                    n + 100,
+                    n + 101,
+                    n + 102,
+                    n + 103,
+                ]
+            })
+            .collect();
+        assert_eq!(words, want, "{memory:?}");
+        device.retire(out);
+    }
+}
+
+/// A hundred presents: each blits and swaps, the frame fenced after the
+/// swap (even a failed one); pacing reaches the host only through its
+/// setter.
+fn presenter_fences_after_the_swap(device: &Device) {
+    let swaps = Rc::new(Cell::new(0u32));
+    let counted = swaps.clone();
+    let mut presenter = Presenter::new(device, Format::Rgba8Unorm, move || {
+        counted.set(counted.get() + 1);
+        if counted.get() == 50 {
+            return Err(Error::Present("a lost surface, once".into()));
+        }
+        Ok(())
+    });
+    assert!(!presenter.set_pacing(Pacing::Uncapped).expect("no setter"));
+    let mut frames = Frames::new(device, 2);
+    let window = Extent::new(SIZE, SIZE);
+    for n in 1..=100u32 {
+        let frame = frames.begin().expect("a frame");
+        let acquired = presenter
+            .acquire(&frame, window)
+            .expect("acquired")
+            .expect("not minimized");
+        let rec = frame.record();
+        let done = rec.finish().expect("recorded");
+        let shown = presenter.present(frame, done, acquired);
+        assert_eq!(shown.is_err(), n == 50, "present {n}: {shown:?}");
+    }
+    frames.wait_idle().expect("idle");
+    assert_eq!(swaps.get(), 100);
+    let asked = Rc::new(Cell::new(None));
+    let seen = asked.clone();
+    let mut presenter = presenter.with_interval(move |pacing| {
+        seen.set(Some(pacing));
+        Ok(true)
+    });
+    assert!(presenter.set_pacing(Pacing::LowLatency).expect("set"));
+    assert_eq!(asked.get(), Some(Pacing::LowLatency));
+}
+
+/// What is left of the GPU's memory, where the driver says.
+fn memory_budget(device: &Device) {
+    let budget = device.memory_budget();
+    println!("        ({budget:?})");
+    if device.plan().offer.has_extension("GL_NVX_gpu_memory_info") {
+        let budget = budget.expect("NVX memory info");
+        assert!(budget.available > 0);
+    }
 }

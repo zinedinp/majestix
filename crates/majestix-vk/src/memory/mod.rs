@@ -38,12 +38,14 @@ pub mod arena;
 mod coherence;
 pub mod mapped;
 pub mod policy;
+mod scratch;
 pub mod staging;
 
 pub(crate) use alloc::{Allocation, Allocator, Mapping, Owner, Request};
 pub use arena::{Arena, Range};
 pub use mapped::Mapped;
 pub use policy::{MemoryPolicy, OverBudget};
+pub(crate) use scratch::Scratch;
 pub use staging::Staging;
 
 /// The largest block by default ([`MemoryPolicy`]'s `block_cap`): what
