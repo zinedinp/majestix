@@ -2,7 +2,7 @@
 //! backend can lower (Vulkan, GL and GLES, D3D11, D3D12). Values are named
 //! as Vulkan names them, so `majestix-vk` converts one to one.
 //!
-//! - [`format`]: texel and attribute formats.
+//! - [`format`](mod@format): texel and attribute formats.
 //! - [`state`]: assembly, culling, depth, blending, vertex input, samplers.
 //! - [`resource`]: buffer and texture usage, memory, copies, viewports.
 //! - [`binding`]: set layouts, and their flat slots for GL and D3D11.

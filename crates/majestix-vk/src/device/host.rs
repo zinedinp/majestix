@@ -40,6 +40,7 @@ impl Device {
         if after.device_id() != s.id {
             return Err(Error::Invalid("read after a submission of another device"));
         }
+        s.alive()?;
         if !after.seen_done() && !after.is_done()? {
             return Err(Error::NotReady);
         }

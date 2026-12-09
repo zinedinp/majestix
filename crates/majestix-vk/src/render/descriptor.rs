@@ -135,22 +135,26 @@ struct Checked {
     dynamic: Option<(u64, u64)>,
 }
 
-/// Checks one write against its binding's type and the device's limits.
-fn check(s: &Shared, ty: vk::DescriptorType, d: &Descriptor) -> Checked {
-    let live =
-        |h: &dyn Fn() -> bool, what: &str| assert!(h(), "{what} retired, or of another device");
+/// Checks one write against its binding's type and the device's limits:
+/// [`Error::Stale`] for a handle retired (or of another device), a panic
+/// for what only a wrong program writes.
+fn check(s: &Shared, ty: vk::DescriptorType, d: &Descriptor) -> Result<Checked> {
+    let live = |h: &dyn Fn() -> bool, what: &'static str| {
+        if h() { Ok(()) } else { Err(Error::Stale(what)) }
+    };
     let mut parents = Vec::new();
-    let mut view_of = |view: &ImageView, needs: vk::ImageUsageFlags| {
+    let mut view_of = |view: &ImageView, needs: vk::ImageUsageFlags| -> Result<()> {
         live(
             &|| s.registry.is_live(view.id()) && s.registry.is_live(view.image),
             "image view (or its image)",
-        );
+        )?;
         assert!(
             view.usage.contains(needs),
             "a {ty:?} of an image without {needs:?}"
         );
         parents.push(view.id());
         parents.push(view.image);
+        Ok(())
     };
     let mut dynamic = None;
     match (*d, ty) {
@@ -162,7 +166,7 @@ fn check(s: &Shared, ty: vk::DescriptorType, d: &Descriptor) -> Checked {
             },
             ty,
         ) if is_buffer(ty) => {
-            live(&|| s.registry.is_live(buffer.id()), "buffer");
+            live(&|| s.registry.is_live(buffer.id()), "buffer")?;
             let (needs, align, max) = if is_uniform(ty) {
                 (
                     vk::BufferUsageFlags::UNIFORM_BUFFER,
@@ -199,34 +203,34 @@ fn check(s: &Shared, ty: vk::DescriptorType, d: &Descriptor) -> Checked {
             parents.push(buffer.id());
         }
         (Descriptor::Image { view, .. }, vk::DescriptorType::SAMPLED_IMAGE) => {
-            view_of(&view, vk::ImageUsageFlags::SAMPLED);
+            view_of(&view, vk::ImageUsageFlags::SAMPLED)?;
         }
         (Descriptor::Image { view, .. }, vk::DescriptorType::STORAGE_IMAGE) => {
-            view_of(&view, vk::ImageUsageFlags::STORAGE);
+            view_of(&view, vk::ImageUsageFlags::STORAGE)?;
         }
         (Descriptor::Image { view, .. }, vk::DescriptorType::INPUT_ATTACHMENT) => {
-            view_of(&view, vk::ImageUsageFlags::INPUT_ATTACHMENT);
+            view_of(&view, vk::ImageUsageFlags::INPUT_ATTACHMENT)?;
         }
         (Descriptor::Sampled { view, sampler, .. }, vk::DescriptorType::COMBINED_IMAGE_SAMPLER) => {
-            view_of(&view, vk::ImageUsageFlags::SAMPLED);
-            live(&|| s.registry.is_live(sampler.id()), "sampler");
+            view_of(&view, vk::ImageUsageFlags::SAMPLED)?;
+            live(&|| s.registry.is_live(sampler.id()), "sampler")?;
             parents.push(sampler.id());
         }
         (Descriptor::Sampler(sampler), vk::DescriptorType::SAMPLER) => {
-            live(&|| s.registry.is_live(sampler.id()), "sampler");
+            live(&|| s.registry.is_live(sampler.id()), "sampler")?;
             parents.push(sampler.id());
         }
         (Descriptor::Texels(view), vk::DescriptorType::UNIFORM_TEXEL_BUFFER) => {
             live(
                 &|| s.registry.is_live(view.id()) && s.registry.is_live(view.buffer),
                 "texel view (or its buffer)",
-            );
+            )?;
             parents.push(view.id());
             parents.push(view.buffer);
         }
         (d, ty) => panic!("{d:?} written to a {ty:?} binding"),
     }
-    Checked { parents, dynamic }
+    Ok(Checked { parents, dynamic })
 }
 
 impl Device {
@@ -235,13 +239,13 @@ impl Device {
     ///
     /// # Errors
     ///
-    /// Out of memory.
+    /// Out of memory; [`Error::Stale`] when `layout` or a handle a write
+    /// names was retired (or is of another device); [`Error::DeviceLost`].
     ///
     /// # Panics
     ///
-    /// When `layout` wasn't made by the layer or is stale, a write names
-    /// a binding or element the layout lacks, twice, or a stale handle,
-    /// doesn't match its binding's type (or the handle's usage), runs past
+    /// When `layout` wasn't made by the layer, a write names a binding or
+    /// element the layout lacks, twice, doesn't match its binding's type (or the handle's usage), runs past
     /// a buffer or the device's limits, an element is left unwritten, or
     /// the set has more than four dynamic buffers.
     pub fn create_descriptor_set(
@@ -249,8 +253,9 @@ impl Device {
         layout: DescriptorSetLayout,
         writes: &[Write],
     ) -> Result<DescriptorSet> {
+        self.shared.alive()?;
         let s = &*self.shared;
-        s.check(&layout);
+        s.try_check(&layout)?;
         let bindings = lock(&s.layouts)
             .get(&layout.id())
             .cloned()
@@ -280,7 +285,7 @@ impl Device {
                 w.binding, w.element
             );
             *slot = true;
-            let checked = check(s, bindings[at].ty, &w.descriptor);
+            let checked = check(s, bindings[at].ty, &w.descriptor)?;
             parents.extend(checked.parents);
             if let Some((limit, align)) = checked.dynamic {
                 dynamic.push((w.binding, w.element, limit, align));
@@ -390,7 +395,7 @@ impl Device {
             .max_sets(SETS)
             .pool_sizes(&sizes);
         // SAFETY: a valid create info.
-        let raw = unsafe { s.raw.create_descriptor_pool(&info, None)? };
+        let raw = s.vk(unsafe { s.raw.create_descriptor_pool(&info, None) })?;
         pools.push(PoolState { raw, live: 0 });
         let pool = pools.last_mut().expect("pushed above");
         match try_pool(pool)? {

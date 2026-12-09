@@ -85,6 +85,24 @@
 //!    frames, presenter and pipelines;
 //! 3. upload what the GPU held again: the host keeps what it can't make
 //!    anew (texture data).
+//!
+//! # After a lost surface
+//!
+//! [`Presenter::acquire`] and [`Presenter::present`] return
+//! [`Error::Vulkan`] with `ERROR_SURFACE_LOST_KHR` (the window's native
+//! surface went, as when a window is recreated). The device and its frames
+//! are untouched: drop the [`Presenter`] and the [`Surface`], make a new
+//! surface for the window and a presenter on it
+//! ([`Presenter::on_surface`]) with the same frames.
+//!
+//! # Vertices of other crates
+//!
+//! The typed uploads take [`numerobis::elem::Pod`], an `unsafe` trait no
+//! crate but numerobis and the type's own may implement. For a vertex type
+//! of another crate (egui's `epaint::Vertex`, which is `bytemuck::Pod`),
+//! go through bytes: `bytemuck::cast_slice` to `&[u8]`, then a byte path,
+//! such as [`Staging::push`](memory::Staging::push),
+//! [`Mapped<u8>`](Mapped) or [`Recording::write_image`].
 
 //! # The tree, by what it is for
 //!

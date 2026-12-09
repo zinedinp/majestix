@@ -385,7 +385,7 @@ impl Device {
                 Wait::None => {}
                 Wait::Timeline(point) => timeline_waits.push((point, stage)),
                 Wait::Barrier => behind |= stage,
-                Wait::Cpu => earlier.wait(Duration::MAX)?,
+                Wait::Cpu => earlier.wait(s.wait_bound())?,
             }
         }
         let mut kit = s.take_kit(queue.family())?;

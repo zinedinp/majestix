@@ -18,7 +18,7 @@ use majestix_vk::sync::barrier::{MemoryBarrier, Scope};
 use majestix_vk::{
     Barriers, Binding, Buffer, BufferDesc, Descriptor, Device, DeviceDesc, Error, Frames,
     ImageDesc, Instance, InstanceDesc, Mapped, MemoryPolicy, MemoryUse, OverBudget, Pipeline,
-    PipelineLayout, Queue, QueueDesc, Recording, Shader, Spirv, SubmitSync, Write,
+    PipelineLayout, Queue, QueueDesc, Recording, Shader, Spirv, SubmitSync, ViewDesc, Write,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -610,13 +610,21 @@ fn memory_cap_refuses_and_the_device_goes_on() {
         }
         Err(e) => panic!("{e}"),
     }
-    // Spilling instead: host memory takes it.
+    // Spilling instead: host memory takes it, where there is a heap that
+    // isn't device-local (lavapipe's one heap is both: nowhere to spill).
     d.set_memory_policy(MemoryPolicy {
         over_budget: OverBudget::SpillToHost,
         ..MemoryPolicy::compute(1)
     });
-    let spilled = d.create_buffer(&vram).unwrap();
-    d.retire(spilled);
+    let spilled = d.create_buffer(&vram);
+    if d.memory().heaps.iter().any(|h| !h.device_local) {
+        d.retire(spilled.unwrap());
+    } else {
+        assert!(
+            matches!(spilled, Err(Error::OverBudget { .. })),
+            "{spilled:?}"
+        );
+    }
     // Back to the default: VRAM again, and the device works.
     d.set_memory_policy(MemoryPolicy::default());
     let fine = d.create_buffer(&vram).unwrap();
@@ -653,10 +661,47 @@ fn a_lost_device_fails_calls_and_a_new_one_works() {
         .unwrap();
     done.wait(TIMEOUT).unwrap();
     assert!(!d.is_lost());
+    let image = d
+        .create_image(&ImageDesc::d2(
+            vk::Format::R8G8B8A8_UNORM,
+            4,
+            4,
+            vk::ImageUsageFlags::SAMPLED,
+        ))
+        .unwrap();
+    let set_layout = d
+        .create_descriptor_set_layout(&[Binding {
+            binding: 0,
+            ty: vk::DescriptorType::STORAGE_BUFFER,
+            count: 1,
+            stages: vk::ShaderStageFlags::COMPUTE,
+        }])
+        .unwrap();
 
     d.mark_lost();
     assert!(d.is_lost());
     let lost = Err(Error::DeviceLost);
+    // Every maker fails, not only those that reach the GPU.
+    assert_eq!(d.create_image_view(&ViewDesc::d2(image)).map(|_| ()), lost);
+    assert_eq!(
+        d.create_sampler(&vk::SamplerCreateInfo::default())
+            .map(|_| ()),
+        lost
+    );
+    assert_eq!(d.create_semaphore().map(|_| ()), lost);
+    assert_eq!(
+        d.create_query_pool(vk::QueryType::TIMESTAMP, 2).map(|_| ()),
+        lost
+    );
+    assert_eq!(d.create_descriptor_set_layout(&[]).map(|_| ()), lost);
+    assert_eq!(
+        d.create_pipeline_layout(&[set_layout], &[]).map(|_| ()),
+        lost
+    );
+    assert_eq!(d.create_descriptor_set(set_layout, &[]).map(|_| ()), lost);
+    assert_eq!(d.create_pipeline_cache(&[]).map(|_| ()), lost);
+    let mut back = [0u32; 4];
+    assert_eq!(d.read(&done, buffer, 0, &mut back), lost);
     assert_eq!(d.submit(q, |_| Ok(())).map(|_| ()), lost);
     assert_eq!(d.run_now(q, |_| ()), lost);
     assert_eq!(
@@ -1386,5 +1431,138 @@ fn timestamps_measure_gpu_time() {
         ));
         d.retire(pool);
         d.retire(spin_out);
+    });
+}
+
+/// A wait shorter than the job fails with `Timeout` and the job goes on to
+/// finish; the device's wait timeout bounds `run_now` the same way.
+#[test]
+fn waits_time_out_and_the_job_still_finishes() {
+    both(|gpu| {
+        let d = gpu.device();
+        let q = gpu.queue();
+        let (spin, spin_out) = Spin::new(d);
+        let job = d
+            .submit(q, |rec| {
+                spin.record(rec, 30_000_000);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(job.wait(Duration::ZERO), Err(Error::Timeout));
+        job.wait(TIMEOUT).unwrap();
+        assert!(job.is_done().unwrap());
+
+        assert_eq!(d.wait_timeout(), None, "for ever by default");
+        d.set_wait_timeout(Some(Duration::ZERO));
+        assert_eq!(d.wait_timeout(), Some(Duration::ZERO));
+        assert_eq!(
+            d.run_now(q, |rec| spin.record(rec, 30_000_000)),
+            Err(Error::Timeout)
+        );
+        d.set_wait_timeout(Some(TIMEOUT));
+        d.run_now(q, |rec| spin.record(rec, 1000)).unwrap();
+        d.set_wait_timeout(None);
+        d.wait_idle().unwrap();
+        assert!(!d.is_lost());
+        d.retire(spin_out);
+    });
+}
+
+/// Where a call already returns a `Result`, a retired handle is
+/// `Error::Stale` and a size out of range `Error::Invalid`, not a panic;
+/// the device goes on after.
+#[test]
+fn stale_handles_and_bad_sizes_are_errors() {
+    both(|gpu| {
+        let d = gpu.device();
+        let q = gpu.queue();
+        let invalid = |r: majestix_vk::Result<()>| matches!(r, Err(Error::Invalid(_)));
+        assert!(invalid(
+            d.create_buffer(&BufferDesc::new(0, BOTH_WAYS, MemoryUse::Device))
+                .map(|_| ())
+        ));
+        if let Some(max) = d.max_buffer_size() {
+            assert!(invalid(
+                d.create_buffer(&BufferDesc::new(max + 1, BOTH_WAYS, MemoryUse::Device))
+                    .map(|_| ())
+            ));
+        }
+        if let Some(max) = d.max_allocation_size() {
+            eprintln!(
+                "maxMemoryAllocationSize {max}, maxBufferSize {:?}",
+                d.max_buffer_size()
+            );
+        }
+
+        // A set naming a retired buffer.
+        let set_layout = d
+            .create_descriptor_set_layout(&[Binding {
+                binding: 0,
+                ty: vk::DescriptorType::STORAGE_BUFFER,
+                count: 1,
+                stages: vk::ShaderStageFlags::COMPUTE,
+            }])
+            .unwrap();
+        let gone = d
+            .create_buffer(&BufferDesc::new(
+                64,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+                MemoryUse::Device,
+            ))
+            .unwrap();
+        d.retire(gone);
+        let write = Write::new(
+            0,
+            Descriptor::Buffer {
+                buffer: gone,
+                offset: 0,
+                range: 64,
+            },
+        );
+        assert_eq!(
+            d.create_descriptor_set(set_layout, &[write]).map(|_| ()),
+            Err(Error::Stale("buffer"))
+        );
+
+        // A view of a retired image, a layout over a retired set layout.
+        let image = d
+            .create_image(&ImageDesc::d2(
+                vk::Format::R8G8B8A8_UNORM,
+                4,
+                4,
+                vk::ImageUsageFlags::SAMPLED,
+            ))
+            .unwrap();
+        d.retire(image);
+        assert!(matches!(
+            d.create_image_view(&ViewDesc::d2(image)),
+            Err(Error::Stale(_))
+        ));
+        let old_layout = d.create_descriptor_set_layout(&[]).unwrap();
+        d.retire(old_layout);
+        assert!(matches!(
+            d.create_pipeline_layout(&[old_layout], &[]),
+            Err(Error::Stale(_))
+        ));
+
+        // A frame signalling a retired semaphore is skipped; the next goes.
+        let semaphore = d.create_semaphore().unwrap();
+        d.retire(semaphore);
+        let mut frames = Frames::new(d, q, 2).unwrap();
+        frames.set_timeout(Some(TIMEOUT));
+        let frame = frames.begin().unwrap();
+        let rec = frame.record().unwrap().finish().unwrap();
+        assert!(matches!(
+            frame.submit(q, [rec], &[], &[semaphore]),
+            Err(Error::Stale(_))
+        ));
+        for _ in 0..3 {
+            let frame = frames.begin().unwrap();
+            let rec = frame.record().unwrap().finish().unwrap();
+            frame.submit(q, [rec], &[], &[]).unwrap();
+        }
+        drop(frames);
+        d.wait_idle().unwrap();
+        assert!(!d.is_lost());
     });
 }

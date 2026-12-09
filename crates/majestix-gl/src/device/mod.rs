@@ -1,5 +1,5 @@
 //! The device: one GL context, what it offers (a numerobis
-//! [`Plan`](numerobis::gl::Plan) with this layer's quirks), the handles it
+//! [`Plan`] with this layer's quirks), the handles it
 //! made, and the frame epochs.
 //!
 //! - [`policy`]: the quirk table and the architecture from the PCI scan.

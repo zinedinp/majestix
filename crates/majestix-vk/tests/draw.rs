@@ -851,3 +851,341 @@ fn specialization_constants() {
         device.wait_idle().unwrap();
     });
 }
+
+/// One vertex of [`egui_like_draw`]: a position in pixels, texture
+/// coordinates and a premultiplied colour, 20 bytes as egui lays them out.
+fn vertex(out: &mut Vec<u8>, pos: [f32; 2], uv: [f32; 2], color: [u8; 4]) {
+    for v in pos.into_iter().chain(uv) {
+        out.extend_from_slice(&v.to_ne_bytes());
+    }
+    out.extend_from_slice(&color);
+}
+
+/// A rectangle of four vertices from `min` to `max`, texture coordinates
+/// 0 to 1.
+fn rect(out: &mut Vec<u8>, min: [f32; 2], max: [f32; 2], color: [u8; 4]) {
+    vertex(out, min, [0.0, 0.0], color);
+    vertex(out, [max[0], min[1]], [1.0, 0.0], color);
+    vertex(out, max, [1.0, 1.0], color);
+    vertex(out, [min[0], max[1]], [0.0, 1.0], color);
+}
+
+/// What a GUI renderer draws, checked pixel by pixel against the CPU: two
+/// meshes in one vertex and one index buffer pushed to a growing
+/// [`Staging`](majestix_vk::memory::Staging) ring, drawn with
+/// `draw_indexed` at their `first_index` and `vertex_offset`, each with its
+/// texture (nearest and linear), the second under a scissor and blended
+/// premultiplied over the clear colour. The first texture is changed in
+/// part after its upload.
+#[test]
+fn egui_like_draw() {
+    both(|gpu| {
+        let device = gpu.device();
+        let queue = gpu.queue();
+        let vert = shader(device, include_bytes!("shaders/mesh.vert.spv"));
+        let frag = shader(device, include_bytes!("shaders/textured.frag.spv"));
+        let set_layout = device
+            .create_descriptor_set_layout(&[Binding {
+                binding: 0,
+                ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                count: 1,
+                stages: vk::ShaderStageFlags::FRAGMENT,
+            }])
+            .unwrap();
+        let push = vk::PushConstantRange {
+            stage_flags: vk::ShaderStageFlags::VERTEX,
+            offset: 0,
+            size: 8,
+        };
+        let layout = device
+            .create_pipeline_layout(&[set_layout], &[push])
+            .unwrap();
+
+        // Texture A, 2x2, nearest: white, red / green, blue, then its
+        // last texel made yellow in place. Texture B, 2x1, linear: black
+        // to white.
+        let texture = |w: u32, h: u32, bytes: &[u8]| {
+            let image = device
+                .create_image(&ImageDesc::d2(
+                    vk::Format::R8G8B8A8_UNORM,
+                    w,
+                    h,
+                    vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                ))
+                .unwrap();
+            let region = vk::BufferImageCopy {
+                image_subresource: layers(vk::ImageAspectFlags::COLOR),
+                image_extent: image.extent(),
+                ..vk::BufferImageCopy::default()
+            };
+            device
+                .upload_image(
+                    queue,
+                    image,
+                    bytes,
+                    &[region],
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                )
+                .unwrap();
+            image
+        };
+        let a = texture(
+            2,
+            2,
+            &[
+                255, 255, 255, 255, 255, 0, 0, 255, //
+                0, 255, 0, 255, 0, 0, 255, 255,
+            ],
+        );
+        device
+            .update_image(
+                queue,
+                a,
+                &[255, 255, 0, 255],
+                &[vk::BufferImageCopy {
+                    image_subresource: layers(vk::ImageAspectFlags::COLOR),
+                    image_offset: vk::Offset3D { x: 1, y: 1, z: 0 },
+                    image_extent: vk::Extent3D {
+                        width: 1,
+                        height: 1,
+                        depth: 1,
+                    },
+                    ..vk::BufferImageCopy::default()
+                }],
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            )
+            .unwrap();
+        let b = texture(2, 1, &[0, 0, 0, 255, 255, 255, 255, 255]);
+        let sampler = |filter: vk::Filter| {
+            let clamp = vk::SamplerAddressMode::CLAMP_TO_EDGE;
+            device
+                .create_sampler(
+                    &vk::SamplerCreateInfo::default()
+                        .mag_filter(filter)
+                        .min_filter(filter)
+                        .address_mode_u(clamp)
+                        .address_mode_v(clamp)
+                        .address_mode_w(clamp),
+                )
+                .unwrap()
+        };
+        let set_of = |image, filter| {
+            let view = device.create_image_view(&ViewDesc::d2(image)).unwrap();
+            device
+                .create_descriptor_set(
+                    set_layout,
+                    &[Write::new(0, Descriptor::sampled(view, sampler(filter)))],
+                )
+                .unwrap()
+        };
+        let (set_a, set_b) = (
+            set_of(a, vk::Filter::NEAREST),
+            set_of(b, vk::Filter::LINEAR),
+        );
+
+        let format = vk::Format::R8G8B8A8_UNORM;
+        let image = device
+            .create_image(&ImageDesc::d2(
+                format,
+                16,
+                16,
+                vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+            ))
+            .unwrap();
+        let view = device.create_image_view(&ViewDesc::d2(image)).unwrap();
+        let pass = Pass::new(device, &[Attachment::cleared(format)], None).unwrap();
+        let target = Target::new(&pass, &[view], None).unwrap();
+        let bindings = [vk::VertexInputBindingDescription {
+            binding: 0,
+            stride: 20,
+            input_rate: vk::VertexInputRate::VERTEX,
+        }];
+        let attribute = |location, format, offset| vk::VertexInputAttributeDescription {
+            location,
+            binding: 0,
+            format,
+            offset,
+        };
+        let attributes = [
+            attribute(0, vk::Format::R32G32_SFLOAT, 0),
+            attribute(1, vk::Format::R32G32_SFLOAT, 8),
+            attribute(2, vk::Format::R8G8B8A8_UNORM, 16),
+        ];
+        let pipeline = device
+            .create_graphics_pipeline(
+                &pass,
+                &Graphics {
+                    bindings: &bindings,
+                    attributes: &attributes,
+                    blend: &[majestix_vk::render::PREMULTIPLIED],
+                    ..Graphics::new(layout, Shader::main(vert), Some(Shader::main(frag)))
+                },
+            )
+            .unwrap();
+
+        // Mesh A over the top left quarter, opaque; mesh B over the right
+        // half at half alpha, its last four rows scissored off.
+        let mut vertices = Vec::new();
+        rect(&mut vertices, [0.0, 0.0], [8.0, 8.0], [255; 4]);
+        rect(&mut vertices, [8.0, 0.0], [16.0, 16.0], [128, 0, 0, 128]);
+        let quad = [0u32, 1, 2, 0, 2, 3];
+        let indices: Vec<u8> = quad
+            .iter()
+            .chain(&quad)
+            .flat_map(|i| i.to_ne_bytes())
+            .collect();
+
+        let mut frames = Frames::new(device, queue, 2).unwrap();
+        frames.set_timeout(Some(std::time::Duration::from_secs(30)));
+        let mut meshes = majestix_vk::memory::Staging::with_usage(
+            device,
+            &frames,
+            vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::INDEX_BUFFER,
+            MemoryUse::Upload,
+            0,
+            64,
+        );
+        let readback = Mapped::<[u8; 4]>::new(
+            device,
+            &frames,
+            256,
+            vk::BufferUsageFlags::TRANSFER_DST,
+            MemoryUse::Readback,
+        )
+        .unwrap();
+        let slot = {
+            let frame = frames.begin().unwrap();
+            meshes
+                .prepare(&frame, vertices.len() + indices.len() + 4)
+                .unwrap();
+            let (vb, vo) = meshes.push(&frame, &vertices, 4).unwrap();
+            let (ib, io) = meshes.push(&frame, &indices, 4).unwrap();
+            let mut rec = frame.record().unwrap();
+            let slot = rec.slot().unwrap();
+            rec.barrier(&Barriers {
+                images: &[ImageBarrier::whole(
+                    image,
+                    Scope::NONE,
+                    COLOR_WRITE,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::ATTACHMENT_OPTIMAL,
+                )],
+                ..Barriers::default()
+            });
+            {
+                let clear = vk::ClearValue {
+                    color: vk::ClearColorValue {
+                        float32: [0.0, 0.0, 0.5, 1.0],
+                    },
+                };
+                let mut pass = rec.begin_pass(&target, &[clear]);
+                pass.set_viewport(
+                    0,
+                    &[vk::Viewport {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 16.0,
+                        height: 16.0,
+                        min_depth: 0.0,
+                        max_depth: 1.0,
+                    }],
+                );
+                pass.bind_pipeline(pipeline);
+                pass.push_constants(layout, vk::ShaderStageFlags::VERTEX, 0, &[[16.0f32, 16.0]]);
+                pass.bind_vertex_buffers(0, &[(vb, vo)]);
+                pass.bind_index_buffer(ib, io, vk::IndexType::UINT32);
+                let scissor = |height| vk::Rect2D {
+                    offset: vk::Offset2D::default(),
+                    extent: vk::Extent2D { width: 16, height },
+                };
+                pass.set_scissor(0, &[scissor(16)]);
+                pass.bind_descriptor_sets(
+                    vk::PipelineBindPoint::GRAPHICS,
+                    layout,
+                    0,
+                    &[set_a],
+                    &[],
+                );
+                pass.draw_indexed(6, 1, 0, 0, 0);
+                pass.set_scissor(0, &[scissor(12)]);
+                pass.bind_descriptor_sets(
+                    vk::PipelineBindPoint::GRAPHICS,
+                    layout,
+                    0,
+                    &[set_b],
+                    &[],
+                );
+                pass.draw_indexed(6, 1, 6, 4, 0);
+            }
+            rec.barrier(&Barriers {
+                images: &[ImageBarrier::whole(
+                    image,
+                    COLOR_WRITE,
+                    TRANSFER_READ,
+                    vk::ImageLayout::ATTACHMENT_OPTIMAL,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                )],
+                ..Barriers::default()
+            });
+            rec.copy_image_to_buffer(
+                image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                readback.buffer(),
+                &[vk::BufferImageCopy {
+                    buffer_offset: readback.offset(slot),
+                    image_subresource: layers(vk::ImageAspectFlags::COLOR),
+                    image_extent: image.extent(),
+                    ..vk::BufferImageCopy::default()
+                }],
+            );
+            let done = rec.finish().unwrap();
+            frame.submit(queue, [done], &[], &[]).unwrap();
+            slot
+        };
+        drop(frames.begin().unwrap());
+        let frame = frames.begin().unwrap();
+        assert_eq!(frame.slot(), slot);
+
+        // The CPU's picture, in 0..1.
+        let clear = [0.0, 0.0, 0.5, 1.0];
+        let a_texels = [
+            [[1.0, 1.0, 1.0, 1.0], [1.0, 0.0, 0.0, 1.0]],
+            [[0.0, 1.0, 0.0, 1.0], [1.0, 1.0, 0.0, 1.0]],
+        ];
+        let expected = |x: usize, y: usize| -> [f32; 4] {
+            if x < 8 && y < 8 {
+                return a_texels[y / 4][x / 4];
+            }
+            if x < 8 || y >= 12 {
+                return clear;
+            }
+            // Linear between the two texels' centres, clamped at the edges.
+            let u = (f32::from(u8::try_from(x).unwrap()) - 8.0 + 0.5) / 8.0;
+            let w = (u * 2.0 - 0.5).clamp(0.0, 1.0);
+            let alpha = 128.0 / 255.0;
+            [
+                alpha * w,
+                0.0,
+                clear[2] * (1.0 - alpha),
+                alpha * (1.0 - clear[3]) + clear[3],
+            ]
+        };
+        let texels = readback.get(&frame);
+        for y in 0..16 {
+            for x in 0..16 {
+                let got = texels[y * 16 + x];
+                let want = expected(x, y).map(|v| v * 255.0);
+                let off = got
+                    .iter()
+                    .zip(want)
+                    .map(|(&g, w)| (f32::from(g) - w).abs())
+                    .fold(0.0, f32::max);
+                assert!(off <= 3.5, "pixel {x},{y}: {got:?}, want {want:?}");
+            }
+        }
+        drop(frame);
+        drop((readback, meshes, frames, target, pass));
+        device.wait_idle().unwrap();
+    });
+}

@@ -355,7 +355,8 @@ impl<'a> Recording<'a> {
         self.end_pass();
         self.close_labels(0);
         // SAFETY: our buffer, recording, outside a pass.
-        unsafe { self.shared.raw.end_command_buffer(self.raw)? };
+        self.shared
+            .vk(unsafe { self.shared.raw.end_command_buffer(self.raw) })?;
         Ok(Recorded {
             raw: self.raw,
             epoch: self.epoch,

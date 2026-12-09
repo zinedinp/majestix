@@ -15,5 +15,5 @@ pub use majestix_core::spirv;
 
 pub use descriptor::{Descriptor, Write};
 pub use pass::{Attachment, Pass, PipelineTarget, Target};
-pub use pipeline::{DepthBias, DepthTest, Graphics, Shader};
+pub use pipeline::{ALPHA, DepthBias, DepthTest, Graphics, OPAQUE, PREMULTIPLIED, Shader};
 pub use spirv::Spirv;

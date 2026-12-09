@@ -31,6 +31,9 @@ pub struct Staging {
     keep: usize,
     /// The smallest buffer made.
     min: usize,
+    /// What its buffers are made for, and where.
+    usage: vk::BufferUsageFlags,
+    memory: MemoryUse,
 }
 
 const fn align_up(n: usize, align: usize) -> usize {
@@ -46,6 +49,33 @@ impl Staging {
     /// With frames of another device.
     #[must_use]
     pub fn new(device: &Device, frames: &Frames, keep: usize, min: usize) -> Self {
+        Self::with_usage(
+            device,
+            frames,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            MemoryUse::Staging,
+            keep,
+            min,
+        )
+    }
+
+    /// [`new`](Self::new) for buffers of `usage` in `memory`: with
+    /// `VERTEX_BUFFER | INDEX_BUFFER` and [`MemoryUse::Upload`], a frame's
+    /// meshes are pushed and drawn from where they landed (a GUI's vertex
+    /// and index ring that grows with the frame).
+    ///
+    /// # Panics
+    ///
+    /// With frames of another device.
+    #[must_use]
+    pub fn with_usage(
+        device: &Device,
+        frames: &Frames,
+        usage: vk::BufferUsageFlags,
+        memory: MemoryUse,
+        keep: usize,
+        min: usize,
+    ) -> Self {
         assert_eq!(
             frames.device_id(),
             device.shared.id,
@@ -59,11 +89,13 @@ impl Staging {
             at: 0,
             keep,
             min: min.max(4),
+            usage,
+            memory,
         }
     }
 
     /// Room for `bytes` in `frame`'s buffer (its pushes start over): grows
-    /// it when short, gives it back after [`TRIM_AFTER`] frames of needing
+    /// it when short, gives it back after 240 frames of needing
     /// little. Before a frame acquires its image, so running out of memory
     /// skips the frame instead of breaking it halfway.
     ///
@@ -91,8 +123,8 @@ impl Staging {
                 &self.device,
                 slot,
                 len,
-                vk::BufferUsageFlags::TRANSFER_SRC,
-                MemoryUse::Staging,
+                self.usage,
+                self.memory,
             )?);
         }
         Ok(())

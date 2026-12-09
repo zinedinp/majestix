@@ -89,6 +89,7 @@ impl Pass {
     /// Out of memory.
     pub fn new(device: &Device, colors: &[Attachment], depth: Option<Attachment>) -> Result<Self> {
         let s = &*device.shared;
+        s.alive()?;
         let key = s.next_pass.fetch_add(1, SeqCst);
         let color_layout = s.layout(
             vk::ImageLayout::ATTACHMENT_OPTIMAL,
@@ -164,7 +165,7 @@ impl Pass {
                 .attachments(&descriptions)
                 .subpasses(&subpasses);
             // SAFETY: the arrays outlive the call and name no handles.
-            let raw = unsafe { s.raw.create_render_pass(&info, None)? };
+            let raw = s.vk(unsafe { s.raw.create_render_pass(&info, None) })?;
             let id = s.registry.insert(Kind::RenderPass, raw.as_raw(), 0, 0);
             Some(RenderPass { raw, id })
         };
@@ -244,15 +245,17 @@ impl Target {
     ///
     /// # Errors
     ///
-    /// Out of memory.
+    /// Out of memory; [`Error::Stale`](crate::Error::Stale) when a view was retired; the device is
+    /// lost.
     ///
     /// # Panics
     ///
-    /// When a view is stale, the views don't match the pass's attachments
+    /// When the views don't match the pass's attachments
     /// (count, format, samples), or differ in extent.
     pub fn new(pass: &Pass, colors: &[ImageView], depth: Option<ImageView>) -> Result<Self> {
         let core = &*pass.core;
         let s = &*core.device.shared;
+        s.alive()?;
         assert_eq!(
             colors.len(),
             core.colors.len(),
@@ -273,7 +276,7 @@ impl Target {
             .first()
             .map_or(vk::Extent3D::default(), |(v, _)| v.extent);
         for (view, a) in &all {
-            s.check(view);
+            s.try_check(view)?;
             assert!(s.registry.is_live(view.image), "view of a retired image");
             assert_eq!(view.format, a.format, "view format differs from the pass's");
             assert_eq!(
@@ -289,7 +292,7 @@ impl Target {
         let framebuffer = match core.render {
             None => None,
             Some(rp) => {
-                s.check(&rp);
+                s.try_check(&rp)?;
                 let views: Vec<_> = all.iter().map(|(v, _)| v.raw).collect();
                 let info = vk::FramebufferCreateInfo::default()
                     .render_pass(rp.raw)
@@ -298,7 +301,7 @@ impl Target {
                     .height(extent.height)
                     .layers(1);
                 // SAFETY: live views matching the pass's attachments.
-                let raw = unsafe { s.raw.create_framebuffer(&info, None)? };
+                let raw = s.vk(unsafe { s.raw.create_framebuffer(&info, None) })?;
                 let id = s.registry.insert(Kind::Framebuffer, raw.as_raw(), 0, 0);
                 Some(Framebuffer { raw, id })
             }

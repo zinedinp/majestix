@@ -437,6 +437,8 @@ mod tests {
             storage_range: u32::MAX,
             timestamp_period: 1.0,
             atom: 64,
+            max_allocation: u64::MAX,
+            max_buffer: u64::MAX,
         };
         let v = vk::BufferUsageFlags::VERTEX_BUFFER;
         assert_eq!(stride_for(12 * 10, 4, v, &limits), 120);

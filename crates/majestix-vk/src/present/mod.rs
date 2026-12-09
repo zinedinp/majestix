@@ -70,7 +70,7 @@ pub struct PresentConfig {
     /// where the display has it.
     pub local_dimming: bool,
     /// HDR10 through a DXGI swapchain where the host gave the window
-    /// ([`Presenter::set_dxgi_window`], Windows): only DXGI takes HDR10+'s
+    /// (`Presenter::set_dxgi_window`, Windows): only DXGI takes HDR10+'s
     /// dynamic metadata ([`Presenter::set_hdr10_plus`]).
     pub dynamic_hdr: bool,
 }
@@ -150,6 +150,9 @@ pub struct Presenter {
     outstanding: Vec<bool>,
     /// The surface asked for a new swapchain.
     stale: bool,
+    /// The output the last rebuild changed to, until taken
+    /// ([`take_output_change`](Self::take_output_change)).
+    output_change: Option<Output>,
     /// Where a `SUBOPTIMAL` from a window-sized surface stands.
     suboptimal: Suboptimal,
     /// The surface of [`on_surface`](Self::on_surface): handed to the
@@ -247,6 +250,7 @@ impl Presenter {
             outstanding: vec![false; acquire.len()],
             acquire,
             stale: false,
+            output_change: None,
             suboptimal: Suboptimal::Settled,
             owned_surface: None,
             #[cfg(all(windows, feature = "dxgi"))]
@@ -315,6 +319,17 @@ impl Presenter {
                 c.mode,
             )
         })
+    }
+
+    /// The output the swapchain changed to since this was last asked, once:
+    /// for the first swapchain when it isn't the first of
+    /// [`PresentConfig::outputs`] (the surface lacks it, so the presenter
+    /// fell back, down to sRGB), later when a rebuild picked another (the
+    /// window moved to a monitor with or without HDR). The renderer then
+    /// rebuilds what depends on the output (pipelines for the format, its
+    /// tone mapping).
+    pub fn take_output_change(&mut self) -> Option<Output> {
+        self.output_change.take()
     }
 
     /// The swapchain's images, for views or framebuffers of the host's
@@ -579,7 +594,7 @@ impl Presenter {
                 // No image in time: the compositor holds them (a hidden window on
                 // Wayland under FIFO). The semaphore stayed unsignalled; skip the frame.
                 Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) => return Ok(None),
-                Err(e) => return Err(e.into()),
+                Err(e) => return Err(self.device.shared.note(e)),
             }
         }
         Ok(None)
@@ -646,7 +661,7 @@ impl Presenter {
                 self.stale |= again;
                 Ok(())
             }
-            Err(e) => Err(Error::Vulkan(vk::Result::from_raw(e))),
+            Err(e) => Err(self.device.shared.note(vk::Result::from_raw(e))),
         }
     }
 
@@ -693,9 +708,21 @@ impl Presenter {
                     .map(|f| (Output::Sdr(policy::Encoding::Srgb), f))
             })
             .ok_or(Error::Vulkan(vk::Result::ERROR_FORMAT_NOT_SUPPORTED))?;
+        // What was shown before (or wanted, for the first chain): a
+        // different output now is said once.
+        let before = self
+            .current()
+            .map(|(_, _, o, _)| o)
+            .or_else(|| self.config.outputs.first().copied());
         #[cfg(all(windows, feature = "dxgi"))]
         if self.recreate_dxgi(output, &caps, window, extent)? {
+            if before != Some(dxgi::OUTPUT) {
+                self.output_change = Some(dxgi::OUTPUT);
+            }
             return Ok(true);
+        }
+        if before != Some(output) {
+            self.output_change = Some(output);
         }
         let mode = policy::present_mode(
             &modes,
@@ -756,7 +783,7 @@ impl Presenter {
         if let Some(old) = old {
             self.retire(old);
         }
-        let raw = created?;
+        let raw = s.vk(created)?;
         let handle = Swapchain {
             raw,
             id: s.registry.insert(Kind::Swapchain, raw.as_raw(), 0, 0),

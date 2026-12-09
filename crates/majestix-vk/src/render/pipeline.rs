@@ -211,25 +211,28 @@ impl Device {
     ///
     /// # Errors
     ///
-    /// Out of memory, or the driver failing the shaders.
+    /// Out of memory, or the driver failing the shaders;
+    /// [`Error::Stale`] when a handle was retired or is of another device; the
+    /// device is lost.
     ///
     /// # Panics
     ///
-    /// When a handle is stale or of another device, `pass` is another
+    /// When `pass` is another
     /// device's, `blend` has neither none nor one per colour attachment,
     /// an attribute names a binding not in `bindings`, or a depth test is
     /// asked of a pass without depth.
     #[expect(clippy::too_many_lines, reason = "one create info, state by state")]
     pub fn create_graphics_pipeline(&self, pass: &Pass, desc: &Graphics<'_>) -> Result<Pipeline> {
+        self.shared.alive()?;
         let s = &*self.shared;
         assert_eq!(pass.device_id(), s.id, "pass of another device");
-        s.check(&desc.layout);
-        s.check(&desc.vertex.module);
+        s.try_check(&desc.layout)?;
+        s.try_check(&desc.vertex.module)?;
         if let Some(f) = &desc.fragment {
-            s.check(&f.module);
+            s.try_check(&f.module)?;
         }
         if let Some(c) = &desc.cache {
-            s.check(c);
+            s.try_check(c)?;
         }
         let colors = pass.colors().len();
         assert!(
@@ -347,22 +350,20 @@ impl Device {
     ///
     /// # Errors
     ///
-    /// Out of memory, or the driver failing the shader.
-    ///
-    /// # Panics
-    ///
-    /// When a handle is stale.
+    /// Out of memory, or the driver failing the shader;
+    /// [`Error::Stale`] when a handle was retired; the device is lost.
     pub fn create_compute_pipeline(
         &self,
         layout: PipelineLayout,
         shader: Shader<'_>,
         cache: Option<PipelineCache>,
     ) -> Result<Pipeline> {
+        self.shared.alive()?;
         let s = &*self.shared;
-        s.check(&layout);
-        s.check(&shader.module);
+        s.try_check(&layout)?;
+        s.try_check(&shader.module)?;
         if let Some(c) = &cache {
-            s.check(c);
+            s.try_check(c)?;
         }
         let constants = Specialization::of(&shader);
         let constants_info = constants.info();

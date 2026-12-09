@@ -121,6 +121,8 @@ pub(crate) struct Allocator {
     pub dedicated_info: bool,
     hook: Mutex<Option<Hook>>,
     policy: Mutex<MemoryPolicy>,
+    /// `maxMemoryAllocationSize`; `u64::MAX` where the device doesn't say.
+    max_allocation: u64,
     /// Bytes of `vkAllocateMemory` live per heap, this device's.
     used: Vec<AtomicU64>,
     /// Treats every type as not coherent, so host access flushes and
@@ -164,6 +166,7 @@ impl Allocator {
         plan: &numerobis::vulkan::Plan,
         limit: u32,
         granularity: u64,
+        max_allocation: u64,
     ) -> Self {
         let count = AllocationCount::new(AllocationCount::DEFAULT_LIMIT);
         count.set_limit(limit);
@@ -191,6 +194,7 @@ impl Allocator {
             dedicated_info: plan.api >= ApiVersion::V1_1,
             hook: Mutex::new(None),
             policy: Mutex::new(MemoryPolicy::default()),
+            max_allocation,
             used: (0..memory.heaps.len()).map(|_| AtomicU64::new(0)).collect(),
             flush_always: AtomicBool::new(false),
             memory,
@@ -410,7 +414,10 @@ impl Allocator {
         let tiling = request.tiling;
         let heap_index = self.memory.types[ty as usize].heap;
         let heap = self.memory.heaps[heap_index].size;
-        let block_size = alloc::block_size(heap, policy.block_cap());
+        if req.size > self.max_allocation {
+            return Err(Error::Invalid("larger than maxMemoryAllocationSize"));
+        }
+        let block_size = alloc::block_size(heap, policy.block_cap()).min(self.max_allocation);
         let (prefers, requires) = request.dedicated;
         // A preference is better ignored near the allocation limit.
         let near_limit = u64::from(self.count.live()) * 4 >= u64::from(self.count.limit()) * 3;

@@ -2,14 +2,18 @@
 //! (`VK_EXT_headless_surface`, Mesa's drivers among others), cleared and
 //! presented frame after frame through resizes and a minimized window, a
 //! presenter dropped and made again on the same surface while the frames
-//! live, and the surface let go before the device. Skipped where no GPU
-//! presents to a headless surface.
+//! live, and the surface let go before the device; a render pass drawing
+//! into the swapchain images. Skipped where no GPU presents to a headless
+//! surface.
+
+#![allow(clippy::too_many_lines, reason = "a test records a whole frame")]
 
 use majestix_vk::ash::vk;
 use majestix_vk::numerobis::vulkan::swapchain::{Encoding, Extent, Output};
 use majestix_vk::sync::barrier::{ImageBarrier, Scope};
 use majestix_vk::{
-    Barriers, Device, Frames, Instance, InstanceDesc, PresentConfig, Presenter, Queue, Surface,
+    Attachment, Barriers, Device, Frames, Graphics, Instance, InstanceDesc, Pass, Pipeline,
+    PresentConfig, Presenter, Queue, Shader, Spirv, Surface, Target,
 };
 
 const CLEAR: Scope = Scope::new(
@@ -172,4 +176,164 @@ fn present_resize_minimize_and_a_second_presenter() {
         queue: queue.clone(),
     };
     assert!(frame(&s, &mut frames, &mut presenter, (40, 40)));
+}
+
+/// A pass that clears the swapchain image and draws a triangle into it,
+/// frame after frame through a resize and a minimized window; the pass
+/// and pipeline follow the swapchain's format, and the presenter says once
+/// whether that format is another than the first one asked for.
+#[test]
+fn a_pass_draws_into_the_swapchain_image() {
+    let Some(s) = setup() else {
+        return;
+    };
+    let device = &s.device;
+    let spirv = |bytes: &[u8]| {
+        // SAFETY: glslc's output for Vulkan 1.0 (`tests/shaders`).
+        let spirv = unsafe { Spirv::from_bytes(bytes) };
+        device.create_shader(&spirv).unwrap()
+    };
+    let vert = spirv(include_bytes!("shaders/triangle.vert.spv"));
+    let frag = spirv(include_bytes!("shaders/push_color.frag.spv"));
+    let layout = device
+        .create_pipeline_layout(
+            &[],
+            &[vk::PushConstantRange {
+                stage_flags: vk::ShaderStageFlags::FRAGMENT,
+                offset: 0,
+                size: 16,
+            }],
+        )
+        .unwrap();
+    let mut frames = Frames::new(device, &s.queue, 2).unwrap();
+    let mut presenter = Presenter::on_surface(
+        device,
+        &s.instance,
+        &s.surface,
+        &frames,
+        PresentConfig {
+            usage: vk::ImageUsageFlags::empty(),
+            ..config()
+        },
+    )
+    .unwrap();
+    let write = Scope::new(
+        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+    );
+    let mut made: Option<(vk::Format, Pass, Pipeline)> = None;
+    let mut asked = false;
+    let mut drawn = 0;
+    for size in [(64, 64), (64, 64), (0, 0), (48, 32), (48, 32), (80, 40)] {
+        let frame = frames.begin().unwrap();
+        let Some(acquired) = presenter
+            .acquire(&frame, Extent::new(size.0, size.1))
+            .unwrap()
+        else {
+            assert_eq!(size, (0, 0), "an image for a window with pixels");
+            continue;
+        };
+        let (extent, format, output, _) = presenter.current().unwrap();
+        #[expect(clippy::cast_precision_loss, reason = "a window's pixels fit an f32")]
+        let (width, height) = (extent.width as f32, extent.height as f32);
+        if !asked {
+            // Said once, for the first chain, only if it isn't the first
+            // output asked for.
+            let change = presenter.take_output_change();
+            assert_eq!(
+                change.is_some(),
+                output != Output::Sdr(Encoding::Unorm),
+                "{change:?} for {output:?}"
+            );
+            asked = true;
+        }
+        assert_eq!(presenter.take_output_change(), None, "said once");
+        if made.as_ref().is_none_or(|(f, ..)| *f != format) {
+            let pass = Pass::new(device, &[Attachment::cleared(format)], None).unwrap();
+            let pipeline = device
+                .create_graphics_pipeline(
+                    &pass,
+                    &Graphics::new(layout, Shader::main(vert), Some(Shader::main(frag))),
+                )
+                .unwrap();
+            made = Some((format, pass, pipeline));
+        }
+        let (_, pass, pipeline) = made.as_ref().unwrap();
+        let target = Target::new(pass, &[acquired.view], None).unwrap();
+        let mut rec = frame.record().unwrap();
+        rec.barrier(&Barriers {
+            images: &[ImageBarrier::whole(
+                acquired.image,
+                Scope::NONE,
+                write,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::ATTACHMENT_OPTIMAL,
+            )],
+            ..Barriers::default()
+        });
+        {
+            let clear = vk::ClearValue {
+                color: vk::ClearColorValue {
+                    float32: [0.1, 0.1, 0.1, 1.0],
+                },
+            };
+            let mut pass = rec.begin_pass(&target, &[clear]);
+            pass.set_viewport(
+                0,
+                &[vk::Viewport {
+                    x: 0.0,
+                    y: 0.0,
+                    width,
+                    height,
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                }],
+            );
+            pass.set_scissor(
+                0,
+                &[vk::Rect2D {
+                    offset: vk::Offset2D::default(),
+                    extent,
+                }],
+            );
+            pass.bind_pipeline(*pipeline);
+            pass.push_constants(
+                layout,
+                vk::ShaderStageFlags::FRAGMENT,
+                0,
+                &[[0.8f32, 0.3, 0.1, 1.0]],
+            );
+            pass.draw(3, 1, 0, 0);
+        }
+        rec.barrier(&Barriers {
+            images: &[ImageBarrier::whole(
+                acquired.image,
+                write,
+                Scope::NONE,
+                vk::ImageLayout::ATTACHMENT_OPTIMAL,
+                vk::ImageLayout::PRESENT_SRC_KHR,
+            )],
+            ..Barriers::default()
+        });
+        let rec = rec.finish().unwrap();
+        frame
+            .submit(
+                &s.queue,
+                [rec],
+                &[(
+                    acquired.wait,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                )],
+                &[acquired.signal],
+            )
+            .unwrap();
+        presenter.present(&s.queue, acquired).unwrap();
+        drop(target);
+        drawn += 1;
+    }
+    assert_eq!(drawn, 5);
+    drop(presenter);
+    drop(made);
+    drop(frames);
+    device.wait_idle().unwrap();
 }

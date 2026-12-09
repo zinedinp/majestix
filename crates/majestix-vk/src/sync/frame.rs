@@ -95,7 +95,7 @@ impl Frames {
                 .flags(vk::CommandPoolCreateFlags::TRANSIENT)
                 .queue_family_index(frames.family);
             // SAFETY: a family the device has a queue of.
-            let pool = unsafe { s.raw.create_command_pool(&info, None)? };
+            let pool = s.vk(unsafe { s.raw.create_command_pool(&info, None) })?;
             // SAFETY: an empty create info.
             let fence = match unsafe { s.raw.create_fence(&vk::FenceCreateInfo::default(), None) } {
                 Ok(f) => f,
@@ -305,6 +305,7 @@ impl Frame<'_> {
     ///
     /// While another recording of the frame is open.
     pub fn record(&self) -> Result<Recording<'_>> {
+        self.shared.alive()?;
         assert!(
             !self.recording.replace(true),
             "one recording at a time per frame"
@@ -319,7 +320,7 @@ impl Frame<'_> {
                     .level(vk::CommandBufferLevel::PRIMARY)
                     .command_buffer_count(1);
                 // SAFETY: the slot's pool, which only this frame uses.
-                let new = unsafe { s.raw.allocate_command_buffers(&info)? };
+                let new = s.vk(unsafe { s.raw.allocate_command_buffers(&info) })?;
                 slot.buffers.extend(new);
             }
             let cmd = slot.buffers[slot.used];
@@ -327,7 +328,7 @@ impl Frame<'_> {
             let begin = vk::CommandBufferBeginInfo::default()
                 .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
             // SAFETY: reset with its pool when the frame began.
-            unsafe { s.raw.begin_command_buffer(cmd, &begin)? };
+            s.vk(unsafe { s.raw.begin_command_buffer(cmd, &begin) })?;
             Ok(cmd)
         })();
         match cmd {
@@ -351,11 +352,12 @@ impl Frame<'_> {
     /// # Errors
     ///
     /// Out of memory, or the device is lost. The frame is skipped then.
+    /// [`Error::Stale`] when a semaphore was retired.
     ///
     /// # Panics
     ///
-    /// When a command buffer is of another frame, `queue` of another
-    /// device or queue family, or a semaphore stale.
+    /// When a command buffer is of another frame, or `queue` of another
+    /// device or queue family.
     pub fn submit(
         mut self,
         queue: &Queue,
@@ -386,10 +388,10 @@ impl Frame<'_> {
             })
             .collect();
         for (semaphore, _) in waits {
-            s.check(semaphore);
+            s.try_check(semaphore)?;
         }
         for semaphore in signals {
-            s.check(semaphore);
+            s.try_check(semaphore)?;
         }
         let after = std::mem::take(&mut *self.after.borrow_mut());
         let batch = Batch::new(&after, waits, None, signals);
@@ -400,7 +402,7 @@ impl Frame<'_> {
         }
         let slot = &mut frames.slots[self.index];
         // SAFETY: the slot's fence, waited for when the frame began.
-        unsafe { s.raw.reset_fences(&[slot.fence])? };
+        s.vk(unsafe { s.raw.reset_fences(&[slot.fence]) })?;
         let submitted = queue.with_raw(|q| {
             // SAFETY: buffers of this frame, recorded and ended; live
             // semaphores (the timeline ones live with the device), their

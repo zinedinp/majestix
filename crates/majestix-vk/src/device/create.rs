@@ -9,7 +9,7 @@ use crate::base::handle::{
     Buffer, DescriptorSetLayout, Handle, Image, ImageView, Kind, Pipeline, PipelineCache,
     PipelineLayout, QueryPool, Sampler, Semaphore, ShaderModule, Simple, Swapchain, TexelView,
 };
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::memory::{Allocation, MemoryUse, Owner, Priority, Request};
 use majestix_core::Spirv;
 
@@ -111,13 +111,16 @@ impl Device {
     ///
     /// # Errors
     ///
-    /// Out of memory, no memory type fits, [`Error::OverBudget`](crate::Error::OverBudget)
+    /// Out of memory, no memory type fits, [`Error::OverBudget`]
     /// under the device's [`MemoryPolicy`](crate::MemoryPolicy), or
-    /// [`Error::DeviceLost`](crate::Error::DeviceLost).
+    /// [`Error::DeviceLost`];
+    /// [`Error::Invalid`] with `size` 0 or past the
+    /// device's [`max_buffer_size`](Self::max_buffer_size) or
+    /// [`max_allocation_size`](Self::max_allocation_size).
     ///
-    /// # Panics
-    ///
-    /// With `size` 0.
+    /// Its contents are undefined until written:
+    /// [`create_buffer_zeroed`](Self::create_buffer_zeroed), or
+    /// `fill_buffer` in the first submission that uses it.
     pub fn create_buffer(&self, desc: &BufferDesc) -> Result<Buffer> {
         self.create_buffer_at(desc).map(|(buffer, _)| buffer)
     }
@@ -175,7 +178,7 @@ impl Device {
         let s = &*self.shared;
         s.alive()?;
         // SAFETY: a valid create info without pointers.
-        let raw = unsafe { s.raw.create_image(&info, None)? };
+        let raw = s.vk(unsafe { s.raw.create_image(&info, None) })?;
         let (req, dedicated) = s.image_requirements(raw);
         let request = Request {
             req,
@@ -228,16 +231,18 @@ impl Device {
     ///
     /// # Errors
     ///
-    /// Out of memory; [`Error::Stale`](crate::Error::Stale) when the image
-    /// was retired while the view was made.
+    /// Out of memory; [`Error::Stale`] when the image
+    /// was retired (before or while the view was made); the device is
+    /// lost.
     ///
     /// # Panics
     ///
-    /// When the image is stale or the range runs past it.
+    /// When the range runs past the image.
     pub fn create_image_view(&self, desc: &ViewDesc) -> Result<ImageView> {
+        self.shared.alive()?;
         let s = &*self.shared;
         let image = desc.image;
-        s.check(&image);
+        s.try_check(&image)?;
         let range = desc.range.unwrap_or_else(|| image.whole());
         let range = image
             .resolve(range)
@@ -249,7 +254,7 @@ impl Device {
             .format(format)
             .subresource_range(range);
         // SAFETY: a live image of this device, a range inside it.
-        let raw = unsafe { s.raw.create_image_view(&info, None)? };
+        let raw = s.vk(unsafe { s.raw.create_image_view(&info, None) })?;
         let id = s.registry.insert(Kind::ImageView, raw.as_raw(), 0, 0);
         // Retiring the image retires the view with it, so a texture goes
         // whole with one retire (and the descriptor sets naming the view).
@@ -275,11 +280,12 @@ impl Device {
     ///
     /// # Errors
     ///
-    /// Out of memory.
+    /// Out of memory; [`Error::Stale`] when the buffer was retired; the device
+    /// is lost.
     ///
     /// # Panics
     ///
-    /// When the buffer is stale, lacks `UNIFORM_TEXEL_BUFFER`, or the range
+    /// When the buffer lacks `UNIFORM_TEXEL_BUFFER`, or the range
     /// runs past it or is unaligned to the device's texel alignment.
     pub fn create_texel_view(
         &self,
@@ -288,8 +294,9 @@ impl Device {
         offset: u64,
         range: u64,
     ) -> Result<TexelView> {
+        self.shared.alive()?;
         let s = &*self.shared;
-        s.check(&buffer);
+        s.try_check(&buffer)?;
         buffer.require(vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER, "view as texels");
         let len = if range == vk::WHOLE_SIZE {
             buffer.size.saturating_sub(offset)
@@ -310,7 +317,7 @@ impl Device {
             .offset(offset)
             .range(range);
         // SAFETY: a live buffer of this device, a range inside it.
-        let raw = unsafe { s.raw.create_buffer_view(&info, None)? };
+        let raw = s.vk(unsafe { s.raw.create_buffer_view(&info, None) })?;
         let id = s.registry.insert(Kind::BufferView, raw.as_raw(), 0, 0);
         Ok(TexelView {
             raw,
@@ -331,12 +338,15 @@ impl Device {
     /// With a `p_next` chain (a YCbCr conversion), which only
     /// [`adopt_handle`](Self::adopt_handle) takes.
     pub fn create_sampler(&self, info: &vk::SamplerCreateInfo<'_>) -> Result<Sampler> {
+        self.shared.alive()?;
         assert!(
             info.p_next.is_null(),
             "sampler with a pNext chain: create it raw and adopt it"
         );
         // SAFETY: a create info without pointers.
-        let raw = unsafe { self.shared.raw.create_sampler(info, None)? };
+        let raw = self
+            .shared
+            .vk(unsafe { self.shared.raw.create_sampler(info, None) })?;
         Ok(self.register(raw))
     }
 
@@ -346,6 +356,7 @@ impl Device {
     ///
     /// Out of memory.
     pub fn create_semaphore(&self) -> Result<Semaphore> {
+        self.shared.alive()?;
         // SAFETY: an empty create info.
         let raw = unsafe {
             self.shared
@@ -367,6 +378,7 @@ impl Device {
     ///
     /// With `count` 0 or pipeline statistics.
     pub fn create_query_pool(&self, ty: vk::QueryType, count: u32) -> Result<QueryPool> {
+        self.shared.alive()?;
         assert!(
             count > 0 && ty != vk::QueryType::PIPELINE_STATISTICS,
             "an empty query pool, or pipeline statistics"
@@ -375,7 +387,9 @@ impl Device {
             .query_type(ty)
             .query_count(count);
         // SAFETY: a valid create info without pointers.
-        let raw = unsafe { self.shared.raw.create_query_pool(&info, None)? };
+        let raw = self
+            .shared
+            .vk(unsafe { self.shared.raw.create_query_pool(&info, None) })?;
         let id = self
             .shared
             .registry
@@ -404,6 +418,7 @@ impl Device {
         statistics: vk::QueryPipelineStatisticFlags,
         count: u32,
     ) -> Result<QueryPool> {
+        self.shared.alive()?;
         assert!(
             count > 0 && !statistics.is_empty(),
             "an empty statistics pool"
@@ -413,7 +428,9 @@ impl Device {
             .query_count(count)
             .pipeline_statistics(statistics);
         // SAFETY: a valid create info without pointers.
-        let raw = unsafe { self.shared.raw.create_query_pool(&info, None)? };
+        let raw = self
+            .shared
+            .vk(unsafe { self.shared.raw.create_query_pool(&info, None) })?;
         let id = self
             .shared
             .registry
@@ -436,6 +453,7 @@ impl Device {
         &self,
         bindings: &[Binding],
     ) -> Result<DescriptorSetLayout> {
+        self.shared.alive()?;
         let raw: Vec<_> = bindings
             .iter()
             .map(|b| {
@@ -448,7 +466,9 @@ impl Device {
             .collect();
         let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&raw);
         // SAFETY: the bindings outlive the call and name no handles.
-        let raw = unsafe { self.shared.raw.create_descriptor_set_layout(&info, None)? };
+        let raw = self
+            .shared
+            .vk(unsafe { self.shared.raw.create_descriptor_set_layout(&info, None) })?;
         let layout: DescriptorSetLayout = self.register(raw);
         lock(&self.shared.layouts).insert(layout.id(), bindings.into());
         Ok(layout)
@@ -458,20 +478,22 @@ impl Device {
     ///
     /// # Errors
     ///
-    /// Out of memory.
+    /// Out of memory; [`Error::Stale`] when a set layout was retired; the
+    /// device is lost.
     ///
     /// # Panics
     ///
-    /// When a set layout is stale, or the push constants exceed the
+    /// When the push constants exceed the
     /// device's `maxPushConstantsSize`.
     pub fn create_pipeline_layout(
         &self,
         sets: &[DescriptorSetLayout],
         push: &[vk::PushConstantRange],
     ) -> Result<PipelineLayout> {
+        self.shared.alive()?;
         let s = &*self.shared;
         for set in sets {
-            s.check(set);
+            s.try_check(set)?;
         }
         let end = push
             .iter()
@@ -487,7 +509,7 @@ impl Device {
             .set_layouts(&raw_sets)
             .push_constant_ranges(push);
         // SAFETY: live set layouts of this device.
-        let raw = unsafe { s.raw.create_pipeline_layout(&info, None)? };
+        let raw = s.vk(unsafe { s.raw.create_pipeline_layout(&info, None) })?;
         let id = s.registry.insert(Kind::PipelineLayout, raw.as_raw(), 0, 0);
         Ok(PipelineLayout { raw, id, push: end })
     }
@@ -508,10 +530,13 @@ impl Device {
     ///
     /// When `spirv` doesn't start with the SPIR-V magic number.
     pub unsafe fn create_shader_module(&self, spirv: &[u32]) -> Result<ShaderModule> {
+        self.shared.alive()?;
         assert_eq!(spirv.first(), Some(&0x0723_0203), "not SPIR-V");
         let info = vk::ShaderModuleCreateInfo::default().code(spirv);
         // SAFETY: valid SPIR-V (the caller's promise).
-        let raw = unsafe { self.shared.raw.create_shader_module(&info, None)? };
+        let raw = self
+            .shared
+            .vk(unsafe { self.shared.raw.create_shader_module(&info, None) })?;
         Ok(self.register(raw))
     }
 
@@ -568,16 +593,13 @@ impl Device {
     ///
     /// # Errors
     ///
-    /// When the driver fails to list them.
+    /// When the driver fails to list them; [`Error::Stale`] when `swapchain`
+    /// was retired (before or while they were listed).
     ///
     /// # Safety
     ///
     /// `format`, `extent` and `usage` are what the swapchain was created
     /// with.
-    ///
-    /// # Panics
-    ///
-    /// When `swapchain` is stale.
     pub unsafe fn swapchain_images(
         &self,
         swapchain: Swapchain,
@@ -586,10 +608,10 @@ impl Device {
         usage: vk::ImageUsageFlags,
     ) -> Result<Vec<Image>> {
         let s = &*self.shared;
-        s.check(&swapchain);
+        s.try_check(&swapchain)?;
         let fns = s.swapchain_fns();
         // SAFETY: a live swapchain of this device.
-        let raws = unsafe { fns.get_swapchain_images(swapchain.raw)? };
+        let raws = s.vk(unsafe { fns.get_swapchain_images(swapchain.raw) })?;
         let images: Vec<Image> = raws
             .into_iter()
             .map(|raw| Image {
@@ -607,11 +629,15 @@ impl Device {
                 usage,
             })
             .collect();
-        for image in &images {
-            assert!(
-                s.depend(image.id, &[swapchain.id]),
-                "swapchain retired while its images were listed"
-            );
+        if !images
+            .iter()
+            .all(|image| s.depend(image.id, &[swapchain.id]))
+        {
+            // The swapchain was retired while they were listed.
+            for image in &images {
+                s.retire_id(image.id);
+            }
+            return Err(Error::Stale("Swapchain"));
         }
         Ok(images)
     }
@@ -625,6 +651,7 @@ impl Device {
     ///
     /// Out of memory.
     pub fn create_pipeline_cache(&self, data: &[u8]) -> Result<PipelineCache> {
+        self.shared.alive()?;
         let s = &*self.shared;
         let seed = if s.cache_id.matches(data) { data } else { &[] };
         let info = vk::PipelineCacheCreateInfo::default().initial_data(seed);
@@ -647,15 +674,14 @@ impl Device {
     ///
     /// # Errors
     ///
-    /// Out of memory.
-    ///
-    /// # Panics
-    ///
-    /// When `cache` is stale.
+    /// Out of memory; [`Error::Stale`] when `cache` was retired; the device is
+    /// lost.
     pub fn pipeline_cache_data(&self, cache: PipelineCache) -> Result<Vec<u8>> {
-        self.shared.check(&cache);
+        self.shared.alive()?;
+        self.shared.try_check(&cache)?;
         // SAFETY: a live cache of this device; reading it needs no lock.
-        Ok(unsafe { self.shared.raw.get_pipeline_cache_data(cache.raw)? })
+        self.shared
+            .vk(unsafe { self.shared.raw.get_pipeline_cache_data(cache.raw) })
     }
 
     fn register<H: Simple>(&self, raw: H::Raw) -> H {
@@ -668,6 +694,7 @@ impl Shared {
     /// A range for `request`, in the first memory type of its waterfall
     /// with the required flags and room.
     pub fn allocate(&self, request: &Request) -> Result<Allocation> {
+        self.alive()?;
         self.allocator
             .allocate(&self.raw, &self.instance, self.physical, request)
     }
@@ -733,14 +760,19 @@ impl Shared {
         required: u32,
         align: u64,
     ) -> Result<(vk::Buffer, Allocation)> {
-        assert!(size > 0, "empty buffer");
         self.alive()?;
+        if size == 0 {
+            return Err(Error::Invalid("an empty buffer"));
+        }
+        if size > self.limits.max_buffer {
+            return Err(Error::Invalid("a buffer past maxBufferSize"));
+        }
         let info = vk::BufferCreateInfo::default()
             .size(size)
             .usage(usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         // SAFETY: a valid create info without pointers.
-        let raw = unsafe { self.raw.create_buffer(&info, None)? };
+        let raw = self.vk(unsafe { self.raw.create_buffer(&info, None) })?;
         let (mut req, dedicated) = self.buffer_requirements(raw);
         // A mapped range is handed out as `&mut [T]`: aligned for `T` too.
         req.alignment = req.alignment.max(align).max(1);

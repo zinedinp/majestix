@@ -21,18 +21,19 @@ impl Device {
     ///
     /// # Errors
     ///
-    /// The device is lost.
+    /// The device is lost; [`Error::Stale`] when `pool` was retired.
     ///
     /// # Panics
     ///
-    /// When `pool` is stale or the queries run past it.
+    /// When the queries run past `pool`.
     pub fn query_results(
         &self,
         pool: QueryPool,
         first: u32,
         count: u32,
     ) -> Result<Option<Vec<u64>>> {
-        self.shared.check(&pool);
+        self.shared.alive()?;
+        self.shared.try_check(&pool)?;
         assert!(
             pool.contains(first, count),
             "queries {first}+{count} past the pool's {}",

@@ -486,7 +486,7 @@ impl b::Device<Vulkan> for Device {
         offset: u64,
         out: &mut [T],
     ) -> Result<()> {
-        after.wait(std::time::Duration::MAX)?;
+        after.wait(self.shared.wait_bound())?;
         Self::read(self, after, buffer, offset, out)
     }
 

@@ -1,8 +1,6 @@
 //! Recording outside the frames and waiting: [`Device::run_now`], and the
 //! uploads written once at creation that go through it.
 
-use std::time::Duration;
-
 use ash::vk::{self, Handle as _};
 use numerobis::elem::{Pod, as_bytes};
 
@@ -33,11 +31,14 @@ impl Device {
     /// load time, outside the frames. Handles retired meanwhile stay until
     /// it has finished. [`submit`](Self::submit) without the wait; this
     /// takes no lock while recording or waiting either, so threads may
-    /// call it at once.
+    /// call it at once. The wait is bounded by
+    /// [`set_wait_timeout`](Self::set_wait_timeout).
     ///
     /// # Errors
     ///
-    /// Out of memory, or the device is lost.
+    /// Out of memory, or the device is lost;
+    /// [`Error::Timeout`] past the wait timeout (the
+    /// work may still finish).
     ///
     /// # Panics
     ///
@@ -49,7 +50,7 @@ impl Device {
     ) -> Result<R> {
         let (submission, out) =
             self.submit_with(queue, &super::SubmitSync::default(), |rec| Ok(record(rec)))?;
-        submission.wait(Duration::MAX)?;
+        submission.wait(self.shared.wait_bound())?;
         Ok(out)
     }
 
@@ -169,7 +170,9 @@ impl Device {
     ///
     /// # Errors
     ///
-    /// Out of memory, or the device is lost.
+    /// Out of memory, or the device is lost; [`Error::Stale`] when `image` was
+    /// retired; [`Error::Timeout`] past
+    /// [`set_wait_timeout`](Self::set_wait_timeout).
     ///
     /// # Panics
     ///
@@ -183,7 +186,7 @@ impl Device {
         regions: &[vk::BufferImageCopy],
         layout: vk::ImageLayout,
     ) -> Result<()> {
-        self.shared.check(&image);
+        self.shared.try_check(&image)?;
         self.staged(bytes, |staging| {
             self.run_now(queue, |rec| {
                 let write = Scope::new(
@@ -242,7 +245,7 @@ impl Device {
         from: vk::ImageLayout,
         to: vk::ImageLayout,
     ) -> Result<()> {
-        self.shared.check(&image);
+        self.shared.try_check(&image)?;
         self.staged(bytes, |staging| {
             self.run_now(queue, |rec| {
                 rec.copy_into_image(staging, image, regions, from, to);
@@ -273,7 +276,7 @@ impl Device {
         let mut bytes = Vec::with_capacity(uploads.iter().map(|u| u.1.len()).sum());
         let mut regions = Vec::with_capacity(uploads.len());
         for &(image, data, rs) in uploads {
-            self.shared.check(&image);
+            self.shared.try_check(&image)?;
             // A copy from a buffer starts at a multiple of the texel size.
             bytes.resize(bytes.len().next_multiple_of(16), 0);
             let base = bytes.len() as u64;

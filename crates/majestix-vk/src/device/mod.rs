@@ -13,6 +13,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::Duration;
 
 use ash::vk::{self, Handle as _};
 use numerobis::vulkan::alloc::AllocationCount;
@@ -88,6 +89,65 @@ pub(crate) struct Limits {
     pub timestamp_period: f32,
     /// `nonCoherentAtomSize`: what flushes and invalidates align to.
     pub atom: u64,
+    /// `maxMemoryAllocationSize` (Vulkan 1.1): the largest single
+    /// `vkAllocateMemory`; `u64::MAX` where the device doesn't say.
+    pub max_allocation: u64,
+    /// `maxBufferSize` (Vulkan 1.3); `u64::MAX` where the device doesn't
+    /// say.
+    pub max_buffer: u64,
+}
+
+impl Limits {
+    fn new(l: &vk::PhysicalDeviceLimits, max_allocation: u64, max_buffer: u64) -> Self {
+        Self {
+            uniform_align: l.min_uniform_buffer_offset_alignment,
+            storage_align: l.min_storage_buffer_offset_alignment,
+            texel_align: l.min_texel_buffer_offset_alignment,
+            push_constants: l.max_push_constants_size,
+            uniform_range: l.max_uniform_buffer_range,
+            storage_range: l.max_storage_buffer_range,
+            timestamp_period: l.timestamp_period,
+            atom: l.non_coherent_atom_size.max(1),
+            max_allocation,
+            max_buffer,
+        }
+    }
+}
+
+/// `maxMemoryAllocationSize` and `maxBufferSize`, `u64::MAX` for each the
+/// device doesn't report (`vkGetPhysicalDeviceProperties2` is core 1.1,
+/// its entry point null on a 1.0 instance; `maxBufferSize` came in 1.3).
+///
+/// # Safety
+///
+/// `physical` belongs to `instance`.
+unsafe fn size_limits(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+    plan: &Plan,
+) -> (u64, u64) {
+    use numerobis::vulkan::ApiVersion;
+    if plan.app < ApiVersion::V1_1 || plan.api < ApiVersion::V1_1 {
+        return (u64::MAX, u64::MAX);
+    }
+    let four = plan.app >= ApiVersion::V1_3 && plan.api >= ApiVersion::V1_3;
+    let mut three = vk::PhysicalDeviceMaintenance3Properties::default();
+    let mut m4 = vk::PhysicalDeviceMaintenance4Properties::default();
+    let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut three);
+    if four {
+        props = props.push_next(&mut m4);
+    }
+    // SAFETY: a 1.1 instance and device (checked above), `physical` of it
+    // (the caller's promise); the chain holds only core structs of the
+    // versions both speak.
+    unsafe { instance.get_physical_device_properties2(physical, &mut props) };
+    let known = |v: u64| if v == 0 { u64::MAX } else { v };
+    let max_buffer = if four {
+        known(m4.max_buffer_size)
+    } else {
+        u64::MAX
+    };
+    (known(three.max_memory_allocation_size), max_buffer)
 }
 
 struct QueueSlot {
@@ -145,6 +205,9 @@ pub(crate) struct Shared {
     pub submissions: Mutex<submit::Submissions>,
     /// The device is lost: every call that reaches the GPU fails.
     lost: AtomicBool,
+    /// How long the layer's own waits take at most, in nanoseconds
+    /// (`u64::MAX`: for ever); [`Device::set_wait_timeout`].
+    wait_ns: AtomicU64,
     /// The global priority `vkCreateDevice` took, where one was asked for.
     priority: OnceLock<numerobis::vulkan::GlobalPriority>,
     /// What has to outlive the device (its instance, the surfaces it
@@ -254,11 +317,14 @@ impl Device {
             ash::ext::host_query_reset::Device::new(instance, &device)
         });
         let l = &properties.limits;
+        // SAFETY: `physical` belongs to `instance` (the caller's promise).
+        let (max_allocation, max_buffer) = unsafe { size_limits(instance, physical, &plan) };
         let allocator = Allocator::new(
             memory,
             &plan,
             l.max_memory_allocation_count,
             l.buffer_image_granularity,
+            max_allocation,
         );
         let id = NEXT_DEVICE.fetch_add(1, SeqCst);
         Ok(Self {
@@ -276,16 +342,7 @@ impl Device {
                 debug: OnceLock::new(),
                 external: Mutex::new(()),
                 allocator,
-                limits: Limits {
-                    uniform_align: l.min_uniform_buffer_offset_alignment,
-                    storage_align: l.min_storage_buffer_offset_alignment,
-                    texel_align: l.min_texel_buffer_offset_alignment,
-                    push_constants: l.max_push_constants_size,
-                    uniform_range: l.max_uniform_buffer_range,
-                    storage_range: l.max_storage_buffer_range,
-                    timestamp_period: l.timestamp_period,
-                    atom: l.non_coherent_atom_size.max(1),
-                },
+                limits: Limits::new(l, max_allocation, max_buffer),
                 cache_id: CacheId {
                     vendor: properties.vendor_id,
                     device: properties.device_id,
@@ -305,6 +362,7 @@ impl Device {
                 queues: slots,
                 submissions: Mutex::new(submit::Submissions::default()),
                 lost: AtomicBool::new(false),
+                wait_ns: AtomicU64::new(u64::MAX),
                 priority: OnceLock::new(),
                 owners: Mutex::new(Vec::new()),
                 parked: Mutex::new(Vec::new()),
@@ -413,6 +471,39 @@ impl Device {
         if let Some(p) = granted {
             let _ = self.shared.priority.set(p);
         }
+    }
+
+    /// `maxBufferSize` (Vulkan 1.3): no buffer is larger. `None` where the
+    /// device doesn't say.
+    #[must_use]
+    pub fn max_buffer_size(&self) -> Option<u64> {
+        Some(self.shared.limits.max_buffer).filter(|&m| m != u64::MAX)
+    }
+
+    /// `maxMemoryAllocationSize` (Vulkan 1.1): no buffer or image is
+    /// larger, and no memory block. `None` where the device doesn't say.
+    #[must_use]
+    pub fn max_allocation_size(&self) -> Option<u64> {
+        Some(self.shared.limits.max_allocation).filter(|&m| m != u64::MAX)
+    }
+
+    /// How long the waits the layer makes itself may take: those of
+    /// [`run_now`](Self::run_now) (and so of `create_buffer_zeroed`,
+    /// `create_buffer_init`, `upload_image(s)` and `update_image`), and a
+    /// submission's wait on an earlier one it can't order on the GPU.
+    /// Past it they fail with [`Error::Timeout`] (the work may still
+    /// finish). `None`, the default, waits for ever.
+    pub fn set_wait_timeout(&self, timeout: Option<Duration>) {
+        let ns = timeout.map_or(u64::MAX, |t| {
+            u64::try_from(t.as_nanos()).unwrap_or(u64::MAX)
+        });
+        self.shared.wait_ns.store(ns, SeqCst);
+    }
+
+    /// What [`set_wait_timeout`](Self::set_wait_timeout) set.
+    #[must_use]
+    pub fn wait_timeout(&self) -> Option<Duration> {
+        self.shared.wait_timeout()
     }
 
     /// How much device-local memory the device may take, and what an
@@ -680,6 +771,19 @@ impl Shared {
         }
     }
 
+    /// [`Device::set_wait_timeout`]'s bound; `None` for ever.
+    pub fn wait_timeout(&self) -> Option<Duration> {
+        match self.wait_ns.load(SeqCst) {
+            u64::MAX => None,
+            ns => Some(Duration::from_nanos(ns)),
+        }
+    }
+
+    /// A wait as long as [`wait_timeout`](Self::wait_timeout) allows.
+    pub fn wait_bound(&self) -> Duration {
+        self.wait_timeout().unwrap_or(Duration::MAX)
+    }
+
     /// The layer's error for `e`, marking the device lost on
     /// `ERROR_DEVICE_LOST`.
     pub fn note(&self, e: vk::Result) -> Error {
@@ -688,6 +792,12 @@ impl Shared {
             self.lost.store(true, SeqCst);
         }
         e
+    }
+
+    /// `r` in the layer's error, through [`note`](Self::note): every
+    /// Vulkan call goes through here, so a lost device is never missed.
+    pub fn vk<T>(&self, r: ash::prelude::VkResult<T>) -> Result<T> {
+        r.map_err(|e| self.note(e))
     }
 
     /// Makes this device's frame ring one of `count` slots. Under the
