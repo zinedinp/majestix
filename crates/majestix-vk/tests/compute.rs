@@ -1824,3 +1824,58 @@ fn stale_handles_and_bad_sizes_are_errors() {
         assert!(!d.is_lost());
     });
 }
+
+/// A compressed image takes uploads on whole blocks (or up to its edge)
+/// only.
+#[test]
+fn uploads_off_the_blocks_are_invalid() {
+    use majestix_core::desc::{BlockFormat, TextureUsage};
+    both(|gpu| {
+        let d = gpu.device();
+        if !d.supports_block(BlockFormat::Bc1RgbaUnorm, TextureUsage::COPY_DST) {
+            return;
+        }
+        let image = d
+            .create_image(&ImageDesc::d2(
+                vk::Format::BC1_RGBA_UNORM_BLOCK,
+                10,
+                6,
+                vk::ImageUsageFlags::TRANSFER_DST,
+            ))
+            .unwrap();
+        let region = |x: i32, y: i32, width: u32, height: u32| vk::BufferImageCopy {
+            image_subresource: vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+            image_offset: vk::Offset3D { x, y, z: 0 },
+            image_extent: vk::Extent3D {
+                width,
+                height,
+                depth: 1,
+            },
+            ..Default::default()
+        };
+        let data = [0u8; 64];
+        let kept = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+        let invalid = |r: majestix_vk::Result<()>| matches!(r, Err(Error::Invalid(_)));
+        let good = [region(4, 0, 4, 4), region(8, 4, 2, 2), region(0, 0, 10, 6)];
+        for r in good {
+            let regions = [r];
+            let mut uploads = d.uploads();
+            assert!(uploads.image(image, &data, &regions, kept).is_ok(), "{r:?}");
+        }
+        for r in [region(2, 0, 4, 4), region(0, 0, 3, 4), region(4, 2, 4, 4)] {
+            let regions = [r];
+            let mut uploads = d.uploads();
+            assert!(
+                invalid(uploads.image(image, &data, &regions, kept).map(|_| ())),
+                "{r:?}"
+            );
+        }
+        d.retire(image);
+        d.wait_idle().unwrap();
+    });
+}

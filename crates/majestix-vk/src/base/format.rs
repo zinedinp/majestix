@@ -2,7 +2,7 @@
 //! and texels of one block of an aspect in a buffer.
 
 use ash::vk;
-use majestix_core::desc::Format;
+use majestix_core::desc::{BlockFormat, Format};
 use numerobis::vulkan::format as nf;
 
 pub use nf::Block;
@@ -136,6 +136,12 @@ pub fn to_desc(format: vk::Format) -> Option<Format> {
     Format::ALL.into_iter().find(|&f| from_desc(f) == format)
 }
 
+/// The `VkFormat` of a block-compressed format: its code is one.
+#[must_use]
+pub const fn from_block(format: BlockFormat) -> vk::Format {
+    vk::Format::from_raw(format.vk_code().cast_signed())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,6 +247,41 @@ mod tests {
                     "{f:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn codes_are_the_vk_formats() {
+        use majestix_core::desc::{Family, Format as F};
+        for f in F::ALL {
+            assert_eq!(f.vk_code().cast_signed(), from_desc(f).as_raw(), "{f:?}");
+        }
+        for &b in BlockFormat::ALL {
+            let vk = from_block(b);
+            let name = format!("{vk:?}");
+            assert!(name.ends_with("_BLOCK"), "{b:?} is {name}");
+            let prefix = match b.family() {
+                Family::Bc => "BC",
+                Family::Etc2 => {
+                    if name.starts_with("EAC") {
+                        "EAC"
+                    } else {
+                        "ETC2"
+                    }
+                }
+                Family::AstcLdr => "ASTC",
+                _ => unreachable!(),
+            };
+            assert!(name.starts_with(prefix), "{b:?} is {name}");
+            assert_eq!(b.is_srgb(), name.contains("SRGB"), "{b:?} is {name}");
+            let block = block(vk, vk::ImageAspectFlags::COLOR).expect("in the table");
+            let ours = b.block();
+            assert_eq!(
+                (block.bytes, block.width, block.height),
+                (ours.bytes, ours.width, ours.height),
+                "{b:?}"
+            );
+            assert_eq!(aspect(vk), vk::ImageAspectFlags::COLOR);
         }
     }
 }

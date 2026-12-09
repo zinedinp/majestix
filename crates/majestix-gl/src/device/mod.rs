@@ -16,6 +16,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use glow::HasContext;
+use majestix_core::desc::{BlockFormat, Family};
 use majestix_core::{Id, Registry};
 use numerobis::gl::{Api, Capability, GlVersion, Identity, Limits, Offer, Plan, VersionInfo};
 
@@ -73,6 +74,66 @@ struct Shared {
     /// The read and draw framebuffers of copies, clears and reads: made
     /// at the first, kept (a name and a driver object per use otherwise).
     scratch: Cell<Option<[glow::NativeFramebuffer; 2]>>,
+    compression: Compression,
+}
+
+/// Which block-compressed formats the context samples, from its version
+/// and extensions (not capabilities of numerobis's: its list is closed).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[expect(clippy::struct_excessive_bools, reason = "one flag per family")]
+pub(crate) struct Compression {
+    /// BC1 to BC3 (S3TC), and their sRGB forms.
+    pub s3tc: bool,
+    pub s3tc_srgb: bool,
+    /// BC4, BC5.
+    pub rgtc: bool,
+    /// BC6H, BC7.
+    pub bptc: bool,
+    /// ETC2 and EAC: ES 3.0 and GL 4.3 have them (desktop drivers often
+    /// decode them on the CPU).
+    pub etc2: bool,
+    /// ASTC LDR.
+    pub astc: bool,
+}
+
+impl Compression {
+    fn of(version: GlVersion, extensions: &[String]) -> Self {
+        let has = |ext: &str| extensions.iter().any(|e| e == ext);
+        let gl =
+            |major, minor| version.api == Api::Gl && version.at_least(GlVersion::gl(major, minor));
+        let es =
+            |major, minor| version.api == Api::Es && version.at_least(GlVersion::es(major, minor));
+        let s3tc = has("GL_EXT_texture_compression_s3tc");
+        Self {
+            s3tc,
+            s3tc_srgb: s3tc
+                && (version.api == Api::Gl && has("GL_EXT_texture_sRGB")
+                    || has("GL_EXT_texture_compression_s3tc_srgb")),
+            rgtc: gl(3, 0)
+                || has("GL_ARB_texture_compression_rgtc")
+                || has("GL_EXT_texture_compression_rgtc"),
+            bptc: gl(4, 2)
+                || has("GL_ARB_texture_compression_bptc")
+                || has("GL_EXT_texture_compression_bptc"),
+            etc2: es(3, 0) || gl(4, 3) || has("GL_ARB_ES3_compatibility"),
+            astc: es(3, 2) || has("GL_KHR_texture_compression_astc_ldr"),
+        }
+    }
+
+    /// Whether it samples `format`.
+    pub fn takes(self, format: BlockFormat) -> bool {
+        let code = format.vk_code();
+        match format.family() {
+            Family::Bc if code <= BlockFormat::Bc3Srgb.vk_code() => {
+                self.s3tc && (!format.is_srgb() || self.s3tc_srgb)
+            }
+            Family::Bc if code <= BlockFormat::Bc5Snorm.vk_code() => self.rgtc,
+            Family::Bc => self.bptc,
+            Family::Etc2 => self.etc2,
+            Family::AstcLdr => self.astc,
+            _ => false,
+        }
+    }
 }
 
 /// What the driver calls itself: `GL_VENDOR`, `GL_RENDERER`, `GL_VERSION`.
@@ -152,6 +213,7 @@ impl Device {
         policy::fill_architecture(&mut identity);
         let extensions: Vec<String> = gl.supported_extensions().iter().cloned().collect();
         let limits = limits(&gl, info.version, &extensions);
+        let compression = Compression::of(info.version, &extensions);
         let offer =
             Offer::new(info, identity, extensions.iter().map(String::as_str)).with_limits(limits);
         // Sync is the floor's own (GL 3.2, GLES 3.0); an empty list would
@@ -193,12 +255,17 @@ impl Device {
                     version,
                 },
                 scratch: Cell::new(None),
+                compression,
             }),
         })
     }
 
     pub(crate) fn gl(&self) -> &glow::Context {
         &self.shared.gl
+    }
+
+    pub(crate) fn compression(&self) -> Compression {
+        self.shared.compression
     }
 
     /// The video memory left, where the driver tells: through

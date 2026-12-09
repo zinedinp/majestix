@@ -46,6 +46,9 @@ pub enum Kind {
     /// Freed to its pool (the slot's `owner`).
     DescriptorSet,
     BufferView,
+    /// A range of device memory of its own (sparse pages): nothing to
+    /// destroy, the range freed to its block (the slot's `owner`).
+    Memory,
 }
 
 impl majestix_core::Kind for Kind {
@@ -60,7 +63,7 @@ impl majestix_core::Kind for Kind {
 
 impl Kind {
     pub(crate) fn from_u8(v: u8) -> Self {
-        const ALL: [Kind; 20] = [
+        const ALL: [Kind; 21] = [
             Kind::Buffer,
             Kind::Image,
             Kind::SwapchainImage,
@@ -81,6 +84,7 @@ impl Kind {
             Kind::Swapchain,
             Kind::DescriptorSet,
             Kind::BufferView,
+            Kind::Memory,
         ];
         ALL[usize::from(v) - 1]
     }
@@ -94,7 +98,8 @@ impl Kind {
             Self::PipelineLayout | Self::RenderPass | Self::ShaderModule => 2,
             Self::DescriptorSetLayout | Self::Sampler => 3,
             Self::SwapchainImage | Self::Image | Self::Buffer => 4,
-            Self::Swapchain => 5,
+            // Memory after what may be bound to it.
+            Self::Swapchain | Self::Memory => 5,
             Self::Semaphore | Self::Fence | Self::Event | Self::QueryPool => 6,
         }
     }

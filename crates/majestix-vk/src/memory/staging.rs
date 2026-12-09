@@ -2,6 +2,7 @@
 //! what a frame needs and given back after a while of needing little.
 
 use ash::vk;
+use majestix_core::image::Sink;
 
 use crate::base::handle::Buffer;
 use crate::device::Device;
@@ -174,6 +175,43 @@ impl Staging {
         mapped.write_slice(frame, at, bytes);
         self.at = end;
         Some((mapped.buffer(), mapped.offset(slot) + at as u64))
+    }
+
+    /// `len` bytes that `fill` writes straight into `frame`'s buffer, at
+    /// the next offset in the buffer that is a multiple of `align` (any,
+    /// not only a power of two): the buffer and offset to copy from.
+    /// `Ok(None)` when [`prepare`](Self::prepare) left too little room;
+    /// on `fill`'s error the bytes stay taken until the slot comes round.
+    ///
+    /// # Errors
+    ///
+    /// What `fill` returns.
+    pub fn push_with<E>(
+        &mut self,
+        frame: &Frame<'_>,
+        len: usize,
+        align: usize,
+        fill: impl FnOnce(&mut Sink<'_>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<Option<(Buffer, u64)>, E> {
+        let slot = frame.slot();
+        let Some(mapped) = self.slots[slot.index() as usize].as_mut() else {
+            return Ok(None);
+        };
+        // Aligned in the buffer, where the copy reads: the slot's range
+        // starts at a multiple of a power of two, not of 48.
+        let base = mapped.offset(slot);
+        let Some(at) = (base + self.at as u64)
+            .checked_next_multiple_of(align.max(1) as u64)
+            .and_then(|abs| usize::try_from(abs - base).ok())
+        else {
+            return Ok(None);
+        };
+        let Some(end) = at.checked_add(len).filter(|&end| end <= mapped.len()) else {
+            return Ok(None);
+        };
+        self.at = end;
+        mapped.write_with(frame, at, len, fill)?;
+        Ok(Some((mapped.buffer(), base + at as u64)))
     }
 
     /// Bytes held in staging buffers now, for an F3 line.

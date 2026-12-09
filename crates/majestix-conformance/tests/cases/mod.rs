@@ -7,6 +7,8 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+mod texture;
+
 use majestix_core::backend::{
     Arena, Backend, Barrier, Commands, Compute, Device, Features, Frame, Frames, Graphics, InPass,
     Mapped, Recording, Resource, Shader, Slot, Staging, Submission, View,
@@ -54,7 +56,7 @@ type Case<B> = (
     fn(&<B as Backend>::Device, &mut <B as Backend>::Frames) -> bool,
 );
 
-fn cases<B: Shaders>() -> [Case<B>; 11] {
+fn cases<B: Shaders>() -> [Case<B>; 16] {
     [
         ("rows and push constants", rows_and_push_constants::<B>),
         ("textures through sets", textures_through_sets::<B>),
@@ -73,6 +75,14 @@ fn cases<B: Shaders>() -> [Case<B>; 11] {
             "submissions outside the frames",
             submissions_outside_frames::<B>,
         ),
+        ("a file into a texture", texture::a_file_into_a_texture::<B>),
+        ("images staged in a frame", texture::staged_in_a_frame::<B>),
+        (
+            "many uploads outside the frames",
+            texture::many_uploads_outside_frames::<B>,
+        ),
+        ("compressed blocks", texture::compressed_blocks::<B>),
+        ("streamed up and down", texture::streamed_up_and_down::<B>),
     ]
 }
 

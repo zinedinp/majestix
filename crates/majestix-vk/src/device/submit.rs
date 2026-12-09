@@ -86,6 +86,9 @@ struct Ticket {
     queue: usize,
     /// The epoch pinned while it may run.
     epoch: u64,
+    /// Later command buffers on its queue are ordered behind it by a
+    /// barrier: not so for sparse binding, which only semaphores order.
+    ordered: bool,
     /// Seen finished (or the device lost): unpinned, its kit free to go
     /// back once nothing waits on its fence.
     done: AtomicBool,
@@ -265,7 +268,7 @@ impl Submission {
             Wait::None
         } else if let Some(point) = self.timeline() {
             Wait::Timeline(point)
-        } else if ticket.queue == queue {
+        } else if ticket.queue == queue && ticket.ordered {
             Wait::Barrier
         } else {
             Wait::Cpu
@@ -459,6 +462,7 @@ impl Device {
             kit,
             queue: queue.index,
             epoch,
+            ordered: true,
             done: AtomicBool::new(false),
         });
         lock(&s.submissions).in_flight.push(ticket.clone());
@@ -489,6 +493,110 @@ impl Device {
             },
             out,
         ))
+    }
+
+    /// Binds and unbinds memory of sparse images on `queue`
+    /// (`vkQueueBindSparse`) after `after`: a [`Submission`] like any,
+    /// which later work waits for (on the GPU with timeline semaphores,
+    /// else on the CPU: a barrier doesn't order sparse binding).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a queue without sparse binding or a
+    /// submission of another device; the device lost; out of memory.
+    ///
+    /// # Panics
+    ///
+    /// When `queue` is another device's.
+    pub(crate) fn bind_sparse(
+        &self,
+        queue: &Queue,
+        after: &[&Submission],
+        images: &[vk::SparseImageMemoryBindInfo<'_>],
+        opaque: &[vk::SparseImageOpaqueMemoryBindInfo<'_>],
+    ) -> Result<Submission> {
+        let s = &*self.shared;
+        assert!(
+            Arc::ptr_eq(&queue.shared, &self.shared),
+            "queue of another device"
+        );
+        s.alive()?;
+        // SAFETY: the device's physical device.
+        let families = unsafe {
+            s.instance
+                .get_physical_device_queue_family_properties(s.physical)
+        };
+        let sparse = families
+            .get(queue.family() as usize)
+            .is_some_and(|f| f.queue_flags.contains(vk::QueueFlags::SPARSE_BINDING));
+        if !sparse {
+            return Err(Error::Invalid("a queue without sparse binding"));
+        }
+        let mut timeline_waits = Vec::new();
+        for &earlier in after {
+            if earlier.device_id() != s.id {
+                return Err(Error::Invalid("a submission of another device"));
+            }
+            match earlier.wait_from(queue.index) {
+                Wait::None => {}
+                Wait::Timeline(point) => {
+                    timeline_waits.push((point, vk::PipelineStageFlags::ALL_COMMANDS));
+                }
+                // Binding isn't ordered behind command buffers.
+                Wait::Barrier | Wait::Cpu => earlier.wait(s.wait_bound())?,
+            }
+        }
+        let mut kit = s.take_kit(queue.family())?;
+        kit.value += 1;
+        let epoch = s.pin_submission();
+        let guard = Unsubmitted {
+            shared: s,
+            kit,
+            epoch,
+        };
+        let batch = Batch::new(
+            &timeline_waits,
+            &[],
+            (kit.timeline != vk::Semaphore::null()).then_some((kit.timeline, kit.value)),
+            &[],
+        );
+        let mut values = batch.values();
+        let (waits, signals) = batch.semaphores();
+        let mut info = vk::BindSparseInfo::default()
+            .wait_semaphores(waits)
+            .signal_semaphores(signals)
+            .image_binds(images)
+            .image_opaque_binds(opaque);
+        if batch.timelines {
+            info = info.push_next(&mut values);
+        }
+        let ticket = Arc::new(Ticket {
+            kit,
+            queue: queue.index,
+            epoch,
+            ordered: false,
+            done: AtomicBool::new(false),
+        });
+        lock(&s.submissions).in_flight.push(ticket.clone());
+        let submitted = queue.with_raw(|q| {
+            // SAFETY: live sparse images of this device and memory of it
+            // (the callers' promise), the kit's fence unsignalled and not
+            // in use, the timeline values in a chain that lives across the
+            // call; the queue is locked.
+            unsafe { s.raw.queue_bind_sparse(q, &[info], kit.fence) }
+        });
+        if let Err(e) = submitted {
+            let e = s.note(e);
+            lock(&s.submissions)
+                .in_flight
+                .retain(|t| !Arc::ptr_eq(t, &ticket));
+            return Err(e);
+        }
+        std::mem::forget(guard);
+        Ok(Submission {
+            shared: self.shared.clone(),
+            ticket: Some(ticket),
+        })
     }
 
     /// How many submissions are in flight, or done and still held.
@@ -550,6 +658,12 @@ impl Batch {
             .wait_semaphores(&self.waits[..])
             .wait_dst_stage_mask(&self.stages[..])
             .signal_semaphores(&self.signals[..])
+    }
+
+    /// The semaphores waited for and signalled, for a batch other than a
+    /// submit (sparse binding).
+    pub fn semaphores(&self) -> (&[vk::Semaphore], &[vk::Semaphore]) {
+        (&self.waits[..], &self.signals[..])
     }
 
     /// The timeline values, to chain when [`timelines`](Self::timelines).

@@ -10,10 +10,10 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/zinedinp/majestix"
 
 [workspace.dependencies]
-majestix-core = { version = "^0.5.0", path = "crates/majestix-core" }
+majestix-core = { version = "^0.5.1", path = "crates/majestix-core" }
 ash = "0.38.0"
 glow = "0.18.0"
-numerobis = { version = "^0.10.0", default-features = false }
+numerobis = { version = "^0.10.2", default-features = false }
 keinbonus = { version = "^0.2.0", default-features = false }
 
 # The project's standard: clippy::pedantic, with the exceptions reasoned

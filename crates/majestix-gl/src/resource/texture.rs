@@ -1,7 +1,11 @@
 //! Textures and samplers: made, filled and read back.
 
 use glow::HasContext;
-use majestix_core::desc::{Dimension, Extent, Format, Region, SamplerDesc, TextureDesc};
+use majestix_core::desc::{
+    BlockFormat, Dimension, Extent, Format, PixelFormat, Priority, Region, SamplerDesc,
+    TextureDesc, TextureUsage,
+};
+use majestix_core::image::Layout;
 use numerobis::gl::Capability;
 
 use crate::convert::{self, int32};
@@ -20,6 +24,57 @@ impl Device {
     /// With a zero side, level or layer count, or a cube without six
     /// layers.
     pub fn create_texture(&self, desc: &TextureDesc) -> Result<Texture> {
+        self.make_texture(desc, None)
+    }
+
+    /// Whether textures of the block-compressed `format` can be made for
+    /// `usage`: the context samples it (by version and extensions), has
+    /// immutable storage (`glTexStorage`), and `usage` asks for no more
+    /// than sampling and copies into it (GL reads compressed textures
+    /// back through no framebuffer).
+    #[must_use]
+    pub fn supports_block(&self, format: BlockFormat, usage: TextureUsage) -> bool {
+        (TextureUsage::SAMPLED | TextureUsage::COPY_DST).contains(usage)
+            && self.has(Capability::TextureStorage)
+            && self.compression().takes(format)
+            && crate::convert::compressed(format).is_some()
+    }
+
+    /// A texture for images of `layout`, of a texel or a block-compressed
+    /// format; `Ok(None)` where the context doesn't take the format for
+    /// `usage` ([`supports`](Self::supports),
+    /// [`supports_block`](Self::supports_block)). The priority is a hint
+    /// GL has no use for.
+    ///
+    /// # Errors
+    ///
+    /// As [`create_texture`](Self::create_texture).
+    pub fn create_texture_for(
+        &self,
+        layout: &Layout,
+        usage: TextureUsage,
+        priority: Priority,
+    ) -> Result<Option<Texture>> {
+        let (format, block) = match layout.format() {
+            PixelFormat::Texel(f) if self.supports(f, usage) => (f, None),
+            PixelFormat::Block(b) if self.supports_block(b, usage) => (b.decoded(), Some(b)),
+            _ => return Ok(None),
+        };
+        let desc = TextureDesc {
+            format,
+            extent: layout.extent(),
+            mips: layout.mips(),
+            layers: layout.layers(),
+            dimension: layout.dimension(),
+            usage,
+            priority,
+        };
+        self.make_texture(&desc, block).map(Some)
+    }
+
+    /// A texture of `desc`, holding `block` where given (which then needs
+    /// immutable storage: `supports_block` checked it).
+    fn make_texture(&self, desc: &TextureDesc, block: Option<BlockFormat>) -> Result<Texture> {
         let e = desc.extent;
         assert!(
             e.width > 0 && e.height > 0 && e.depth > 0 && desc.mips > 0 && desc.layers > 0,
@@ -31,6 +86,7 @@ impl Device {
         );
         let target = handle::target(desc.dimension);
         let t = convert::texel(desc.format);
+        let internal = block.and_then(convert::compressed).unwrap_or(t.internal);
         // SAFETY: a fresh name, its storage defined level by level.
         let raw = unsafe {
             let raw = self.gl().create_texture().map_err(Error::Create)?;
@@ -40,7 +96,7 @@ impl Device {
             let storage = self.has(Capability::TextureStorage);
             match desc.dimension {
                 Dimension::D2 | Dimension::Cube if storage => {
-                    self.gl().tex_storage_2d(target, levels, t.internal, w, h);
+                    self.gl().tex_storage_2d(target, levels, internal, w, h);
                 }
                 Dimension::D2Array | Dimension::D3 if storage => {
                     let depth = if desc.dimension == Dimension::D3 {
@@ -49,7 +105,7 @@ impl Device {
                         desc.layers
                     };
                     self.gl()
-                        .tex_storage_3d(target, levels, t.internal, w, h, int32(depth));
+                        .tex_storage_3d(target, levels, internal, w, h, int32(depth));
                 }
                 _ => self.define_levels(desc, &t),
             }
@@ -62,6 +118,7 @@ impl Device {
             raw,
             id: self.insert(Kind::Texture, raw.0),
             format: desc.format,
+            block,
             extent: e,
             mips: desc.mips,
             layers: desc.layers,
@@ -176,7 +233,7 @@ impl Device {
     pub fn write_texture(&self, texture: Texture, region: Region, bytes: &[u8]) {
         self.check(texture.id, "texture");
         check_region(texture, region);
-        let expected = texel_bytes(texture.format, region.extent);
+        let expected = region_bytes(texture, region.extent);
         assert_eq!(bytes.len() as u64, expected, "texel bytes for {region:?}");
         // SAFETY: a live texture, the region checked against it.
         unsafe {
@@ -269,6 +326,11 @@ pub(crate) unsafe fn read_pixels(
     region: Region,
     data: glow::PixelPackData<'_>,
 ) {
+    assert!(
+        texture.block.is_none(),
+        "reading back a {:?} texture: GL reads compressed textures through no framebuffer",
+        texture.block
+    );
     let t = convert::texel(texture.format);
     let layer = if texture.dimension == Dimension::D3 {
         region.z
@@ -318,6 +380,19 @@ pub(crate) unsafe fn read_pixels(
     }
 }
 
+/// The bytes of a box of `extent` texels of `texture`, tightly packed:
+/// whole blocks of a compressed one.
+pub(crate) fn region_bytes(texture: Texture, extent: Extent) -> u64 {
+    match texture.block {
+        Some(b) => {
+            let block = b.block();
+            let (x, y) = block.count(extent.width, extent.height);
+            u64::from(x) * u64::from(y) * u64::from(block.bytes) * u64::from(extent.depth)
+        }
+        None => texel_bytes(texture.format, extent),
+    }
+}
+
 /// The bytes of `extent` texels of `format`, tightly packed.
 pub(crate) fn texel_bytes(format: majestix_core::desc::Format, extent: Extent) -> u64 {
     u64::from(format.bytes())
@@ -339,6 +414,11 @@ pub(crate) unsafe fn sub_image(
     region: Region,
     data: glow::PixelUnpackData<'_>,
 ) {
+    if let Some(internal) = texture.block.and_then(convert::compressed) {
+        // SAFETY: as the caller vouches.
+        unsafe { compressed_sub_image(gl, texture, region, internal, &data) };
+        return;
+    }
     let t = convert::texel(texture.format);
     let target = handle::target(texture.dimension);
     let extent = region.extent;
@@ -378,6 +458,66 @@ pub(crate) unsafe fn sub_image(
     }
 }
 
+/// `glCompressedTexSubImage` of `region` (on whole blocks: checked) of a
+/// compressed texture, its blocks tight in `data`.
+///
+/// # Safety
+///
+/// As [`sub_image`].
+unsafe fn compressed_sub_image(
+    gl: &glow::Context,
+    texture: Texture,
+    region: Region,
+    internal: u32,
+    data: &glow::PixelUnpackData<'_>,
+) {
+    let bytes = u32::try_from(region_bytes(texture, region.extent)).expect("a region under 4 GiB");
+    let pixels = match data {
+        &glow::PixelUnpackData::BufferOffset(at) => {
+            glow::CompressedPixelUnpackData::BufferRange(at..at + bytes)
+        }
+        &glow::PixelUnpackData::Slice(Some(slice)) => glow::CompressedPixelUnpackData::Slice(slice),
+        glow::PixelUnpackData::Slice(None) => return,
+    };
+    let target = handle::target(texture.dimension);
+    let extent = region.extent;
+    let (x, y) = (int32(region.x), int32(region.y));
+    let (width, height) = (int32(extent.width), int32(extent.height));
+    let level = int32(region.mip);
+    // SAFETY: as the caller vouches.
+    unsafe {
+        gl.bind_texture(target, Some(texture.raw));
+        match texture.dimension {
+            Dimension::D2 => {
+                gl.compressed_tex_sub_image_2d(
+                    target, level, x, y, width, height, internal, pixels,
+                );
+            }
+            Dimension::Cube => gl.compressed_tex_sub_image_2d(
+                glow::TEXTURE_CUBE_MAP_POSITIVE_X + region.layer,
+                level,
+                x,
+                y,
+                width,
+                height,
+                internal,
+                pixels,
+            ),
+            Dimension::D2Array | Dimension::D3 => {
+                let (z, depth) = if texture.dimension == Dimension::D3 {
+                    (int32(region.z), int32(extent.depth))
+                } else {
+                    (int32(region.layer), 1)
+                };
+                gl.compressed_tex_sub_image_3d(
+                    target, level, x, y, z, width, height, depth, internal, pixels,
+                );
+            }
+        }
+        gl.bind_texture(target, None);
+    }
+}
+
 /// Panics unless `region` lies in `texture`.
 pub(crate) fn check_region(texture: Texture, region: Region) {
     assert!(
@@ -402,6 +542,16 @@ pub(crate) fn check_region(texture: Texture, region: Region) {
         "{region:?} outside mip {} of {m:?}",
         region.mip
     );
+    if let Some(block) = texture.block {
+        let b = block.block();
+        let on = |at: u32, len: u32, side: u32, step: u32| {
+            at.is_multiple_of(step) && (len.is_multiple_of(step) || at + len == side)
+        };
+        assert!(
+            on(region.x, e.width, m.width, b.width) && on(region.y, e.height, m.height, b.height),
+            "{region:?} of a {block:?} texture not on whole blocks"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -414,6 +564,7 @@ mod tests {
             raw: glow::NativeTexture(std::num::NonZeroU32::MIN),
             id: majestix_core::Id::from_parts(0, 0, 1),
             format: Format::Rgba8Unorm,
+            block: None,
             extent,
             mips,
             layers: 1,

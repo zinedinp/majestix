@@ -4,9 +4,10 @@ use numerobis::elem::Pod;
 
 use super::{Backend, Compute, Features, Graphics, Resource, Result, Slot, View};
 use crate::desc::{
-    BufferDesc, BufferUsage, Filter, Format, LayoutEntry, Memory, PassDesc, Priority, SamplerDesc,
-    TextureDesc, TextureUsage,
+    BlockFormat, BufferDesc, BufferUsage, Filter, Format, LayoutEntry, Memory, PassDesc, Priority,
+    SamplerDesc, TextureDesc, TextureUsage,
 };
+use crate::image::{Layout, Sink};
 
 /// GPU memory for this process, summed over the device's own memory (not
 /// host memory the GPU reaches).
@@ -259,5 +260,78 @@ pub trait Device<B: Backend>: Clone {
     /// what to size caches and streaming by. `None` where it doesn't.
     fn memory_budget(&self) -> Option<Budget> {
         None
+    }
+
+    /// Whether textures of the block-compressed `format` take `usage`
+    /// here: what to load of an asset in several encodings. `false` by
+    /// default.
+    fn supports_block(&self, format: BlockFormat, usage: TextureUsage) -> bool {
+        let _ = (format, usage);
+        false
+    }
+
+    /// The longest side a 2D texture may have. By default 2048, what
+    /// OpenGL ES 3.0 grants at least; the backends tell theirs.
+    fn max_texture_side(&self) -> u32 {
+        2048
+    }
+
+    /// A texture for images of `layout`, of a texel or a block format;
+    /// `Ok(None)` where the device doesn't take its format for `usage`
+    /// (load another encoding). By default texel formats only, through
+    /// [`create_texture`](Self::create_texture).
+    ///
+    /// # Errors
+    ///
+    /// As [`create_texture`](Self::create_texture).
+    fn create_texture_for(
+        &self,
+        layout: &Layout,
+        usage: TextureUsage,
+        priority: Priority,
+    ) -> Result<Option<B::Texture>, B> {
+        match layout.texture_desc(usage) {
+            Some(desc) if self.supports(desc.format, usage) => self
+                .create_texture(&TextureDesc { priority, ..desc })
+                .map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    /// Uploads outside the frames: `len` bytes that `fill` writes straight
+    /// into host memory a copy reads (at a multiple of `align`, which may
+    /// be any), then `record` records with that buffer and offset, and
+    /// it is submitted after `after`, without waiting. `fill`'s error
+    /// calls it off: nothing is submitted.
+    ///
+    /// The default fills a `Vec`, writes it into an upload buffer of its
+    /// own and retires that after the submission; the backends write in
+    /// place, into their staging ring.
+    ///
+    /// # Errors
+    ///
+    /// What `fill` or `record` return; out of memory; the device was lost.
+    fn upload_with<E: From<B::Error>>(
+        &self,
+        after: &[&B::Submission],
+        len: u64,
+        align: u64,
+        fill: impl FnOnce(&mut Sink<'_>) -> std::result::Result<(), E>,
+        record: impl FnOnce(&mut B::Recording<'_>, B::Buffer, u64) -> Result<(), B>,
+    ) -> std::result::Result<B::Submission, E> {
+        let _ = align;
+        let size = usize::try_from(len).unwrap_or(usize::MAX);
+        let mut bytes = vec![0; size];
+        fill(&mut Sink::new(&mut bytes))?;
+        let buffer = self.create_buffer(&BufferDesc {
+            memory: Memory::Upload,
+            ..BufferDesc::new(len.max(4), BufferUsage::COPY_SRC)
+        })?;
+        let submitted = self
+            .write(buffer, 0, &bytes)
+            .and_then(|()| self.submit(after, |rec| record(rec, buffer, 0)));
+        // Freed once the submission is done.
+        self.retire_buffer(buffer);
+        Ok(submitted?)
     }
 }

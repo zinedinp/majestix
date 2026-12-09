@@ -115,7 +115,7 @@ impl Recording<'_> {
         texture::check_region(dst, region);
         src.check_range(
             offset,
-            texture::texel_bytes(dst.format, region.extent),
+            texture::region_bytes(dst, region.extent),
             "copy from",
         );
         let gl = device.gl();
@@ -221,6 +221,10 @@ impl Recording<'_> {
         device.check(src.id, "texture");
         device.check(dst.id, "texture");
         assert!(
+            src.block.is_none() && dst.block.is_none(),
+            "a copy or blit of a compressed texture: GL takes them through no framebuffer"
+        );
+        assert!(
             src.usage.contains(TextureUsage::COPY_SRC),
             "copy from a texture without COPY_SRC"
         );
@@ -293,6 +297,11 @@ impl Recording<'_> {
         let device = self.0.device;
         device.check(texture.id, "texture");
         assert!(
+            texture.block.is_none(),
+            "clearing a {:?} texture: compressed textures take copies only",
+            texture.block
+        );
+        assert!(
             texture.usage.contains(TextureUsage::COPY_DST),
             "a clear of a texture without COPY_DST"
         );
@@ -355,6 +364,11 @@ impl Recording<'_> {
     /// For a stale texture.
     pub fn generate_mips(&mut self, texture: Texture) {
         self.0.device.check(texture.id, "texture");
+        assert!(
+            texture.block.is_none(),
+            "mips of a {:?} texture made on the GPU: make them before compressing",
+            texture.block
+        );
         let gl = self.0.device.gl();
         let target = crate::handle::target(texture.dimension);
         // SAFETY: a live texture.

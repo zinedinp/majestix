@@ -4,7 +4,7 @@
 //! naming a deleted (and maybe reused) GL object.
 
 use glow::{NativeBuffer, NativeProgram, NativeSampler, NativeTexture};
-use majestix_core::desc::{BufferUsage, Dimension, Extent, Format, TextureUsage};
+use majestix_core::desc::{BlockFormat, BufferUsage, Dimension, Extent, Format, TextureUsage};
 
 pub use majestix_core::Id;
 
@@ -102,7 +102,10 @@ pub(crate) const fn target(dimension: Dimension) -> u32 {
 pub struct Texture {
     pub(crate) raw: NativeTexture,
     pub(crate) id: Id,
+    /// What shaders read: a block format's [`BlockFormat::decoded`].
     pub(crate) format: Format,
+    /// The block-compressed format it holds, if it holds one.
+    pub(crate) block: Option<BlockFormat>,
     pub(crate) extent: Extent,
     pub(crate) mips: u32,
     pub(crate) layers: u32,
@@ -124,6 +127,12 @@ impl Texture {
     #[must_use]
     pub fn format(&self) -> Format {
         self.format
+    }
+
+    /// Its block-compressed format; `None` for texels.
+    #[must_use]
+    pub fn block_format(&self) -> Option<BlockFormat> {
+        self.block
     }
 
     #[must_use]

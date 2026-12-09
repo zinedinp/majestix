@@ -5,10 +5,11 @@
 use majestix_core::arena::Range;
 use majestix_core::backend::{self as b, Backend, Barrier, Features, Slot};
 use majestix_core::desc::{
-    Access, BufferCopy, BufferDesc, BufferUsage, Class, ClearValue, Extent, Filter, Format,
-    IndexType, LayoutEntry, Memory, PassDesc, Priority, Rect, Region, SamplerDesc, TextureDesc,
-    TextureUsage, Transition, Viewport,
+    Access, BlockFormat, BufferCopy, BufferDesc, BufferUsage, Class, ClearValue, Extent, Filter,
+    Format, IndexType, LayoutEntry, Memory, PassDesc, Priority, Rect, Region, SamplerDesc,
+    TextureDesc, TextureUsage, Transition, Viewport,
 };
+use majestix_core::image::Sink;
 use numerobis::elem::Pod;
 use numerobis::gl::{Api, Capability};
 
@@ -81,6 +82,10 @@ impl b::Texture for Texture {
     fn usage(&self) -> TextureUsage {
         self.usage
     }
+
+    fn block_format(&self) -> Option<BlockFormat> {
+        self.block
+    }
 }
 
 impl Device {
@@ -116,6 +121,11 @@ impl Device {
             self.has(Capability::ImageLoadStore),
         );
         set(Features::DEPTH_ZERO_TO_ONE, self.depth_zero_to_one());
+        let c = self.compression();
+        let storage = self.has(Capability::TextureStorage);
+        set(Features::TEXTURE_BC, storage && c.s3tc && c.rgtc && c.bptc);
+        set(Features::TEXTURE_ETC2, storage && c.etc2);
+        set(Features::TEXTURE_ASTC_LDR, storage && c.astc);
         f
     }
 
@@ -430,6 +440,51 @@ impl b::Device<OpenGl> for Device {
     fn memory_budget(&self) -> Option<b::Budget> {
         Self::memory_budget(self)
     }
+
+    fn max_texture_side(&self) -> u32 {
+        self.limits().texture_size
+    }
+
+    fn supports_block(&self, format: BlockFormat, usage: TextureUsage) -> bool {
+        Self::supports_block(self, format, usage)
+    }
+
+    fn create_texture_for(
+        &self,
+        layout: &majestix_core::image::Layout,
+        usage: TextureUsage,
+        priority: Priority,
+    ) -> crate::Result<Option<Texture>> {
+        Self::create_texture_for(self, layout, usage, priority)
+    }
+
+    /// Into an upload buffer of its own, mapped (no copy first), retired
+    /// after the submission.
+    fn upload_with<E: From<Error>>(
+        &self,
+        after: &[&Submission],
+        len: u64,
+        align: u64,
+        fill: impl FnOnce(&mut Sink<'_>) -> Result<(), E>,
+        record: impl FnOnce(&mut Recording<'_>, Buffer, u64) -> crate::Result<()>,
+    ) -> Result<Submission, E> {
+        let _ = align;
+        let size =
+            usize::try_from(len).map_err(|_| Error::Create(format!("an upload of {len} bytes")))?;
+        let buffer = Self::create_buffer(
+            self,
+            &BufferDesc {
+                memory: Memory::Upload,
+                ..BufferDesc::new(len.max(4), BufferUsage::COPY_SRC)
+            },
+        )?;
+        // SAFETY: a new buffer, which no command reads yet; upload memory
+        // maps for writes.
+        let filled = unsafe { self.write_unsynchronized_with(buffer, 0, size, fill) };
+        let submitted = filled.map(|()| Self::submit(self, after, |rec| record(rec, buffer, 0)));
+        self.retire(buffer);
+        Ok(submitted??)
+    }
 }
 
 impl b::Submission<OpenGl> for Submission {
@@ -688,6 +743,16 @@ impl b::Staging<OpenGl> for Staging {
 
     fn push(&mut self, frame: &Frame<'_>, bytes: &[u8], align: usize) -> Option<(Buffer, u64)> {
         Self::push(self, frame, bytes, align)
+    }
+
+    fn push_with<E>(
+        &mut self,
+        frame: &Frame<'_>,
+        len: usize,
+        align: usize,
+        fill: impl FnOnce(&mut Sink<'_>) -> Result<(), E>,
+    ) -> Result<Option<(Buffer, u64)>, E> {
+        Self::push_with(self, frame, len, align, fill)
     }
 }
 

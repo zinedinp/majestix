@@ -155,6 +155,7 @@ pub mod memory;
 pub mod present;
 pub mod render;
 pub mod sync;
+pub mod texture;
 
 pub use ash;
 pub use backend::{RenderTarget, Texture, Vulkan};

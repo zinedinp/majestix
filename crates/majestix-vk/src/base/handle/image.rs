@@ -147,6 +147,25 @@ impl Image {
 }
 
 impl Image {
+    /// `offset + extent` in mip `level` lies on whole blocks of the
+    /// image's format (or reaches the mip's edge): what a copy of a
+    /// compressed image needs. Always for a format of single texels.
+    pub(crate) fn on_blocks(&self, level: u32, offset: vk::Offset3D, extent: vk::Extent3D) -> bool {
+        let Some(block) = crate::base::format::block(self.format, vk::ImageAspectFlags::COLOR)
+            .filter(|b| b.width > 1 || b.height > 1)
+        else {
+            return true;
+        };
+        let mip = self.mip_extent(level);
+        let fits = |o: i32, e: u32, size: u32, step: u32| {
+            u32::try_from(o).is_ok_and(|o| {
+                o.is_multiple_of(step) && (e.is_multiple_of(step) || o.checked_add(e) == Some(size))
+            })
+        };
+        fits(offset.x, extent.width, mip.width, block.width)
+            && fits(offset.y, extent.height, mip.height, block.height)
+    }
+
     /// A blit corner: `0..=size` on each axis of mip `level`.
     pub(crate) fn contains_corner(&self, level: u32, at: vk::Offset3D) -> bool {
         let mip = self.mip_extent(level);

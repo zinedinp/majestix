@@ -312,6 +312,9 @@ pub(crate) fn check_image_upload(
         {
             return Err(Error::Invalid("an upload region runs past the image"));
         }
+        if !image.on_blocks(layers.mip_level, r.image_offset, r.image_extent) {
+            return Err(Error::Invalid("an upload region not on whole blocks"));
+        }
         let end = format::copy_end(image.format, r).ok_or(Error::Invalid(
             "an upload region of a format without a known block, or empty",
         ))?;

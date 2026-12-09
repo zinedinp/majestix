@@ -70,6 +70,11 @@ pub(super) fn check_image_copy(buffer: Buffer, image: Image, regions: &[vk::Buff
             image.contains_region(layers.mip_level, r.image_offset, r.image_extent),
             "copy region {r:?} runs past the image"
         );
+        assert!(
+            image.on_blocks(layers.mip_level, r.image_offset, r.image_extent),
+            "copy region {r:?} of {:?} not on whole blocks",
+            image.format
+        );
         let end = crate::base::format::copy_end(image.format, r).unwrap_or_else(|| {
             panic!(
                 "copy region {r:?} of {:?}: unknown block size or empty",

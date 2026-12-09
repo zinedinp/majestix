@@ -7,6 +7,7 @@
 //! copies (as it may for a `glBufferSubData` into a buffer it sees busy).
 
 use majestix_core::desc::{BufferDesc, BufferUsage, Memory, Priority};
+use majestix_core::image::Sink;
 
 use super::frame::{Frame, Frames};
 use crate::handle::Buffer;
@@ -112,6 +113,42 @@ impl Staging {
         unsafe { self.device.write_unsynchronized(buffer, at as u64, bytes) };
         self.at = end;
         Some((buffer, at as u64))
+    }
+
+    /// `len` bytes that `fill` writes straight into `frame`'s buffer,
+    /// mapped unsynchronized, at the next multiple of `align` (any, not
+    /// only a power of two): the buffer and offset to copy from.
+    /// `Ok(None)` when [`prepare`](Self::prepare) left too little room; on
+    /// `fill`'s error the bytes stay taken until the slot comes round.
+    /// `fill` must not call GL.
+    ///
+    /// # Errors
+    ///
+    /// What `fill` returns.
+    pub fn push_with<E>(
+        &mut self,
+        frame: &Frame<'_>,
+        len: usize,
+        align: usize,
+        fill: impl FnOnce(&mut Sink<'_>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<Option<(Buffer, u64)>, E> {
+        let Some(buffer) = self.slots[frame.slot().index as usize] else {
+            return Ok(None);
+        };
+        let at = self.at.next_multiple_of(align.max(1));
+        let Some(end) = at
+            .checked_add(len)
+            .filter(|&end| end <= Self::len(Some(&buffer)))
+        else {
+            return Ok(None);
+        };
+        self.at = end;
+        // SAFETY: as in `push`.
+        unsafe {
+            self.device
+                .write_unsynchronized_with(buffer, at as u64, len, fill)?;
+        }
+        Ok(Some((buffer, at as u64)))
     }
 
     /// Bytes held in staging buffers now.

@@ -1,7 +1,7 @@
 //! The neutral descriptions as GL enums.
 
 use majestix_core::desc::{
-    AddressMode, BlendOp, Compare, Factor, Filter, Format, IndexType, Topology,
+    AddressMode, BlendOp, BlockFormat, Compare, Factor, Filter, Format, IndexType, Topology,
 };
 
 /// A byte offset or size as GL's `GLint`/`GLsizei` takes it.
@@ -317,6 +317,53 @@ pub(crate) const fn filter(f: Filter) -> u32 {
     }
 }
 
+/// The GL internal format of a block-compressed format; `None` for one
+/// added to majestix-core after this.
+pub(crate) const fn compressed(format: BlockFormat) -> Option<u32> {
+    use BlockFormat as B;
+    let code = format.vk_code();
+    let astc = B::Astc4x4Unorm.vk_code();
+    Some(match format {
+        B::Bc1RgbUnorm => glow::COMPRESSED_RGB_S3TC_DXT1_EXT,
+        B::Bc1RgbSrgb => glow::COMPRESSED_SRGB_S3TC_DXT1_EXT,
+        B::Bc1RgbaUnorm => glow::COMPRESSED_RGBA_S3TC_DXT1_EXT,
+        B::Bc1RgbaSrgb => glow::COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT,
+        B::Bc2Unorm => glow::COMPRESSED_RGBA_S3TC_DXT3_EXT,
+        B::Bc2Srgb => glow::COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT,
+        B::Bc3Unorm => glow::COMPRESSED_RGBA_S3TC_DXT5_EXT,
+        B::Bc3Srgb => glow::COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT,
+        B::Bc4Unorm => glow::COMPRESSED_RED_RGTC1,
+        B::Bc4Snorm => glow::COMPRESSED_SIGNED_RED_RGTC1,
+        B::Bc5Unorm => glow::COMPRESSED_RG_RGTC2,
+        B::Bc5Snorm => glow::COMPRESSED_SIGNED_RG_RGTC2,
+        B::Bc6hUfloat => glow::COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT,
+        B::Bc6hSfloat => glow::COMPRESSED_RGB_BPTC_SIGNED_FLOAT,
+        B::Bc7Unorm => glow::COMPRESSED_RGBA_BPTC_UNORM,
+        B::Bc7Srgb => glow::COMPRESSED_SRGB_ALPHA_BPTC_UNORM,
+        B::Etc2Rgb8Unorm => glow::COMPRESSED_RGB8_ETC2,
+        B::Etc2Rgb8Srgb => glow::COMPRESSED_SRGB8_ETC2,
+        B::Etc2Rgb8A1Unorm => glow::COMPRESSED_RGB8_PUNCHTHROUGH_ALPHA1_ETC2,
+        B::Etc2Rgb8A1Srgb => glow::COMPRESSED_SRGB8_PUNCHTHROUGH_ALPHA1_ETC2,
+        B::Etc2Rgba8Unorm => glow::COMPRESSED_RGBA8_ETC2_EAC,
+        B::Etc2Rgba8Srgb => glow::COMPRESSED_SRGB8_ALPHA8_ETC2_EAC,
+        B::EacR11Unorm => glow::COMPRESSED_R11_EAC,
+        B::EacR11Snorm => glow::COMPRESSED_SIGNED_R11_EAC,
+        B::EacRg11Unorm => glow::COMPRESSED_RG11_EAC,
+        B::EacRg11Snorm => glow::COMPRESSED_SIGNED_RG11_EAC,
+        // The 14 footprints in the same order in both APIs, each as
+        // UNORM then sRGB in Vulkan's numbering.
+        _ if code >= astc && code < astc + 28 => {
+            let i = code - astc;
+            if i.is_multiple_of(2) {
+                glow::COMPRESSED_RGBA_ASTC_4x4_KHR + i / 2
+            } else {
+                glow::COMPRESSED_SRGB8_ALPHA8_ASTC_4x4_KHR + i / 2
+            }
+        }
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -329,5 +376,31 @@ mod tests {
         }
         assert!(attribute(Format::D32Sfloat).is_none());
         assert_eq!(attribute(Format::Rg8Uint).map(|a| a.integer), Some(true));
+    }
+
+    #[test]
+    fn every_block_format_has_an_enum() {
+        use majestix_core::desc::BlockFormat as B;
+        let mut seen = std::collections::HashSet::new();
+        for &b in B::ALL {
+            let e = compressed(b).unwrap_or_else(|| panic!("{b:?}"));
+            assert!(seen.insert(e), "{b:?} shares {e:#x}");
+        }
+        assert_eq!(
+            compressed(B::Astc6x5Unorm),
+            Some(glow::COMPRESSED_RGBA_ASTC_6x5_KHR)
+        );
+        assert_eq!(
+            compressed(B::Astc10x8Srgb),
+            Some(glow::COMPRESSED_SRGB8_ALPHA8_ASTC_10x8_KHR)
+        );
+        assert_eq!(
+            compressed(B::Astc12x12Unorm),
+            Some(glow::COMPRESSED_RGBA_ASTC_12x12_KHR)
+        );
+        assert_eq!(
+            compressed(B::Astc12x12Srgb),
+            Some(glow::COMPRESSED_SRGB8_ALPHA8_ASTC_12x12_KHR)
+        );
     }
 }

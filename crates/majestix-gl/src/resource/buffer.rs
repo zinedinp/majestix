@@ -2,6 +2,7 @@
 
 use glow::HasContext;
 use majestix_core::desc::{BufferDesc, Memory};
+use majestix_core::image::Sink;
 use numerobis::gl::Capability;
 
 use crate::convert::int;
@@ -100,28 +101,75 @@ impl Device {
     ///
     /// As [`write_buffer`](Self::write_buffer).
     pub(crate) unsafe fn write_unsynchronized(&self, buffer: Buffer, offset: u64, bytes: &[u8]) {
+        // SAFETY: the caller's promise, passed on.
+        unsafe {
+            self.write_unsynchronized_with(buffer, offset, bytes.len(), |sink| sink.put(0, bytes));
+        }
+    }
+
+    /// [`write_unsynchronized`](Self::write_unsynchronized) of `len` bytes
+    /// that `fill` writes straight into the mapped range through a
+    /// [`Sink`] (through a `Vec` where the driver maps nothing). `fill`
+    /// must not call GL: the buffer is mapped meanwhile.
+    ///
+    /// # Safety
+    ///
+    /// As [`write_unsynchronized`](Self::write_unsynchronized).
+    ///
+    /// # Panics
+    ///
+    /// As [`write_buffer`](Self::write_buffer).
+    pub(crate) unsafe fn write_unsynchronized_with<R>(
+        &self,
+        buffer: Buffer,
+        offset: u64,
+        len: usize,
+        fill: impl FnOnce(&mut Sink<'_>) -> R,
+    ) -> R {
+        /// Unmaps the buffer bound for the write, also when `fill`
+        /// panics.
+        struct Unmap<'a>(&'a glow::Context, glow::NativeBuffer);
+        impl Drop for Unmap<'_> {
+            fn drop(&mut self) {
+                // SAFETY: the buffer mapped below, bound again in case
+                // `fill` moved the binding.
+                unsafe {
+                    self.0.bind_buffer(glow::COPY_WRITE_BUFFER, Some(self.1));
+                    self.0.unmap_buffer(glow::COPY_WRITE_BUFFER);
+                    self.0.bind_buffer(glow::COPY_WRITE_BUFFER, None);
+                }
+            }
+        }
         self.check(buffer.id, "buffer");
-        buffer.check_range(offset, bytes.len() as u64, "write");
-        if bytes.is_empty() {
-            return;
+        buffer.check_range(offset, len as u64, "write");
+        if len == 0 {
+            return fill(&mut Sink::new(&mut []));
         }
         let gl = self.gl();
         let flags =
             glow::MAP_WRITE_BIT | glow::MAP_UNSYNCHRONIZED_BIT | glow::MAP_INVALIDATE_RANGE_BIT;
         // SAFETY: a live buffer, in range; the caller's promise that the
         // GPU is done with the range, so writing it without a wait races
-        // nothing; unmapped before anything else touches the buffer.
+        // nothing; unmapped (by the guard) before anything else touches
+        // the buffer.
         unsafe {
             gl.bind_buffer(glow::COPY_WRITE_BUFFER, Some(buffer.raw));
-            let len = int(bytes.len() as u64);
-            let p = gl.map_buffer_range(glow::COPY_WRITE_BUFFER, int(offset), len, flags);
-            if p.is_null() {
-                gl.buffer_sub_data_u8_slice(glow::COPY_WRITE_BUFFER, int(offset), bytes);
+            let p =
+                gl.map_buffer_range(glow::COPY_WRITE_BUFFER, int(offset), int(len as u64), flags);
+            if let Some(p) = std::ptr::NonNull::new(p) {
+                let _unmap = Unmap(gl, buffer.raw);
+                // `len` writable bytes of the mapping, which nothing else
+                // touches while it lives.
+                fill(&mut Sink::from_raw(p, len))
             } else {
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
-                gl.unmap_buffer(glow::COPY_WRITE_BUFFER);
+                gl.bind_buffer(glow::COPY_WRITE_BUFFER, None);
+                let mut bytes = vec![0; len];
+                let r = fill(&mut Sink::new(&mut bytes));
+                gl.bind_buffer(glow::COPY_WRITE_BUFFER, Some(buffer.raw));
+                gl.buffer_sub_data_u8_slice(glow::COPY_WRITE_BUFFER, int(offset), &bytes);
+                gl.bind_buffer(glow::COPY_WRITE_BUFFER, None);
+                r
             }
-            gl.bind_buffer(glow::COPY_WRITE_BUFFER, None);
         }
     }
 

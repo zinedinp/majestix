@@ -5,6 +5,7 @@ use std::ops::{Deref, DerefMut};
 use numerobis::elem::Pod;
 
 use super::{Backend, Result};
+use crate::image::Sink;
 
 /// Which slot of the ring a frame uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -108,4 +109,44 @@ pub trait Staging<B: Backend> {
         bytes: &[u8],
         align: usize,
     ) -> Option<(B::Buffer, u64)>;
+
+    /// `len` bytes that `fill` writes straight into the frame's space (no
+    /// copy of its own first: a file read into staging, an image's mips),
+    /// at a multiple of `align`, which here may be any (48 for an image of
+    /// 3-byte texels). `Ok(None)` when they don't fit; on `fill`'s error
+    /// the space stays taken until the frame's slot comes round.
+    ///
+    /// The default fills a `Vec` and pushes it; the backends write in
+    /// place.
+    ///
+    /// # Errors
+    ///
+    /// What `fill` returns.
+    fn push_with<E>(
+        &mut self,
+        frame: &B::Frame<'_>,
+        len: usize,
+        align: usize,
+        fill: impl FnOnce(&mut Sink<'_>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<Option<(B::Buffer, u64)>, E> {
+        let align = align.max(1);
+        if self.remaining(frame) < len {
+            return Ok(None);
+        }
+        if align.is_power_of_two() {
+            let mut bytes = vec![0; len];
+            fill(&mut Sink::new(&mut bytes))?;
+            return Ok(self.push(frame, &bytes, align));
+        }
+        // Where the next push lands, to pad up to `align` in front.
+        let Some((_, at)) = self.push(frame, &[], 1) else {
+            return Ok(None);
+        };
+        let pad = usize::try_from(at % align as u64).map_or(0, |r| (align - r) % align);
+        let mut bytes = vec![0; pad + len];
+        fill(&mut Sink::new(&mut bytes[pad..]))?;
+        Ok(self
+            .push(frame, &bytes, 1)
+            .map(|(buffer, offset)| (buffer, offset + pad as u64)))
+    }
 }

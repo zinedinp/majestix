@@ -21,10 +21,11 @@ use ash::vk;
 use majestix_core::arena::Range;
 use majestix_core::backend::{self as b, Backend, Barrier, Features, Slot, View};
 use majestix_core::desc::{
-    Access, BufferCopy, BufferDesc, BufferUsage, ClearValue, Extent, Filter, Format, IndexType,
-    LayoutEntry, Memory, PassDesc, Priority, Rect, Region, SamplerDesc, TextureDesc, TextureUsage,
-    Transition, Viewport,
+    Access, BlockFormat, BufferCopy, BufferDesc, BufferUsage, ClearValue, Extent, Family, Filter,
+    Format, IndexType, LayoutEntry, Memory, PassDesc, Priority, Rect, Region, SamplerDesc,
+    TextureDesc, TextureUsage, Transition, Viewport,
 };
+use majestix_core::image::Sink;
 use majestix_core::{Id, Small, Spirv};
 use numerobis::elem::Pod;
 use numerobis::vulkan::Capability;
@@ -144,6 +145,10 @@ impl b::Texture for Texture {
     fn usage(&self) -> TextureUsage {
         self.usage
     }
+
+    fn block_format(&self) -> Option<BlockFormat> {
+        self.block
+    }
 }
 
 impl Device {
@@ -162,7 +167,49 @@ impl Device {
         if self.has_draw_indirect_count() {
             f |= Features::INDIRECT_COUNT;
         }
+        for (family, feature) in [
+            (Family::Bc, Features::TEXTURE_BC),
+            (Family::Etc2, Features::TEXTURE_ETC2),
+            (Family::AstcLdr, Features::TEXTURE_ASTC_LDR),
+        ] {
+            if self.has_family(family) {
+                f |= feature;
+            }
+        }
         f
+    }
+
+    /// Whether the plan granted the capability `family`'s formats need.
+    fn has_family(&self, family: Family) -> bool {
+        let capability = match family {
+            Family::Bc => Capability::TextureCompressionBc,
+            Family::Etc2 => Capability::TextureCompressionEtc2,
+            Family::AstcLdr => Capability::TextureCompressionAstcLdr,
+            _ => return false,
+        };
+        self.plan().has(capability)
+    }
+
+    /// Whether optimal-tiling images of the block-compressed `format` can
+    /// be made for `usage`: its family's capability granted (in
+    /// [`texture::CAPABILITIES`](crate::texture::CAPABILITIES)), and the
+    /// format sampled where `usage` samples. Never as a target or storage.
+    #[must_use]
+    pub fn supports_block(&self, format: BlockFormat, usage: TextureUsage) -> bool {
+        let only = TextureUsage::SAMPLED | TextureUsage::COPY_SRC | TextureUsage::COPY_DST;
+        if !only.contains(usage) || !self.has_family(format.family()) {
+            return false;
+        }
+        let have = self
+            .format_properties(crate::format::from_block(format))
+            .optimal_tiling_features;
+        let needs = if usage.contains(TextureUsage::SAMPLED) {
+            vk::FormatFeatureFlags::SAMPLED_IMAGE
+        } else {
+            vk::FormatFeatureFlags::empty()
+        };
+        // A format with no features at all isn't there.
+        !have.is_empty() && have.contains(needs)
     }
 
     /// Whether optimal-tiling images of `format` can be blitted into each
@@ -498,6 +545,75 @@ impl b::Device<Vulkan> for Device {
         Self::collect(self);
     }
 
+    fn max_texture_side(&self) -> u32 {
+        self.shared.limits.max_image_2d
+    }
+
+    fn supports_block(&self, format: BlockFormat, usage: TextureUsage) -> bool {
+        Self::supports_block(self, format, usage)
+    }
+
+    fn create_texture_for(
+        &self,
+        layout: &majestix_core::image::Layout,
+        usage: TextureUsage,
+        priority: Priority,
+    ) -> Result<Option<Texture>> {
+        Self::create_texture_for(self, layout, usage, priority)
+    }
+
+    fn upload_with<E: From<Error>>(
+        &self,
+        after: &[&Submission],
+        len: u64,
+        align: u64,
+        fill: impl FnOnce(&mut Sink<'_>) -> std::result::Result<(), E>,
+        record: impl FnOnce(&mut Recording<'_>, Buffer, u64) -> Result<()>,
+    ) -> std::result::Result<Submission, E> {
+        let queue = self
+            .first_queue()
+            .ok_or(Error::Invalid("a device without queues"))?;
+        let after: Small<_, 8> = Small::collect(
+            after
+                .iter()
+                .map(|&s| (s, vk::PipelineStageFlags::ALL_COMMANDS)),
+        );
+        let sync = SubmitSync {
+            after: &after,
+            ..SubmitSync::default()
+        };
+        let s = &*self.shared;
+        let mut fill = Some(fill);
+        let mut failed = None;
+        let mut own = None;
+        let submitted = Self::submit_after(self, &queue, &sync, |rec| {
+            // Staged once the submission pins its epoch, so the range isn't
+            // taken again before the GPU is done with it.
+            let mut filled = Ok(());
+            let staged = s.stage_with(len, align, |sink| {
+                if let Some(fill) = fill.take() {
+                    filled = fill(sink);
+                }
+            })?;
+            if staged.own {
+                own = Some(staged.buffer);
+            }
+            if let Err(e) = filled {
+                failed = Some(e);
+                return Err(Error::Invalid("the upload's bytes failed"));
+            }
+            record(rec, staged.buffer, staged.offset)
+        });
+        if let Some(buffer) = own {
+            // Destroyed once the submission is done (at once, if none).
+            s.retire_id(buffer.id);
+        }
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        Ok(submitted?)
+    }
+
     fn memory_budget(&self) -> Option<b::Budget> {
         Self::memory_budget(self)
     }
@@ -796,6 +912,11 @@ impl<'a> b::Recording<'a, Vulkan> for Recording<'a> {
         dst_region: Region,
         filter: Filter,
     ) {
+        assert!(
+            dst.block.is_none(),
+            "a blit into a {:?} texture: compressed textures take copies only",
+            dst.block
+        );
         let blit = vk::ImageBlit {
             src_subresource: layers(src, src_region),
             src_offsets: corners(src_region),
@@ -813,6 +934,11 @@ impl<'a> b::Recording<'a, Vulkan> for Recording<'a> {
     }
 
     fn clear_texture(&mut self, texture: Texture, value: ClearValue) {
+        assert!(
+            texture.block.is_none(),
+            "clearing a {:?} texture: compressed textures take copies only",
+            texture.block
+        );
         let layout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
         let range = texture.image.whole();
         match value {
@@ -828,6 +954,11 @@ impl<'a> b::Recording<'a, Vulkan> for Recording<'a> {
     }
 
     fn generate_mips(&mut self, texture: Texture, before: Access, after: Access) {
+        assert!(
+            texture.block.is_none(),
+            "mips of a {:?} texture made on the GPU: make them before compressing",
+            texture.block
+        );
         if texture.image.mips() < 2 {
             b::Recording::barrier(self, &[Barrier::texture(texture, before, after)]);
             return;
@@ -1070,6 +1201,16 @@ impl b::Staging<Vulkan> for Staging {
 
     fn push(&mut self, frame: &Frame<'_>, bytes: &[u8], align: usize) -> Option<(Buffer, u64)> {
         Self::push(self, frame, bytes, align)
+    }
+
+    fn push_with<E>(
+        &mut self,
+        frame: &Frame<'_>,
+        len: usize,
+        align: usize,
+        fill: impl FnOnce(&mut Sink<'_>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<Option<(Buffer, u64)>, E> {
+        Self::push_with(self, frame, len, align, fill)
     }
 }
 

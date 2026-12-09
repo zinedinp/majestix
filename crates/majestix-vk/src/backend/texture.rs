@@ -3,7 +3,10 @@
 
 use ash::vk;
 use majestix_core::Id;
-use majestix_core::desc::{Dimension, Extent, Format, TextureDesc, TextureUsage};
+use majestix_core::desc::{
+    BlockFormat, Dimension, Extent, Format, PixelFormat, Priority, TextureDesc, TextureUsage,
+};
+use majestix_core::image::Layout;
 
 use super::convert;
 use crate::base::handle::{Handle, Image, ImageView};
@@ -17,7 +20,10 @@ pub struct Texture {
     pub(crate) image: Image,
     /// `None` for a texture only copied to and from, which takes no view.
     pub(crate) view: Option<ImageView>,
+    /// What shaders read: a block format's [`BlockFormat::decoded`].
     pub(crate) format: Format,
+    /// The block-compressed format it holds, if it holds one.
+    pub(crate) block: Option<BlockFormat>,
     pub(crate) dimension: Dimension,
     pub(crate) usage: TextureUsage,
     /// Made by the device; a swapchain's images are its presenter's.
@@ -49,9 +55,17 @@ impl Texture {
             .expect("a view of a texture made only for copies (give it SAMPLED or a target use)")
     }
 
+    /// What shaders read (for a block-compressed texture, its
+    /// [`BlockFormat::decoded`]).
     #[must_use]
     pub fn format(&self) -> Format {
         self.format
+    }
+
+    /// Its block-compressed format; `None` for texels.
+    #[must_use]
+    pub fn block_format(&self) -> Option<BlockFormat> {
+        self.block
     }
 
     #[must_use]
@@ -82,6 +96,7 @@ impl Texture {
             image,
             view: Some(view),
             format: crate::format::to_desc(image.format())?,
+            block: None,
             dimension: Dimension::D2,
             usage: convert::texture_usage_of(image.usage()),
             owned: false,
@@ -119,6 +134,68 @@ impl Device {
     ///
     /// For a cube without six layers or a 3D texture one texel deep.
     pub fn create_texture(&self, desc: &TextureDesc) -> Result<Texture> {
+        self.make_texture(
+            desc,
+            crate::format::from_desc(desc.format),
+            None,
+            vk::ImageUsageFlags::empty(),
+        )
+    }
+
+    /// A texture for images of `layout`, of a texel or a block-compressed
+    /// format; `Ok(None)` where the device doesn't take the format for
+    /// `usage` ([`supports`](Self::supports),
+    /// [`supports_block`](Self::supports_block)).
+    ///
+    /// # Errors
+    ///
+    /// Out of memory.
+    pub fn create_texture_for(
+        &self,
+        layout: &Layout,
+        usage: TextureUsage,
+        priority: Priority,
+    ) -> Result<Option<Texture>> {
+        self.texture_of_layout(layout, usage, priority, vk::ImageUsageFlags::empty())
+    }
+
+    /// [`create_texture_for`](Self::create_texture_for), its image used as
+    /// `extra` too.
+    pub(crate) fn texture_of_layout(
+        &self,
+        layout: &Layout,
+        usage: TextureUsage,
+        priority: Priority,
+        extra: vk::ImageUsageFlags,
+    ) -> Result<Option<Texture>> {
+        let (format, vk_format, block) = match layout.format() {
+            PixelFormat::Texel(f) if self.supports(f, usage) => {
+                (f, crate::format::from_desc(f), None)
+            }
+            PixelFormat::Block(b) if self.supports_block(b, usage) => {
+                (b.decoded(), crate::format::from_block(b), Some(b))
+            }
+            _ => return Ok(None),
+        };
+        let desc = TextureDesc {
+            format,
+            extent: layout.extent(),
+            mips: layout.mips(),
+            layers: layout.layers(),
+            dimension: layout.dimension(),
+            usage,
+            priority,
+        };
+        self.make_texture(&desc, vk_format, block, extra).map(Some)
+    }
+
+    fn make_texture(
+        &self,
+        desc: &TextureDesc,
+        format: vk::Format,
+        block: Option<BlockFormat>,
+        extra: vk::ImageUsageFlags,
+    ) -> Result<Texture> {
         assert!(
             desc.dimension != Dimension::Cube || desc.layers == 6,
             "a cube texture needs six layers"
@@ -128,12 +205,11 @@ impl Device {
             !deep || desc.extent.depth > 1,
             "a 3D texture one texel deep"
         );
-        let format = crate::format::from_desc(desc.format);
         let mut image = ImageDesc::d2(
             format,
             desc.extent.width,
             desc.extent.height,
-            convert::texture_usage(desc.usage),
+            convert::texture_usage(desc.usage) | extra,
         );
         image.extent.depth = if deep { desc.extent.depth } else { 1 };
         image.mips = desc.mips;
@@ -168,6 +244,7 @@ impl Device {
             image,
             view,
             format: desc.format,
+            block,
             dimension: desc.dimension,
             usage: desc.usage,
             owned: true,

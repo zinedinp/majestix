@@ -73,7 +73,7 @@ mod common;
 
 type Case = (&'static str, fn(&Device));
 
-const CASES: [Case; 12] = [
+const CASES: [Case; 13] = [
     ("rows lie as in Vulkan", rows_lie_as_in_vulkan),
     ("winding follows Vulkan", winding_follows_vulkan),
     ("sets bind by name", sets_bind_by_name),
@@ -92,6 +92,7 @@ const CASES: [Case; 12] = [
         presenter_fences_after_the_swap,
     ),
     ("memory budget", memory_budget),
+    ("compressed uploads", compressed_uploads),
 ];
 
 fn main() {
@@ -752,4 +753,71 @@ fn memory_budget(device: &Device) {
         let budget = budget.expect("NVX memory info");
         assert!(budget.available > 0);
     }
+}
+
+/// Block-compressed textures made and filled from memory, from a buffer
+/// and through the upload helpers, without a GL error.
+fn compressed_uploads(device: &Device) {
+    use majestix_core::image::{ImageBuf, Layout, upload};
+    use majestix_gl::desc::{BlockFormat, Dimension};
+    let usage = TextureUsage::SAMPLED | TextureUsage::COPY_DST;
+    let mut made = 0;
+    for (format, dimension, layers) in [
+        (BlockFormat::Bc1RgbaUnorm, Dimension::D2Array, 2),
+        (BlockFormat::Bc4Unorm, Dimension::D2, 1),
+        (BlockFormat::Bc7Srgb, Dimension::Cube, 6),
+        (BlockFormat::Etc2Rgba8Unorm, Dimension::D2, 1),
+    ] {
+        if !device.supports_block(format, usage) {
+            println!("        (no {format:?} here)");
+            continue;
+        }
+        let extent = if dimension == Dimension::Cube {
+            Extent::new(12, 12)
+        } else {
+            Extent::new(20, 12)
+        };
+        let layout = Layout::new(format, extent, 3, layers, dimension).expect("a layout");
+        let mut image = ImageBuf::zeroed(layout);
+        for (i, b) in image.bytes_mut().iter_mut().enumerate() {
+            *b = u8::try_from(i % 251).expect("below 251");
+        }
+        let texture = device
+            .create_texture_for(&layout, usage, Priority::Normal)
+            .expect("made")
+            .expect("supported");
+        assert_eq!(texture.block_format(), Some(format));
+        // From memory, subresource by subresource.
+        for mip in 0..layout.mips() {
+            for layer in 0..layers {
+                let sub = layout.subresource(mip, layer).expect("in range");
+                let region = Region {
+                    mip,
+                    layer,
+                    x: 0,
+                    y: 0,
+                    z: 0,
+                    extent: sub.extent,
+                };
+                device.write_texture(
+                    texture,
+                    region,
+                    image.subresource(mip, layer).expect("in range"),
+                );
+            }
+        }
+        // From a buffer, through the helpers.
+        let done = upload::upload_image::<majestix_gl::OpenGl>(
+            device,
+            &[],
+            texture,
+            &image.data(),
+            Access::SAMPLED_READ,
+        )
+        .expect("uploaded");
+        drop(done);
+        device.retire(texture);
+        made += 1;
+    }
+    println!("        ({made} compressed formats)");
 }

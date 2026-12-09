@@ -265,6 +265,13 @@ pub const MODERN: &[Cap] = &[
     Cap::Synchronization2,
     Cap::TimelineSemaphore,
     Cap::HostQueryReset,
+    // Block-compressed textures where the GPU has them (legacy: none).
+    Cap::TextureCompressionBc,
+    Cap::TextureCompressionEtc2,
+    Cap::TextureCompressionAstcLdr,
+    // The texture cache's host copies, sparse textures.
+    Cap::HostImageCopy,
+    Cap::SparseImage2D,
 ];
 pub const LEGACY: &[Cap] = &[];
 

@@ -136,6 +136,45 @@ fn staging_grows_and_trims() {
     });
 }
 
+/// `push_with` writes in place at a multiple of any alignment in the
+/// buffer (each slot's range starts elsewhere in it), and a failing fill
+/// keeps its bytes taken.
+#[test]
+fn staging_pushes_at_any_alignment() {
+    both(|gpu| {
+        let device = gpu.device();
+        let queue = gpu.queue();
+        let mut frames = Frames::new(device, queue, 2).unwrap();
+        let mut staging = Staging::new(device, &frames, 4096, 1000);
+        for _ in 0..4 {
+            let frame = frames.begin().unwrap();
+            staging.prepare(&frame, 1000).unwrap();
+            staging.push(&frame, &[1], 1).unwrap();
+            let (_, at) = staging
+                .push_with(&frame, 30, 48, |sink| {
+                    sink.put(0, &[9; 30]);
+                    Ok::<(), ()>(())
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(at % 48, 0, "{at}");
+            let left = staging.remaining(&frame);
+            assert_eq!(staging.push_with(&frame, 8, 4, |_| Err("no")), Err("no"));
+            assert!(staging.remaining(&frame) <= left - 8, "taken all the same");
+            assert_eq!(
+                staging.push_with(&frame, 1 << 20, 4, |_| Err("called")),
+                Ok(None),
+                "no room: not called"
+            );
+            let rec = frame.record().unwrap().finish().unwrap();
+            frame.submit(queue, [rec], &[], &[]).unwrap();
+        }
+        drop(staging);
+        drop(frames);
+        device.wait_idle().unwrap();
+    });
+}
+
 /// Sets of a full pool spill into a new one; once they are freed the
 /// emptied pool goes and the next sets reuse what is left.
 #[test]

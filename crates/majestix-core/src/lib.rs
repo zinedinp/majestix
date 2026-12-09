@@ -8,6 +8,8 @@
 //! - [`backend`]: the traits a renderer generic over its backend calls.
 //! - [`desc`]: the API-neutral descriptions (formats, state, bindings,
 //!   barriers as usage transitions).
+//! - [`image`]: images on the CPU: where their mips and layers lie, their
+//!   bytes, and writing them into staging.
 //! - [`flags!`]: flag sets.
 //! - [`registry`]: the generation table that says which handles are live.
 //! - [`arena`]: an arena's free ranges, by epoch, and its queued copies.
@@ -24,6 +26,7 @@ pub mod arena;
 pub mod backend;
 pub mod deps;
 pub mod desc;
+pub mod image;
 pub mod registry;
 pub mod retire;
 pub mod small;

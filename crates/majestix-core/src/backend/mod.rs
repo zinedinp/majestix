@@ -37,7 +37,7 @@ use std::hash::Hash;
 
 use numerobis::elem::Pod;
 
-use crate::desc::{BufferUsage, Extent, Format, TextureUsage};
+use crate::desc::{BlockFormat, BufferUsage, Extent, Format, TextureUsage};
 
 pub mod arena;
 pub mod command;
@@ -87,6 +87,15 @@ crate::flags! {
         /// Depth from 0 to 1 at full precision (GL without clip control
         /// maps it from -1..1, which loses precision near the far plane).
         DEPTH_ZERO_TO_ONE = 1 << 7,
+        /// Sampled textures of the BC formats
+        /// ([`Family::Bc`](crate::desc::Family::Bc)): which encoding of
+        /// an asset to load. Each format still answers to
+        /// [`Device::supports_block`].
+        TEXTURE_BC = 1 << 8,
+        /// Sampled textures of the ETC2 and EAC formats.
+        TEXTURE_ETC2 = 1 << 9,
+        /// Sampled textures of the ASTC LDR formats.
+        TEXTURE_ASTC_LDR = 1 << 10,
     }
 }
 
@@ -139,6 +148,15 @@ pub trait Texture: Copy + Eq + Hash + Debug {
     fn mips(&self) -> u32;
     fn layers(&self) -> u32;
     fn usage(&self) -> TextureUsage;
+
+    /// Its block-compressed format, for one made by
+    /// [`Device::create_texture_for`]: then [`format`](Self::format) is
+    /// what shaders read ([`BlockFormat::decoded`]), and sizes come from
+    /// the [`Layout`](crate::image::Layout), never from it. `None` for
+    /// texels.
+    fn block_format(&self) -> Option<BlockFormat> {
+        None
+    }
 }
 
 /// The result of a backend's call.

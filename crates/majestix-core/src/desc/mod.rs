@@ -20,7 +20,7 @@ pub mod state;
 
 pub use access::{Access, Transition};
 pub use binding::{BindingKind, FlatSlot, LayoutEntry, SlotClass, flatten};
-pub use format::{Class, Format};
+pub use format::{Block, BlockFormat, Class, Family, Format, PixelFormat};
 pub use pass::{ClearValue, Load, PassDesc, Store};
 pub use resource::{
     BufferCopy, BufferDesc, BufferUsage, Dimension, Extent, Memory, Priority, Rect, Region,

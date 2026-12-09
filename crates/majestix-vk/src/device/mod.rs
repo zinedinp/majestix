@@ -30,7 +30,7 @@ pub(crate) mod debug;
 mod host;
 mod immediate;
 mod query;
-mod route;
+pub(crate) mod route;
 mod submit;
 mod upload;
 
@@ -98,6 +98,8 @@ pub(crate) struct Limits {
     /// `maxBufferSize` (Vulkan 1.3); `u64::MAX` where the device doesn't
     /// say.
     pub max_buffer: u64,
+    /// `maxImageDimension2D`.
+    pub max_image_2d: u32,
 }
 
 impl Limits {
@@ -113,6 +115,7 @@ impl Limits {
             atom: l.non_coherent_atom_size.max(1),
             max_allocation,
             max_buffer,
+            max_image_2d: l.max_image_dimension2_d,
         }
     }
 }
@@ -1071,7 +1074,8 @@ impl Shared {
             match dead.kind {
                 Kind::Buffer => d.destroy_buffer(vk::Buffer::from_raw(raw), None),
                 Kind::Image => d.destroy_image(vk::Image::from_raw(raw), None),
-                Kind::SwapchainImage => {}
+                // A swapchain's; memory the owner below frees.
+                Kind::SwapchainImage | Kind::Memory => {}
                 Kind::ImageView => d.destroy_image_view(vk::ImageView::from_raw(raw), None),
                 Kind::BufferView => d.destroy_buffer_view(vk::BufferView::from_raw(raw), None),
                 Kind::Sampler => d.destroy_sampler(vk::Sampler::from_raw(raw), None),

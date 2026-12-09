@@ -15,6 +15,7 @@ use std::ptr::NonNull;
 use std::sync::atomic::Ordering::SeqCst;
 
 use ash::vk::{self, Handle as _};
+use majestix_core::image::Sink;
 use numerobis::vulkan::memory::flags;
 
 use super::{MemoryUse, Priority};
@@ -64,19 +65,22 @@ impl Shared {
     }
 
     /// `len` bytes in host memory for a copy to read, at a multiple of
-    /// `align`, which `fill` writes through a [`Writer`].
+    /// `align`, which `fill` writes through a [`Sink`] (no reference to
+    /// the mapping is made).
     pub(crate) fn stage_with(
         &self,
         len: u64,
         align: u64,
-        fill: impl FnOnce(&mut Writer),
+        fill: impl FnOnce(&mut Sink<'_>),
     ) -> Result<Staged> {
         self.alive()?;
         let size =
             usize::try_from(len).map_err(|_| Error::Invalid("upload past the address space"))?;
         if len > LARGEST {
             let (buffer, ptr) = self.own_staging(len)?;
-            fill(&mut Writer { ptr, len: size });
+            // SAFETY: the new buffer's mapping, `size` bytes, this call's
+            // alone until it returns.
+            fill(&mut unsafe { Sink::from_raw(ptr, size) });
             return Ok(Staged {
                 buffer,
                 offset: 0,
@@ -108,7 +112,9 @@ impl Shared {
             )
         };
         // Outside the lock: the range is this call's alone.
-        fill(&mut Writer { ptr, len: size });
+        // SAFETY: `size` bytes of the chunk's mapping, taken above for
+        // this call alone; coherent host memory.
+        fill(&mut unsafe { Sink::from_raw(ptr, size) });
         Ok(staged)
     }
 
@@ -185,37 +191,5 @@ impl Shared {
     /// The staging chunks live, for tests.
     pub(crate) fn scratch_chunks(&self) -> usize {
         lock(&self.scratch).chunks.len()
-    }
-}
-
-/// Where [`Shared::stage_with`]'s caller writes its bytes: a range of
-/// mapped memory, written only through bounds-checked copies (no reference
-/// to the mapping is made).
-pub(crate) struct Writer {
-    ptr: NonNull<u8>,
-    len: usize,
-}
-
-impl Writer {
-    /// Copies `bytes` to `at` of the range.
-    ///
-    /// # Panics
-    ///
-    /// When they run past it.
-    pub fn put(&mut self, at: usize, bytes: &[u8]) {
-        let end = at.checked_add(bytes.len()).expect("past the address space");
-        assert!(
-            end <= self.len,
-            "{end} bytes into a staging range of {}",
-            self.len
-        );
-        // SAFETY: inside the range (checked), which this writer's call
-        // took alone; the mapping is coherent host memory.
-        unsafe {
-            self.ptr
-                .as_ptr()
-                .add(at)
-                .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
-        }
     }
 }

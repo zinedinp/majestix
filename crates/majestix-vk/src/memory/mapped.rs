@@ -7,6 +7,7 @@ use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
 
 use ash::vk::{self, Handle as _};
+use majestix_core::image::Sink;
 use numerobis::elem::{Pod, as_bytes};
 use numerobis::vulkan::memory::flags;
 
@@ -407,6 +408,40 @@ impl Mapped<u8> {
             let _ = self.device.shared.flush(&map, bytes.len() as u64);
         }
     }
+
+    /// `len` bytes at byte `offset` of the frame's range, written by
+    /// `fill` through a [`Sink`] (no reference to the mapping is made),
+    /// then made visible to the GPU as [`write_slice`](Self::write_slice)
+    /// does.
+    ///
+    /// # Panics
+    ///
+    /// As [`write`](Self::write).
+    pub(crate) fn write_with<R>(
+        &mut self,
+        frame: &Frame<'_>,
+        offset: usize,
+        len: usize,
+        fill: impl FnOnce(&mut Sink<'_>) -> R,
+    ) -> R {
+        let start = self.start(frame.slot());
+        let end = offset.checked_add(len).filter(|&e| e <= self.len);
+        assert!(
+            end.is_some(),
+            "{len} bytes at {offset} past a range of {}",
+            self.len
+        );
+        // SAFETY: `len` bytes of the frame's range (checked to fit), which
+        // the GPU is done with; `&mut self` keeps every other access out
+        // while the sink lives.
+        let mut sink = unsafe { Sink::from_raw(self.ptr.add(start + offset), len) };
+        let r = fill(&mut sink);
+        if let Some(map) = self.sync_at(start + offset) {
+            // A lost device, as in `invalidate`.
+            let _ = self.device.shared.flush(&map, len as u64);
+        }
+        r
+    }
 }
 
 /// A frame's range of a [`Mapped`], from [`get_mut`](Mapped::get_mut):
@@ -474,6 +509,7 @@ mod tests {
             atom: 64,
             max_allocation: u64::MAX,
             max_buffer: u64::MAX,
+            max_image_2d: 16384,
         };
         let v = vk::BufferUsageFlags::VERTEX_BUFFER;
         assert_eq!(stride_for(12 * 10, 4, v, &limits), 120);

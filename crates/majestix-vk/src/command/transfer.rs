@@ -122,6 +122,11 @@ impl Recording<'_> {
                     && dst.contains_region(to.mip_level, r.dst_offset, r.extent),
                 "image copy {r:?} runs past an image"
             );
+            assert!(
+                src.on_blocks(from.mip_level, r.src_offset, r.extent)
+                    && dst.on_blocks(to.mip_level, r.dst_offset, r.extent),
+                "image copy {r:?} not on whole blocks"
+            );
             let block = crate::base::format::block(src.format, from.aspect_mask);
             assert!(
                 block.is_some() && block == crate::base::format::block(dst.format, to.aspect_mask),
