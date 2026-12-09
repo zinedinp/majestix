@@ -78,11 +78,12 @@ impl Device {
     }
 
     /// Whether a buffer of `memory` takes a write mapping: not one in
-    /// immutable storage (buffer storage, device memory), which isn't
-    /// made mappable for writes.
-    pub(crate) fn maps_for_writes(&self, memory: Memory) -> bool {
-        !(self.has(Capability::BufferStorage)
-            && matches!(memory, Memory::Device | Memory::DeviceMapped))
+    /// device memory. In immutable storage (buffer storage) it isn't made
+    /// mappable for writes; without, it is `STATIC_DRAW`, and a driver
+    /// that sees it mapped moves it to host memory (NVIDIA's "copied/moved
+    /// from VIDEO memory to HOST memory"), where every draw then reads it.
+    pub(crate) const fn maps_for_writes(memory: Memory) -> bool {
+        !matches!(memory, Memory::Device | Memory::DeviceMapped)
     }
 
     /// [`write_buffer`](Self::write_buffer) without GL's implicit wait:

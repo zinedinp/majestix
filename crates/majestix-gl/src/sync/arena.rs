@@ -57,7 +57,7 @@ impl<T: Pod> Arena<T> {
             device: device.clone(),
             buffer,
             ranges: Ranges::new(capacity),
-            mappable: device.maps_for_writes(memory),
+            mappable: Device::maps_for_writes(memory),
             _t: PhantomData,
         })
     }
