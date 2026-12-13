@@ -203,6 +203,11 @@ fn pipelines_from_a_cache<B: Shaders>(device: &B::Device, frames: &mut B::Frames
     let saved = device.pipeline_cache_bytes().expect("the cache's bytes");
     println!("        ({} bytes cached)", saved.len());
     device.load_pipeline_cache(&saved).expect("a seeded cache");
+    // Cut short: dropped before the driver sees it, not an error.
+    device
+        .load_pipeline_cache(&saved[..saved.len() / 2])
+        .expect("a fresh cache");
+    device.load_pipeline_cache(&saved).expect("a seeded cache");
     rows_and_push_constants::<B>(device, frames)
 }
 

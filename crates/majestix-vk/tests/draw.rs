@@ -655,11 +655,22 @@ fn pipeline_cache_round_trip() {
             .unwrap();
         assert!(device.pipeline_cache_data(seeded).unwrap().len() >= 32);
 
-        let mut foreign = data.clone();
-        foreign[8] ^= 0xff;
-        let fresh = device.create_pipeline_cache(&foreign).unwrap();
-        let short = device.create_pipeline_cache(&data[..20]).unwrap();
-        for c in [seeded, fresh, short] {
+        // Whatever isn't whole starts as empty as a new cache.
+        let empty = device.create_pipeline_cache(&[]).unwrap();
+        let empty_len = device.pipeline_cache_data(empty).unwrap().len();
+        assert!(empty_len < data.len(), "the seeded cache holds more");
+        let mut damaged = data.clone();
+        let last = damaged.len() - 1;
+        damaged[last] ^= 0xff;
+        let mut run_on = data.clone();
+        run_on.push(0);
+        let mut fresh = vec![empty];
+        for bad in [&data[..20], &data[..data.len() - 1], &damaged, &run_on] {
+            let cache = device.create_pipeline_cache(bad).unwrap();
+            assert_eq!(device.pipeline_cache_data(cache).unwrap().len(), empty_len);
+            fresh.push(cache);
+        }
+        for c in std::iter::once(seeded).chain(fresh) {
             device.retire(c);
         }
         device.retire(pipeline);

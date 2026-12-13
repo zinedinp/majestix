@@ -644,8 +644,10 @@ impl Device {
 
     /// A pipeline cache seeded with `data`, what
     /// [`pipeline_cache_data`](Self::pipeline_cache_data) gave in an earlier
-    /// run. It starts empty when `data` is empty, cut short, or from another
-    /// device or driver, so a stale file costs nothing but the compiles.
+    /// run. It starts empty when `data` is empty, not whole (cut short, run
+    /// on, damaged: its envelope's length and checksum tell), from before
+    /// the envelope, or from another device or driver, so a stale file costs
+    /// nothing but the compiles and never reaches the driver.
     ///
     /// # Errors
     ///
@@ -653,9 +655,11 @@ impl Device {
     pub fn create_pipeline_cache(&self, data: &[u8]) -> Result<PipelineCache> {
         self.shared.alive()?;
         let s = &*self.shared;
-        let seed = if s.cache_id.matches(data) { data } else { &[] };
+        let seed = super::envelope::open(data)
+            .filter(|vk_data| s.cache_id.matches(vk_data))
+            .unwrap_or(&[]);
         let info = vk::PipelineCacheCreateInfo::default().initial_data(seed);
-        // SAFETY: `seed` is empty or carries this device's own header.
+        // SAFETY: `seed` is empty or whole data with this device's own header.
         let raw = match unsafe { s.raw.create_pipeline_cache(&info, None) } {
             Ok(raw) => raw,
             // A driver that refuses its own data gets to start over.
@@ -670,7 +674,8 @@ impl Device {
     }
 
     /// What `cache` holds, to seed
-    /// [`create_pipeline_cache`](Self::create_pipeline_cache) next run.
+    /// [`create_pipeline_cache`](Self::create_pipeline_cache) next run: the
+    /// driver's data in an envelope that says how long it is and checks it.
     ///
     /// # Errors
     ///
@@ -680,8 +685,10 @@ impl Device {
         self.shared.alive()?;
         self.shared.try_check(&cache)?;
         // SAFETY: a live cache of this device; reading it needs no lock.
-        self.shared
-            .vk(unsafe { self.shared.raw.get_pipeline_cache_data(cache.raw) })
+        let data = self
+            .shared
+            .vk(unsafe { self.shared.raw.get_pipeline_cache_data(cache.raw) })?;
+        Ok(super::envelope::seal(&data))
     }
 
     fn register<H: Simple>(&self, raw: H::Raw) -> H {

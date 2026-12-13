@@ -80,6 +80,51 @@ impl CacheId {
     }
 }
 
+/// The envelope a pipeline cache's data travels to the host and back in.
+/// Vulkan's header gives its own length only, not the driver's part after
+/// it: a file cut short, run on, or damaged on disk would reach the driver
+/// as it is. The envelope's length and checksum keep it out.
+///
+/// `MXVC`, the version, the length of what follows, its FNV-1a (64 bits),
+/// then Vulkan's data; numbers least significant byte first.
+pub(crate) mod envelope {
+    const MAGIC: &[u8; 4] = b"MXVC";
+    const VERSION: u32 = 1;
+    /// The bytes before Vulkan's data.
+    pub const HEAD: usize = 24;
+
+    /// `data` in its envelope.
+    pub fn seal(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(HEAD + data.len());
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&VERSION.to_le_bytes());
+        out.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        out.extend_from_slice(&fnv(data).to_le_bytes());
+        out.extend_from_slice(data);
+        out
+    }
+
+    /// What `sealed` carries, when it is whole; `None` for anything else.
+    pub fn open(sealed: &[u8]) -> Option<&[u8]> {
+        let (head, data) = sealed.split_at_checked(HEAD)?;
+        let word = |at: usize| -> Option<u64> {
+            Some(u64::from_le_bytes(head.get(at..at + 8)?.try_into().ok()?))
+        };
+        let version = u32::from_le_bytes(head.get(4..8)?.try_into().ok()?);
+        (head.get(..4)? == MAGIC
+            && version == VERSION
+            && word(8)? == data.len() as u64
+            && word(16)? == fnv(data))
+        .then_some(data)
+    }
+
+    fn fnv(data: &[u8]) -> u64 {
+        data.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+        })
+    }
+}
+
 /// The limits the layer checks against or aligns to.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Limits {
@@ -1168,7 +1213,33 @@ impl Drop for Shared {
 
 #[cfg(test)]
 mod tests {
-    use super::CacheId;
+    use super::{CacheId, envelope};
+
+    #[test]
+    fn the_envelope_keeps_out_what_isnt_whole() {
+        let data: Vec<u8> = (0..=255).collect();
+        let sealed = envelope::seal(&data);
+        assert_eq!(sealed.len(), envelope::HEAD + data.len());
+        assert_eq!(envelope::open(&sealed), Some(&data[..]));
+        assert_eq!(envelope::open(&envelope::seal(&[])), Some(&[][..]));
+
+        assert_eq!(envelope::open(&[]), None);
+        assert_eq!(
+            envelope::open(&sealed[..sealed.len() - 1]),
+            None,
+            "cut short"
+        );
+        let mut longer = sealed.clone();
+        longer.push(0);
+        assert_eq!(envelope::open(&longer), None, "run on");
+        let mut flipped = sealed.clone();
+        flipped[envelope::HEAD + 100] ^= 1;
+        assert_eq!(envelope::open(&flipped), None, "damaged");
+        assert_eq!(envelope::open(&data), None, "Vulkan's data alone");
+        let mut version = sealed;
+        version[4] = 2;
+        assert_eq!(envelope::open(&version), None, "another version");
+    }
 
     const ID: CacheId = CacheId {
         vendor: 0x1002,
