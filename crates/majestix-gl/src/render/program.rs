@@ -22,10 +22,11 @@
 use std::borrow::Cow;
 use std::fmt::Write as _;
 
-use glow::{HasContext, NativeProgram, NativeUniformLocation};
+use glow::{HasContext, NativeProgram, NativeShader, NativeUniformLocation};
 use majestix_core::desc::{Constant, FlatSlot, LayoutEntry, SlotClass, flatten};
 
-use crate::{Error, Result};
+use super::cache;
+use crate::{Device, Error, Result};
 
 pub use majestix_core::translate::{PUSH_BLOCK, binding_name};
 
@@ -119,41 +120,117 @@ pub(crate) fn specialize<'a>(source: &'a str, constants: &[(u32, Constant)]) -> 
     Cow::Owned(format!("{head}{newline}{defines}{tail}"))
 }
 
-/// Compiles and links `stages` and binds `sets` by the naming convention.
-pub(crate) fn link(
-    gl: &glow::Context,
-    stages: &[Stage<'_>],
+/// A program compiling and linking: started, not yet waited on. Where the
+/// driver compiles in parallel, many run at once until [`finish`]ed.
+pub(crate) struct Pending {
+    program: NativeProgram,
+    /// Its shaders, with their stages' names, until finished.
+    shaders: Vec<(NativeShader, &'static str)>,
+    /// What to compile, should the cached binary be refused.
+    stages: Vec<Stage<'static>>,
+    /// Its key in the program cache, while the cache is on.
+    key: Option<u128>,
+    /// Loaded from a binary, not compiled.
+    cached: bool,
+}
+
+/// Starts `stages`: from the program cache where it has them, else
+/// compiled and linked without waiting on either.
+pub(crate) fn start(device: &Device, stages: Vec<Stage<'static>>) -> Result<Pending> {
+    let gl = device.gl();
+    let cache = device.program_cache().borrow();
+    let key = cache.on().then(|| cache::key(&stages));
+    // SAFETY: a fresh program, deleted on failure.
+    let program = unsafe { gl.create_program() }.map_err(Error::Create)?;
+    if let Some(binary) = key.and_then(|k| cache.get(k)) {
+        // SAFETY: a fresh program; a format the driver lists.
+        unsafe { gl.program_binary(program, binary) };
+        return Ok(Pending {
+            program,
+            shaders: Vec::new(),
+            stages,
+            key,
+            cached: true,
+        });
+    }
+    drop(cache);
+    // SAFETY: a fresh program, deleted on failure.
+    match unsafe { compile_and_link(gl, program, &stages, key.is_some()) } {
+        Ok(shaders) => Ok(Pending {
+            program,
+            shaders,
+            stages,
+            key,
+            cached: false,
+        }),
+        Err(e) => {
+            // SAFETY: the program made above, nothing else holds it.
+            unsafe { gl.delete_program(program) };
+            Err(e)
+        }
+    }
+}
+
+/// Whether [`finish`] would return without waiting on the driver: always
+/// where it doesn't compile in parallel.
+pub(crate) fn ready(device: &Device, pending: &Pending) -> bool {
+    // SAFETY: a query on a live program.
+    !device.compiles_in_parallel()
+        || unsafe { device.gl().get_program_completion_status(pending.program) }
+}
+
+/// Waits for `pending`, keeps its binary, binds `sets` by the naming
+/// convention.
+pub(crate) fn finish(
+    device: &Device,
+    mut pending: Pending,
     sets: &[&[LayoutEntry]],
     aliases: &[Alias<'_>],
 ) -> Result<Program> {
-    // SAFETY: fresh objects; every shader is deleted before returning.
+    let gl = device.gl();
+    let mut cache = device.program_cache().borrow_mut();
+    // SAFETY: `pending`'s own objects; each is deleted on every path out.
     unsafe {
-        let program = gl.create_program().map_err(Error::Create)?;
-        let mut shaders = Vec::with_capacity(stages.len());
-        for stage in stages {
-            let shader = match compile(gl, stage) {
-                Ok(s) => s,
+        let mut linked = gl.get_program_link_status(pending.program);
+        if pending.cached && linked {
+            cache.stats.hits += 1;
+        } else if pending.cached {
+            // The driver's own cache moved on: compile after all.
+            cache.stats.rejected += 1;
+            if let Some(key) = pending.key {
+                cache.remove(key);
+            }
+            gl.delete_program(pending.program);
+            pending.program = gl.create_program().map_err(Error::Create)?;
+            pending.cached = false;
+            match compile_and_link(gl, pending.program, &pending.stages, true) {
+                Ok(shaders) => pending.shaders = shaders,
                 Err(e) => {
-                    for s in shaders {
-                        gl.delete_shader(s);
-                    }
-                    gl.delete_program(program);
+                    gl.delete_program(pending.program);
                     return Err(e);
                 }
-            };
-            gl.attach_shader(program, shader);
-            shaders.push(shader);
+            }
+            linked = gl.get_program_link_status(pending.program);
+        } else if pending.key.is_some() {
+            cache.stats.misses += 1;
         }
-        gl.link_program(program);
-        for s in shaders {
-            gl.detach_shader(program, s);
-            gl.delete_shader(s);
+        let program = pending.program;
+        let failed = (!linked).then(|| failure(gl, &pending));
+        for (shader, _) in pending.shaders.drain(..) {
+            gl.detach_shader(program, shader);
+            gl.delete_shader(shader);
         }
-        if !gl.get_program_link_status(program) {
-            let log = gl.get_program_info_log(program);
+        if let Some(e) = failed {
             gl.delete_program(program);
-            return Err(Error::Link(log));
+            return Err(e);
         }
+        if let (Some(key), false) = (pending.key, pending.cached)
+            && let Some(binary) = gl.get_program_binary(program)
+            && !binary.buffer.is_empty()
+        {
+            cache.insert(key, binary);
+        }
+        drop(cache);
         let slots = flatten(sets);
         bind(gl, program, &slots, aliases);
         let base_instance = gl.get_uniform_location(program, "SPIRV_Cross_BaseInstance");
@@ -165,22 +242,67 @@ pub(crate) fn link(
     }
 }
 
-unsafe fn compile(gl: &glow::Context, stage: &Stage<'_>) -> Result<glow::NativeShader> {
-    // SAFETY: a fresh shader, deleted on failure.
+/// Deletes what `pending` made, unfinished.
+pub(crate) fn discard(device: &Device, pending: Pending) {
+    let gl = device.gl();
+    // SAFETY: `pending`'s own objects, nothing else holds them.
     unsafe {
-        let shader = gl.create_shader(stage.kind).map_err(Error::Create)?;
-        gl.shader_source(shader, &stage.source);
-        gl.compile_shader(shader);
-        if gl.get_shader_compile_status(shader) {
-            Ok(shader)
-        } else {
-            let log = gl.get_shader_info_log(shader);
+        for (shader, _) in pending.shaders {
             gl.delete_shader(shader);
-            Err(Error::Compile {
-                stage: stage.name,
-                log,
-            })
         }
+        gl.delete_program(pending.program);
+    }
+}
+
+/// Why a program didn't link: the first stage that didn't compile, else
+/// the linker's log.
+unsafe fn failure(gl: &glow::Context, pending: &Pending) -> Error {
+    // SAFETY: queries on `pending`'s live objects.
+    unsafe {
+        for &(shader, stage) in &pending.shaders {
+            if !gl.get_shader_compile_status(shader) {
+                return Error::Compile {
+                    stage,
+                    log: gl.get_shader_info_log(shader),
+                };
+            }
+        }
+        Error::Link(gl.get_program_info_log(pending.program))
+    }
+}
+
+/// Compiles `stages` into `program` and links it, asking no status: with
+/// `KHR_parallel_shader_compile` the driver works on while the host goes
+/// on. `retrievable` asks for its binary to be kept.
+unsafe fn compile_and_link(
+    gl: &glow::Context,
+    program: NativeProgram,
+    stages: &[Stage<'_>],
+    retrievable: bool,
+) -> Result<Vec<(NativeShader, &'static str)>> {
+    // SAFETY: fresh shaders, deleted on failure; `program` is the caller's.
+    unsafe {
+        let mut shaders = Vec::with_capacity(stages.len());
+        for stage in stages {
+            let shader = match gl.create_shader(stage.kind) {
+                Ok(s) => s,
+                Err(e) => {
+                    for (s, _) in shaders {
+                        gl.delete_shader(s);
+                    }
+                    return Err(Error::Create(e));
+                }
+            };
+            gl.shader_source(shader, &stage.source);
+            gl.compile_shader(shader);
+            gl.attach_shader(program, shader);
+            shaders.push((shader, stage.name));
+        }
+        if retrievable {
+            gl.program_binary_retrievable_hint(program, true);
+        }
+        gl.link_program(program);
+        Ok(shaders)
     }
 }
 

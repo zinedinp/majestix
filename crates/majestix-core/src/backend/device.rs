@@ -111,6 +111,51 @@ pub trait Device<B: Backend>: Clone {
     /// Out of memory, or a shader the driver fails.
     fn create_compute_pipeline(&self, desc: &Compute<'_, B>) -> Result<B::Pipeline, B>;
 
+    /// Several graphics pipelines, one result each, in order. Where the
+    /// driver compiles in parallel (OpenGL's `KHR_parallel_shader_compile`)
+    /// every one starts before any is waited on: what loading a pack or a
+    /// level should call. One by one by default.
+    fn create_graphics_pipelines(&self, descs: &[Graphics<'_, B>]) -> Vec<Result<B::Pipeline, B>> {
+        descs
+            .iter()
+            .map(|d| self.create_graphics_pipeline(d))
+            .collect()
+    }
+
+    /// As [`create_graphics_pipelines`](Self::create_graphics_pipelines),
+    /// for compute pipelines.
+    fn create_compute_pipelines(&self, descs: &[Compute<'_, B>]) -> Vec<Result<B::Pipeline, B>> {
+        descs
+            .iter()
+            .map(|d| self.create_compute_pipeline(d))
+            .collect()
+    }
+
+    /// Turns on the cache pipelines are built with, seeded with `data`:
+    /// what [`pipeline_cache_bytes`](Self::pipeline_cache_bytes) gave in an
+    /// earlier run (empty the first time). Data of another driver, GPU or
+    /// version is dropped, so a stale file costs the compiles only. Again
+    /// later, it replaces the cache. Nothing where the backend keeps none.
+    ///
+    /// # Errors
+    ///
+    /// Out of memory.
+    fn load_pipeline_cache(&self, data: &[u8]) -> Result<(), B> {
+        let _ = data;
+        Ok(())
+    }
+
+    /// What the cache holds now, for the host to save and hand to
+    /// [`load_pipeline_cache`](Self::load_pipeline_cache) next run; empty
+    /// before it, or where the backend keeps none.
+    ///
+    /// # Errors
+    ///
+    /// Out of memory; the device is lost.
+    fn pipeline_cache_bytes(&self) -> Result<Vec<u8>, B> {
+        Ok(Vec::new())
+    }
+
     /// A ring of `len` `T`s per slot of `frames`, written by the CPU.
     ///
     /// # Errors

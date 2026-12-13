@@ -375,6 +375,22 @@ impl b::Device<Vulkan> for Device {
         self.neutral_compute(desc)
     }
 
+    fn load_pipeline_cache(&self, data: &[u8]) -> Result<()> {
+        let cache = Self::create_pipeline_cache(self, data)?;
+        // Pipelines being made with the old one keep it until they're done.
+        if let Some(old) = self.pipeline_cache() {
+            self.retire(old);
+        }
+        self.set_pipeline_cache(Some(cache));
+        Ok(())
+    }
+
+    fn pipeline_cache_bytes(&self) -> Result<Vec<u8>> {
+        self.pipeline_cache().map_or(Ok(Vec::new()), |cache| {
+            Self::pipeline_cache_data(self, cache)
+        })
+    }
+
     fn create_mapped<T: Pod>(
         &self,
         frames: &Frames,

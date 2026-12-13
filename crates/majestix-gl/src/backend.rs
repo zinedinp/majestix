@@ -317,6 +317,31 @@ impl b::Device<OpenGl> for Device {
         Self::create_compute_pipeline(self, desc)
     }
 
+    fn create_graphics_pipelines(&self, descs: &[Graphics<'_>]) -> Vec<crate::Result<Pipeline>> {
+        let mut batch = crate::render::PipelineBatch::new(self);
+        for desc in descs {
+            batch.add_graphics(desc);
+        }
+        batch.finish()
+    }
+
+    fn create_compute_pipelines(&self, descs: &[Compute<'_>]) -> Vec<crate::Result<Pipeline>> {
+        let mut batch = crate::render::PipelineBatch::new(self);
+        for desc in descs {
+            batch.add_compute(desc);
+        }
+        batch.finish()
+    }
+
+    fn load_pipeline_cache(&self, data: &[u8]) -> crate::Result<()> {
+        Self::load_program_cache(self, data);
+        Ok(())
+    }
+
+    fn pipeline_cache_bytes(&self) -> crate::Result<Vec<u8>> {
+        Ok(Self::program_cache_bytes(self))
+    }
+
     fn create_mapped<T: Pod>(
         &self,
         frames: &Frames,

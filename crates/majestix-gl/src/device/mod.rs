@@ -21,6 +21,7 @@ use majestix_core::{Id, Registry};
 use numerobis::gl::{Api, Capability, GlVersion, Identity, Limits, Offer, Plan, VersionInfo};
 
 use crate::handle::{Buffer, Kind, Pipeline, Query, Sampler, TexelView, Texture};
+use crate::render::cache::{CacheStats, ProgramCache};
 use crate::render::pipeline::PipelineData;
 use crate::render::target::Target;
 use crate::{Error, Result};
@@ -75,6 +76,10 @@ struct Shared {
     /// at the first, kept (a name and a driver object per use otherwise).
     scratch: Cell<Option<[glow::NativeFramebuffer; 2]>>,
     compression: Compression,
+    /// Program binaries, once the host turns the cache on.
+    programs: RefCell<ProgramCache>,
+    /// `KHR_parallel_shader_compile`: links don't block until asked.
+    parallel: bool,
 }
 
 /// Which block-compressed formats the context samples, from its version
@@ -230,6 +235,27 @@ impl Device {
         } else {
             false
         };
+        let has = |ext: &str| extensions.iter().any(|e| e == ext);
+        let parallel =
+            has("GL_KHR_parallel_shader_compile") || has("GL_ARB_parallel_shader_compile");
+        if parallel {
+            // SAFETY: the extension's entry point; all the driver's threads.
+            unsafe { gl.max_shader_compiler_threads(u32::MAX) };
+        }
+        let binaries = info.version.api == Api::Es
+            || info.version.at_least(GlVersion::gl(4, 1))
+            || has("GL_ARB_get_program_binary");
+        // SAFETY: queries on the current context, where it keeps binaries.
+        let formats = if binaries {
+            unsafe { binary_formats(&gl) }
+        } else {
+            Vec::new()
+        };
+        let strings = Strings {
+            vendor,
+            renderer,
+            version,
+        };
         // SAFETY: state changes on the current context.
         unsafe {
             if info.version.api == Api::Gl {
@@ -249,13 +275,11 @@ impl Device {
                 completed: Cell::new(0),
                 pipelines: RefCell::new(HashMap::new()),
                 zero_to_one,
-                strings: Strings {
-                    vendor,
-                    renderer,
-                    version,
-                },
+                programs: RefCell::new(ProgramCache::new(formats, &strings)),
+                strings,
                 scratch: Cell::new(None),
                 compression,
+                parallel,
             }),
         })
     }
@@ -266,6 +290,48 @@ impl Device {
 
     pub(crate) fn compression(&self) -> Compression {
         self.shared.compression
+    }
+
+    pub(crate) fn program_cache(&self) -> &RefCell<ProgramCache> {
+        &self.shared.programs
+    }
+
+    /// Whether the driver compiles and links on its own threads
+    /// (`KHR_parallel_shader_compile`): what makes a
+    /// [`PipelineBatch`](crate::render::PipelineBatch) worth it.
+    #[must_use]
+    pub fn compiles_in_parallel(&self) -> bool {
+        self.shared.parallel
+    }
+
+    /// Turns on the program cache with `data`, what
+    /// [`program_cache_bytes`](Self::program_cache_bytes) gave in an earlier
+    /// run (empty the first time): programs it holds are loaded instead of
+    /// compiled, new ones are added. Data of another driver, GPU or GL
+    /// version is dropped. Again later, it starts over from `data`.
+    ///
+    /// Returns whether the cache is on: `false` where the driver keeps no
+    /// binaries (no format, as some GLES drivers).
+    #[allow(
+        clippy::must_use_candidate,
+        reason = "turning the cache on is the call; the answer is a hint"
+    )]
+    pub fn load_program_cache(&self, data: &[u8]) -> bool {
+        let mut cache = self.shared.programs.borrow_mut();
+        cache.load(data);
+        cache.on()
+    }
+
+    /// What the program cache holds, for the host to save; empty while off.
+    #[must_use]
+    pub fn program_cache_bytes(&self) -> Vec<u8> {
+        self.shared.programs.borrow().bytes()
+    }
+
+    /// How the program cache did since it was turned on.
+    #[must_use]
+    pub fn program_cache_stats(&self) -> CacheStats {
+        self.shared.programs.borrow().stats
     }
 
     /// The video memory left, where the driver tells: through
@@ -621,6 +687,23 @@ impl From<Target> for Named {
 }
 
 /// The limits the plan reads, queried only where the context has them.
+/// The program binary formats the driver loads; none where it keeps none.
+unsafe fn binary_formats(gl: &glow::Context) -> Vec<u32> {
+    // SAFETY: queries of the current context, the list as long as it says.
+    unsafe {
+        let count = gl.get_parameter_i32(glow::NUM_PROGRAM_BINARY_FORMATS);
+        let Ok(len) = usize::try_from(count) else {
+            return Vec::new();
+        };
+        if len == 0 {
+            return Vec::new();
+        }
+        let mut formats = vec![0; len];
+        gl.get_parameter_i32_slice(glow::PROGRAM_BINARY_FORMATS, &mut formats);
+        formats.into_iter().map(i32::cast_unsigned).collect()
+    }
+}
+
 fn limits(gl: &glow::Context, version: GlVersion, extensions: &[String]) -> Limits {
     let has = |ext: &str| extensions.iter().any(|e| e == ext);
     let at_least = |gl_v: (u8, u8), es_v: (u8, u8)| match version.api {

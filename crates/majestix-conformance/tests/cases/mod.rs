@@ -56,7 +56,7 @@ type Case<B> = (
     fn(&<B as Backend>::Device, &mut <B as Backend>::Frames) -> bool,
 );
 
-fn cases<B: Shaders>() -> [Case<B>; 16] {
+fn cases<B: Shaders>() -> [Case<B>; 17] {
     [
         ("rows and push constants", rows_and_push_constants::<B>),
         ("textures through sets", textures_through_sets::<B>),
@@ -83,6 +83,7 @@ fn cases<B: Shaders>() -> [Case<B>; 16] {
         ),
         ("compressed blocks", texture::compressed_blocks::<B>),
         ("streamed up and down", texture::streamed_up_and_down::<B>),
+        ("pipelines from a cache", pipelines_from_a_cache::<B>),
     ]
 }
 
@@ -179,6 +180,30 @@ fn quad_pipeline<B: Shaders>(device: &B::Device, depth: Option<Format>) -> B::Pi
             )
         })
         .expect("a pipeline")
+}
+
+/// Pipelines made several at once, in order, with the cache on; its bytes
+/// seed a fresh cache, through which the quad draws as before.
+fn pipelines_from_a_cache<B: Shaders>(device: &B::Device, frames: &mut B::Frames) -> bool {
+    device.load_pipeline_cache(&[]).expect("a cache");
+    let colors = [ColorTarget::new(Format::Rgba8Unorm)];
+    let quad = || Graphics {
+        push: 48,
+        colors: &colors,
+        ..Graphics::new(
+            shader::<B>(Name::QuadVert),
+            Some(shader::<B>(Name::QuadFrag)),
+        )
+    };
+    let made = device.create_graphics_pipelines(&[quad(), quad()]);
+    assert_eq!(made.len(), 2);
+    for pipeline in made {
+        device.retire_pipeline(pipeline.expect("a pipeline"));
+    }
+    let saved = device.pipeline_cache_bytes().expect("the cache's bytes");
+    println!("        ({} bytes cached)", saved.len());
+    device.load_pipeline_cache(&saved).expect("a seeded cache");
+    rows_and_push_constants::<B>(device, frames)
 }
 
 /// The top half drawn green over red: rows lie as Vulkan lays them, and

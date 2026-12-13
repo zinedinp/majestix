@@ -14,8 +14,8 @@ use majestix_gl::desc::{
 };
 use majestix_gl::numerobis::gl::Capability;
 use majestix_gl::{
-    Arena, Compute, Counter, Device, Error, Frames, Graphics, Mapped, Pacing, Presenter, Resource,
-    Shader, Staging, Target, Texture, View,
+    Arena, CacheStats, Compute, Counter, Device, Error, Frames, Graphics, Mapped, Pacing,
+    PipelineBatch, Presenter, Resource, Shader, Staging, Target, Texture, View,
 };
 
 const SIZE: u32 = 8;
@@ -73,7 +73,7 @@ mod common;
 
 type Case = (&'static str, fn(&Device));
 
-const CASES: [Case; 14] = [
+const CASES: [Case; 15] = [
     ("rows lie as in Vulkan", rows_lie_as_in_vulkan),
     ("winding follows Vulkan", winding_follows_vulkan),
     ("sets bind by name", sets_bind_by_name),
@@ -94,6 +94,7 @@ const CASES: [Case; 14] = [
     ("memory budget", memory_budget),
     ("compressed uploads", compressed_uploads),
     ("queries time and count", queries_time_and_count),
+    ("program cache and batches", program_cache_and_batches),
 ];
 
 fn main() {
@@ -890,4 +891,112 @@ fn queries_time_and_count(device: &Device) {
     device.retire(pipeline);
     device.retire(target);
     device.retire(texture);
+}
+
+/// A batch starts every program before waiting on any, errors in their
+/// place; the cache brings the programs back from binaries, which draw as
+/// the compiled ones did.
+fn program_cache_and_batches(device: &Device) {
+    use majestix_gl::desc::{ColorTarget, Constant};
+    println!(
+        "        (parallel compile: {})",
+        device.compiles_in_parallel()
+    );
+    let on = device.load_program_cache(&[]);
+    if !on {
+        println!("        (no program binaries here)");
+    }
+    let colors = [ColorTarget::new(Format::Rgba8Unorm)];
+    let flat = Graphics {
+        colors: &colors,
+        ..Graphics::new(Shader::new(FLAT_VS), Some(Shader::new(FLAT_FS)))
+    };
+    // Another source (a constant defined): another program.
+    let constants = [(3, Constant::Uint(1))];
+    let other = Graphics {
+        colors: &colors,
+        ..Graphics::new(
+            Shader::new(FLAT_VS),
+            Some(Shader {
+                constants: &constants,
+                ..Shader::new(FLAT_FS)
+            }),
+        )
+    };
+    let broken = Graphics {
+        colors: &colors,
+        ..Graphics::new(
+            Shader::new(FLAT_VS),
+            Some(Shader::new("#version 330 core\nvoid main() { nope; }")),
+        )
+    };
+    let mut batch = PipelineBatch::new(device);
+    let a = batch.add_graphics(&flat);
+    let bad = batch.add_graphics(&broken);
+    let b = batch.add_graphics(&other);
+    assert_eq!(batch.len(), 3);
+    assert!(batch.ready_count() <= 3);
+    let mut made = batch.finish();
+    assert!(
+        matches!(
+            &made[bad],
+            Err(Error::Compile {
+                stage: "fragment",
+                ..
+            })
+        ),
+        "{:?}",
+        made[bad]
+    );
+    let b = made.remove(b).expect("the other pipeline");
+    let a = made.remove(a).expect("the flat pipeline");
+    device.retire(a);
+    device.retire(b);
+
+    let saved = device.program_cache_bytes();
+    if on {
+        assert_eq!(
+            device.program_cache_stats(),
+            CacheStats {
+                hits: 0,
+                misses: 3,
+                rejected: 0
+            }
+        );
+        assert!(!saved.is_empty(), "two programs kept");
+    } else {
+        assert_eq!(saved, Vec::<u8>::new());
+    }
+
+    // The next run: the flat program from its binary.
+    assert_eq!(device.load_program_cache(&saved), on);
+    let (texture, target) = color_target(device);
+    let pipeline = device.create_graphics_pipeline(&flat).expect("a pipeline");
+    if on {
+        assert_eq!(device.program_cache_stats().hits, 1, "loaded, not compiled");
+        assert_eq!(device.program_cache_bytes(), saved, "nothing new to keep");
+    }
+    frame_pass(device, &target, |pass| {
+        pass.bind_pipeline(pipeline);
+        pass.push_constants(0, &[0.0f32, 1.0, 0.0, 1.0]);
+        pass.draw(3, 1, 0, 0);
+    });
+    assert!(
+        read(device, texture).iter().all(|&p| p == [0, 255, 0, 255]),
+        "the cached program draws and its push block is bound"
+    );
+    device.retire(pipeline);
+    device.retire(target);
+    device.retire(texture);
+
+    // Data cut short is dropped: compiled again.
+    device.load_program_cache(&saved[..saved.len() / 2]);
+    let pipeline = device.create_graphics_pipeline(&flat).expect("a pipeline");
+    assert_eq!(device.program_cache_stats().hits, 0);
+    device.retire(pipeline);
+
+    // A batch dropped unfinished deletes what it started.
+    let mut dropped = PipelineBatch::new(device);
+    dropped.add_graphics(&flat);
+    drop(dropped);
 }
