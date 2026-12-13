@@ -13,6 +13,7 @@
 mod compute;
 mod draw;
 pub(crate) mod pass;
+mod query;
 mod transfer;
 
 use std::cell::RefCell;
@@ -62,6 +63,8 @@ pub struct Commands<'a> {
     stream: &'a RefCell<Stream>,
     bound: Bound,
     labels: u32,
+    /// The counters with a query open, by [`Counter::bit`](crate::Counter).
+    counting: u16,
     in_pass: Option<Target>,
     frame: u64,
 }
@@ -89,6 +92,7 @@ impl<'a> Recording<'a> {
             stream: &frame.stream,
             bound: Bound::default(),
             labels: 0,
+            counting: 0,
             in_pass: None,
             frame: frame.number(),
         })
@@ -101,6 +105,7 @@ impl<'a> Recording<'a> {
             stream,
             bound: Bound::default(),
             labels: 0,
+            counting: 0,
             in_pass: None,
             frame: crate::sync::submit::OUTSIDE,
         })
@@ -114,9 +119,10 @@ impl<'a> Recording<'a> {
     ///
     /// # Panics
     ///
-    /// With a label still open.
+    /// With a label or a query still open.
     pub fn finish(self) -> Result<Recorded> {
         assert_eq!(self.0.labels, 0, "a debug label left open");
+        assert_eq!(self.0.counting, 0, "a query left open");
         Ok(Recorded {
             frame: self.0.frame,
         })

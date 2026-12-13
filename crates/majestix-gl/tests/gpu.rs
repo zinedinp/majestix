@@ -14,8 +14,8 @@ use majestix_gl::desc::{
 };
 use majestix_gl::numerobis::gl::Capability;
 use majestix_gl::{
-    Arena, Compute, Device, Error, Frames, Graphics, Mapped, Pacing, Presenter, Resource, Shader,
-    Staging, Target, Texture, View,
+    Arena, Compute, Counter, Device, Error, Frames, Graphics, Mapped, Pacing, Presenter, Resource,
+    Shader, Staging, Target, Texture, View,
 };
 
 const SIZE: u32 = 8;
@@ -73,7 +73,7 @@ mod common;
 
 type Case = (&'static str, fn(&Device));
 
-const CASES: [Case; 13] = [
+const CASES: [Case; 14] = [
     ("rows lie as in Vulkan", rows_lie_as_in_vulkan),
     ("winding follows Vulkan", winding_follows_vulkan),
     ("sets bind by name", sets_bind_by_name),
@@ -93,6 +93,7 @@ const CASES: [Case; 13] = [
     ),
     ("memory budget", memory_budget),
     ("compressed uploads", compressed_uploads),
+    ("queries time and count", queries_time_and_count),
 ];
 
 fn main() {
@@ -820,4 +821,73 @@ fn compressed_uploads(device: &Device) {
         made += 1;
     }
     println!("        ({made} compressed formats)");
+}
+
+fn queries_time_and_count(device: &Device) {
+    let (texture, target) = color_target(device);
+    let colors = [majestix_gl::desc::ColorTarget::new(Format::Rgba8Unorm)];
+    let pipeline = device
+        .create_graphics_pipeline(&Graphics {
+            colors: &colors,
+            ..Graphics::new(Shader::new(FLAT_VS), Some(Shader::new(FLAT_FS)))
+        })
+        .expect("a pipeline");
+    let query = || device.create_query().expect("a query");
+    let marks = [query(), query()];
+    let (any, vertices, fragments) = (query(), query(), query());
+    let statistics = device.counts(Counter::VertexShaderInvocations);
+    assert_eq!(
+        statistics,
+        device.has(Capability::PipelineStatistics),
+        "statistics as the plan says"
+    );
+    frame_pass(device, &target, |pass| {
+        if device.timestamps() {
+            pass.write_timestamp(marks[0]);
+        }
+        pass.begin_query(Counter::AnySamplesPassed, any);
+        if statistics {
+            pass.begin_query(Counter::VertexShaderInvocations, vertices);
+            pass.begin_query(Counter::FragmentShaderInvocations, fragments);
+        }
+        pass.bind_pipeline(pipeline);
+        pass.push_constants(0, &[0.0f32, 1.0, 0.0, 1.0]);
+        pass.draw(3, 1, 0, 0);
+        pass.end_query(Counter::AnySamplesPassed);
+        if statistics {
+            pass.end_query(Counter::VertexShaderInvocations);
+            pass.end_query(Counter::FragmentShaderInvocations);
+        }
+        if device.timestamps() {
+            pass.write_timestamp(marks[1]);
+        }
+        let twice = catch_unwind(AssertUnwindSafe(|| {
+            pass.end_query(Counter::AnySamplesPassed);
+        }));
+        assert!(twice.is_err(), "a query ended twice");
+    });
+    assert_eq!(
+        device.query_results(&[any]),
+        Some(vec![1]),
+        "samples passed"
+    );
+    if device.timestamps() {
+        let t = device.query_results(&marks).expect("written after idle");
+        assert!(t[1] >= t[0], "time runs forward: {t:?}");
+    }
+    if statistics {
+        let n = device
+            .query_results(&[vertices, fragments])
+            .expect("counted after idle");
+        assert!(n[0] >= 3, "three vertices at least: {n:?}");
+        assert!(n[1] >= u64::from(SIZE * SIZE), "every pixel shaded: {n:?}");
+    }
+    for q in marks.into_iter().chain([any, vertices, fragments]) {
+        device.retire(q);
+    }
+    let stale = catch_unwind(AssertUnwindSafe(|| device.query_results(&[any])));
+    assert!(stale.is_err(), "a retired query was read");
+    device.retire(pipeline);
+    device.retire(target);
+    device.retire(texture);
 }

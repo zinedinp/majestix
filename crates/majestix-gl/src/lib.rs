@@ -27,7 +27,7 @@
 //! # The tree
 //!
 //! - [`device`] - the context, its plan and quirks, handle bookkeeping.
-//! - [`resource`] - buffers, textures, samplers.
+//! - [`resource`] - buffers, textures, samplers, queries.
 //! - [`render`] - programs, pipelines, targets, bind sets.
 //! - [`sync`] - frames, mapped rings, staging.
 //! - [`command`] - recording.
@@ -55,7 +55,8 @@ pub use backend::OpenGl;
 pub use command::{Commands, InPass, Recorded, Recording};
 pub use device::{Device, Handle, Named, Severity, Strings};
 pub use error::{Error, Result};
-pub use handle::{Buffer, Id, Pipeline, Sampler, TexelView, Texture};
+pub use handle::{Buffer, Id, Pipeline, Query, Sampler, TexelView, Texture};
 pub use present::{Acquired, Presenter};
 pub use render::{Alias, BindSet, Compute, Graphics, Resource, Shader, Target, View};
+pub use resource::query::Counter;
 pub use sync::{Arena, Frame, Frames, Mapped, Slot, Staging, Submission, Write};

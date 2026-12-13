@@ -20,7 +20,7 @@ use majestix_core::desc::{BlockFormat, Family};
 use majestix_core::{Id, Registry};
 use numerobis::gl::{Api, Capability, GlVersion, Identity, Limits, Offer, Plan, VersionInfo};
 
-use crate::handle::{Buffer, Kind, Pipeline, Sampler, TexelView, Texture};
+use crate::handle::{Buffer, Kind, Pipeline, Query, Sampler, TexelView, Texture};
 use crate::render::pipeline::PipelineData;
 use crate::render::target::Target;
 use crate::{Error, Result};
@@ -54,7 +54,7 @@ macro_rules! handle {
         }
     )*};
 }
-handle!(Buffer, Texture, TexelView, Sampler, Pipeline, Target);
+handle!(Buffer, Texture, TexelView, Sampler, Pipeline, Target, Query);
 
 static NEXT_DEVICE: AtomicU32 = AtomicU32::new(1);
 
@@ -483,6 +483,7 @@ impl Device {
                 Kind::Sampler => self.gl().delete_sampler(glow::NativeSampler(name)),
                 Kind::Framebuffer => self.gl().delete_framebuffer(glow::NativeFramebuffer(name)),
                 Kind::VertexArray => self.gl().delete_vertex_array(glow::NativeVertexArray(name)),
+                Kind::Query => self.gl().delete_query(glow::NativeQuery(name)),
                 Kind::Program => {
                     if let Some(data) = self.shared.pipelines.borrow_mut().remove(&id.slot())
                         && let Some(vao) = data.vao
@@ -571,6 +572,7 @@ impl Drop for Shared {
                     Kind::VertexArray => {
                         self.gl.delete_vertex_array(glow::NativeVertexArray(name));
                     }
+                    Kind::Query => self.gl.delete_query(glow::NativeQuery(name)),
                     Kind::Program => self.gl.delete_program(glow::NativeProgram(name)),
                 }
             }

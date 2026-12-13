@@ -3,7 +3,7 @@
 //! A retired or foreign handle fails the check and panics instead of
 //! naming a deleted (and maybe reused) GL object.
 
-use glow::{NativeBuffer, NativeProgram, NativeSampler, NativeTexture};
+use glow::{NativeBuffer, NativeProgram, NativeQuery, NativeSampler, NativeTexture};
 use majestix_core::desc::{BlockFormat, BufferUsage, Dimension, Extent, Format, TextureUsage};
 
 pub use majestix_core::Id;
@@ -20,6 +20,7 @@ pub enum Kind {
     Program,
     Framebuffer,
     VertexArray,
+    Query,
 }
 
 impl majestix_core::Kind for Kind {
@@ -34,7 +35,8 @@ impl majestix_core::Kind for Kind {
             3 => Self::Sampler,
             4 => Self::Program,
             5 => Self::Framebuffer,
-            _ => Self::VertexArray,
+            6 => Self::VertexArray,
+            _ => Self::Query,
         }
     }
 }
@@ -202,6 +204,27 @@ pub struct Sampler {
 impl Sampler {
     #[must_use]
     pub fn raw(&self) -> NativeSampler {
+        self.raw
+    }
+
+    #[must_use]
+    pub fn id(&self) -> Id {
+        self.id
+    }
+}
+
+/// A query object: a timestamp, or a count between
+/// [`Commands::begin_query`](crate::Commands::begin_query) and its end.
+/// Its result is read by [`Device::query_results`](crate::Device::query_results).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Query {
+    pub(crate) raw: NativeQuery,
+    pub(crate) id: Id,
+}
+
+impl Query {
+    #[must_use]
+    pub fn raw(&self) -> NativeQuery {
         self.raw
     }
 
