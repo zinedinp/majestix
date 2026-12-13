@@ -1,7 +1,8 @@
 //! Windows: DXGI's output description, `DisplayConfig`'s advanced colour
-//! state and SDR white level, and the monitor's EDID from the registry.
+//! state, SDR white level, modes and specialization, and the monitor's
+//! EDID from the registry.
 
-use super::{AdvancedColor, DisplayInfo, MonitorId, OsColor, Output};
+use super::{AdvancedColor, DisplayInfo, Mode, MonitorId, OsColor, Output, Specialization};
 use keinbonus::hdr::formats::edid::Edid;
 use numerobis::directx::modern::color::OutputDesc1;
 use windows::Win32::Graphics::Dxgi::{
@@ -10,19 +11,24 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::core::Interface as _;
 use windows_sys::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
+    DISPLAYCONFIG_DEVICE_INFO_GET_MONITOR_SPECIALIZATION,
     DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-    DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
-    DISPLAYCONFIG_DEVICE_INFO_TYPE, DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_MODE_INFO,
-    DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
-    DISPLAYCONFIG_TARGET_DEVICE_NAME, DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes,
+    DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE,
+    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_DEVICE_INFO_TYPE,
+    DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_GET_MONITOR_SPECIALIZATION,
+    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_TARGET, DISPLAYCONFIG_PATH_INFO,
+    DISPLAYCONFIG_PATH_TARGET_INFO, DISPLAYCONFIG_RATIONAL, DISPLAYCONFIG_SDR_WHITE_LEVEL,
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME,
+    DISPLAYCONFIG_TARGET_PREFERRED_MODE, DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes,
     QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
 };
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LUID};
 use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_BINARY, RegGetValueW};
 
 pub(super) fn query(monitor: &MonitorId, info: &mut DisplayInfo) {
-    let desc = monitor.hmonitor.and_then(dxgi_output);
-    if let Some(desc) = &desc {
+    let found = monitor.hmonitor.and_then(|h| dxgi_output(h, true));
+    let desc = found.as_ref().and_then(|f| f.desc.as_ref());
+    if let Some(desc) = desc {
         info.output = Some(Output {
             hdr: desc.hdr(),
             bits_per_color: desc.bits_per_color,
@@ -30,13 +36,17 @@ pub(super) fn query(monitor: &MonitorId, info: &mut DisplayInfo) {
             max_full_frame: f64::from(desc.max_full_frame_luminance),
         });
     }
+    info.adapter_luid = found.as_ref().map(|f| f.luid);
     // The GDI name ties DXGI's output to DisplayConfig's path.
-    let gdi = desc.map(|d| d.name()).or_else(|| monitor.name.clone());
+    let gdi = desc.map(OutputDesc1::name).or_else(|| monitor.name.clone());
     let Some(target) = gdi.as_deref().and_then(display_config) else {
         return;
     };
     info.os = Some(target.os);
     info.name = target.name;
+    info.mode = target.mode;
+    info.preferred = target.preferred;
+    info.specialization = target.specialization;
     info.edid = target
         .path
         .as_deref()
@@ -44,19 +54,43 @@ pub(super) fn query(monitor: &MonitorId, info: &mut DisplayInfo) {
         .and_then(|bytes| Edid::parse(&bytes));
 }
 
-/// The DXGI output showing `hmonitor`.
-fn dxgi_output(hmonitor: isize) -> Option<OutputDesc1> {
+/// What one walk over DXGI's outputs found for a monitor.
+struct Found {
+    /// `IDXGIOutput6::GetDesc1`, when asked for and the output has it.
+    desc: Option<OutputDesc1>,
+    /// The adapter scanning it out, as Vulkan's `deviceLUID`.
+    luid: [u8; 8],
+}
+
+/// The DXGI output showing `hmonitor` and its adapter, in one walk; its
+/// `GetDesc1` only when `describe`.
+fn dxgi_output(hmonitor: isize, describe: bool) -> Option<Found> {
     // SAFETY: plain COM calls; each interface is released when dropped.
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
         for adapter in (0..).map_while(|i| factory.EnumAdapters1(i).ok()) {
             for output in (0..).map_while(|i| adapter.EnumOutputs(i).ok()) {
-                let Ok(desc) = output.cast::<IDXGIOutput6>().and_then(|o| o.GetDesc1()) else {
+                // `GetDesc` is on every output, `GetDesc1` only on `IDXGIOutput6`.
+                let Ok(plain) = output.GetDesc() else {
                     continue;
                 };
-                if desc.Monitor.0.addr() == hmonitor.cast_unsigned() {
-                    return Some(output_desc(&desc));
+                if plain.Monitor.0.addr() != hmonitor.cast_unsigned() {
+                    continue;
                 }
+                let luid = adapter.GetDesc1().ok()?.AdapterLuid;
+                let desc = describe
+                    .then(|| {
+                        output
+                            .cast::<IDXGIOutput6>()
+                            .and_then(|o| o.GetDesc1())
+                            .ok()
+                    })
+                    .flatten()
+                    .map(|d| output_desc(&d));
+                return Some(Found {
+                    desc,
+                    luid: luid_bytes(luid.LowPart, luid.HighPart),
+                });
             }
         }
     }
@@ -66,22 +100,29 @@ fn dxgi_output(hmonitor: isize) -> Option<OutputDesc1> {
 /// The LUID of the adapter that scans out `hmonitor`, as Vulkan's
 /// `deviceLUID` bytes (`LowPart` then `HighPart`, little-endian).
 pub(super) fn adapter_luid(hmonitor: isize) -> Option<[u8; 8]> {
-    // SAFETY: plain COM calls; each interface is released when dropped.
-    unsafe {
-        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-        for adapter in (0..).map_while(|i| factory.EnumAdapters1(i).ok()) {
-            for output in (0..).map_while(|i| adapter.EnumOutputs(i).ok()) {
-                let Ok(desc) = output.GetDesc() else {
-                    continue;
-                };
-                if desc.Monitor.0.addr() == hmonitor.cast_unsigned() {
-                    let luid = adapter.GetDesc1().ok()?.AdapterLuid;
-                    return Some(luid_bytes(luid.LowPart, luid.HighPart));
-                }
-            }
-        }
+    dxgi_output(hmonitor, false).map(|f| f.luid)
+}
+
+/// A DXGI factory whose `IsCurrent` turns false once the outputs change.
+pub(super) struct Watch(IDXGIFactory1);
+
+impl Watch {
+    pub(super) fn new() -> Option<Self> {
+        // SAFETY: a plain COM call.
+        unsafe { CreateDXGIFactory1().ok().map(Self) }
     }
-    None
+
+    /// Whether the outputs changed; a fresh factory watches from then on.
+    pub(super) fn changed(&mut self) -> bool {
+        // SAFETY: a plain COM call on a live factory.
+        if unsafe { self.0.IsCurrent() }.as_bool() {
+            return false;
+        }
+        if let Some(fresh) = Self::new() {
+            *self = fresh;
+        }
+        true
+    }
 }
 
 /// A LUID as the 8 bytes Vulkan's `deviceLUID` holds.
@@ -119,6 +160,9 @@ struct Target {
     name: Option<String>,
     /// The monitor's device interface path, for its registry key.
     path: Option<String>,
+    mode: Option<Mode>,
+    preferred: Option<Mode>,
+    specialization: Option<Specialization>,
 }
 
 fn display_config(gdi: &str) -> Option<Target> {
@@ -201,6 +245,9 @@ fn display_config(gdi: &str) -> Option<Target> {
         }
         return Some(Target {
             os,
+            mode: current_mode(path, &modes),
+            preferred: preferred_mode(t),
+            specialization: specialization(t),
             name: named
                 .then(|| wide(&name.monitorFriendlyDeviceName))
                 .filter(|n| !n.is_empty()),
@@ -210,6 +257,75 @@ fn display_config(gdi: &str) -> Option<Target> {
         });
     }
     None
+}
+
+/// The mode `path`'s target runs: its mode entry's signal, else the
+/// path's refresh alone (no size).
+fn current_mode(path: &DISPLAYCONFIG_PATH_INFO, modes: &[DISPLAYCONFIG_MODE_INFO]) -> Option<Mode> {
+    let t = &path.targetInfo;
+    // SAFETY: without `QDC_VIRTUAL_MODE_AWARE` the union is the plain index.
+    let index = unsafe { t.Anonymous.modeInfoIdx };
+    let signal = modes
+        .get(index as usize)
+        .filter(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET)
+        // SAFETY: a target entry holds a target mode.
+        .map(|m| unsafe { m.Anonymous.targetMode.targetVideoSignalInfo });
+    match signal {
+        Some(s) => Some(Mode {
+            width: s.activeSize.cx,
+            height: s.activeSize.cy,
+            refresh: hz(s.vSyncFreq),
+        }),
+        None => Some(Mode {
+            refresh: hz(t.refreshRate),
+            ..Mode::default()
+        })
+        .filter(|m| m.refresh > 0.0),
+    }
+}
+
+/// The panel's native mode, for target `t`.
+fn preferred_mode(t: &DISPLAYCONFIG_PATH_TARGET_INFO) -> Option<Mode> {
+    let mut native = DISPLAYCONFIG_TARGET_PREFERRED_MODE {
+        header: header::<DISPLAYCONFIG_TARGET_PREFERRED_MODE>(
+            DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE,
+            t.adapterId,
+            t.id,
+        ),
+        ..Default::default()
+    };
+    device_info(&mut native.header).then(|| Mode {
+        width: native.width,
+        height: native.height,
+        refresh: hz(native.targetMode.targetVideoSignalInfo.vSyncFreq),
+    })
+}
+
+/// Whether target `t` is specialized; `None` before Windows 11, where the
+/// request fails (unknown, not "no").
+fn specialization(t: &DISPLAYCONFIG_PATH_TARGET_INFO) -> Option<Specialization> {
+    let mut special = DISPLAYCONFIG_GET_MONITOR_SPECIALIZATION {
+        header: header::<DISPLAYCONFIG_GET_MONITOR_SPECIALIZATION>(
+            DISPLAYCONFIG_DEVICE_INFO_GET_MONITOR_SPECIALIZATION,
+            t.adapterId,
+            t.id,
+        ),
+        ..Default::default()
+    };
+    if !device_info(&mut special.header) {
+        return None;
+    }
+    // SAFETY: every bit pattern is a valid `u32`.
+    Some(Specialization(unsafe { special.Anonymous.value }))
+}
+
+/// A `DisplayConfig` rational in Hz; 0 for a zero denominator.
+fn hz(r: DISPLAYCONFIG_RATIONAL) -> f64 {
+    if r.Denominator == 0 {
+        0.0
+    } else {
+        f64::from(r.Numerator) / f64::from(r.Denominator)
+    }
 }
 
 /// A request header for a `T` packet.

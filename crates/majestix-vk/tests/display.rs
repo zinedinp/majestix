@@ -3,7 +3,7 @@
 
 #![cfg(windows)]
 
-use majestix_vk::present::display::{self, Compositor, MonitorId};
+use majestix_vk::present::display::{self, Compositor, DisplayWatch, MonitorId};
 use windows_sys::Win32::Foundation::POINT;
 use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
 
@@ -19,6 +19,21 @@ fn the_primary_monitor_answers() {
     for line in info.lines() {
         eprintln!("{line}");
     }
+    for mode in [info.mode, info.preferred].into_iter().flatten() {
+        assert!(mode.refresh > 0.0, "a mode with a refresh: {mode:?}");
+        assert!(mode.frame_time().is_some());
+    }
+    if let Some(native) = info.preferred {
+        assert!(native.width > 0 && native.height > 0);
+    }
+    // The same walk as the standalone call.
+    assert_eq!(
+        info.adapter_luid,
+        display::adapter_luid(&MonitorId {
+            hmonitor: Some(hmonitor as isize),
+            name: None,
+        })
+    );
     if let Some(output) = info.output {
         assert!(output.mastering.max_luminance >= 0.0);
         assert!(
@@ -26,4 +41,12 @@ fn the_primary_monitor_answers() {
             "DXGI found the output, DisplayConfig too"
         );
     }
+}
+
+#[test]
+fn a_watch_sees_no_change_while_nothing_changes() {
+    let mut watch = DisplayWatch::new().expect("DXGI makes a factory");
+    // A monitor plugged in or HDR switched during the test would say so.
+    assert!(!watch.changed());
+    assert!(!watch.changed());
 }

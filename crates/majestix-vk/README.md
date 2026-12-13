@@ -71,7 +71,7 @@ All on by default; a compute host without a window takes
 | Feature | What | Pulls in |
 |---|---|---|
 | `window` | `Instance::surface` from raw window handles | `ash-window`, `raw-window-handle` |
-| `display` | `present::display`: EDID, HDR range, the GPU driving a monitor | `keinbonus`, `windows`/`windows-sys` (Windows) |
+| `display` | `present::display`: EDID, HDR range, modes and native mode, the GPU driving a monitor, a watch for display changes | `keinbonus`, `windows`/`windows-sys` (Windows) |
 | `wayland` | how a Wayland compositor shows an output (with `display`) | `wayland-client`, `wayland-protocols` (Linux) |
 | `dxgi` | HDR10+ through a DXGI swapchain | `windows` (Windows) |
 

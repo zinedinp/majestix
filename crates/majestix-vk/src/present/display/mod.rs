@@ -32,6 +32,60 @@ pub struct DisplayInfo {
     pub compositor_color: Option<CompositorColor>,
     /// The monitor's EDID, its colour parts.
     pub edid: Option<Edid>,
+    /// The mode the link carries now (Windows' `DisplayConfig`).
+    pub mode: Option<Mode>,
+    /// The panel's own mode: native resolution, its refresh there
+    /// (Windows' `DisplayConfig`). What exclusive or borderless
+    /// fullscreen should ask for.
+    pub preferred: Option<Mode>,
+    /// The LUID of the GPU that scans the monitor out, as Vulkan's
+    /// `deviceLUID` bytes (Windows, through DXGI): [`DisplayInfo::gpu`].
+    pub adapter_luid: Option<[u8; 8]>,
+    /// Whether Windows reserves the monitor for one use (Windows 11).
+    pub specialization: Option<Specialization>,
+}
+
+/// A video mode: the signal's active pixels and its vertical refresh.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Mode {
+    pub width: u32,
+    pub height: u32,
+    /// Hz; on a variable refresh link, its top.
+    pub refresh: f64,
+}
+
+impl Mode {
+    /// One refresh period; `None` for a refresh of 0 (unknown).
+    #[must_use]
+    pub fn frame_time(self) -> Option<std::time::Duration> {
+        (self.refresh > 0.0).then(|| std::time::Duration::from_secs_f64(1.0 / self.refresh))
+    }
+}
+
+/// `DISPLAYCONFIG_GET_MONITOR_SPECIALIZATION`'s bits: a monitor Windows
+/// sets aside for one purpose (a headset, a specialized display), which
+/// the desktop does not use and a host should not pick by default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Specialization(pub u32);
+
+impl Specialization {
+    /// The monitor is specialized now.
+    #[must_use]
+    pub const fn enabled(self) -> bool {
+        self.0 & 1 != 0
+    }
+
+    /// The monitor can be specialized.
+    #[must_use]
+    pub const fn available_for_monitor(self) -> bool {
+        self.0 & 2 != 0
+    }
+
+    /// The system can specialize monitors.
+    #[must_use]
+    pub const fn available_for_system(self) -> bool {
+        self.0 & 4 != 0
+    }
 }
 
 /// `IDXGIOutput6::GetDesc1`, decoded.
@@ -154,7 +208,8 @@ pub fn query(monitor: &MonitorId) -> DisplayInfo {
 }
 
 /// The LUID of the GPU that scans out `monitor` (Windows, through DXGI);
-/// `None` elsewhere, or when DXGI doesn't know the monitor.
+/// `None` elsewhere, or when DXGI doesn't know the monitor. [`query`]
+/// gives it too ([`DisplayInfo::adapter_luid`]), from the same walk.
 #[must_use]
 pub fn adapter_luid(monitor: &MonitorId) -> Option<[u8; 8]> {
     #[cfg(windows)]
@@ -176,8 +231,50 @@ pub fn adapter_luid(monitor: &MonitorId) -> Option<[u8; 8]> {
 /// usual then.
 #[must_use]
 pub fn gpu_for_monitor<'a>(gpus: &'a [crate::Gpu], monitor: &MonitorId) -> Option<&'a crate::Gpu> {
-    let luid = adapter_luid(monitor)?;
+    find_gpu(gpus, adapter_luid(monitor)?)
+}
+
+fn find_gpu(gpus: &[crate::Gpu], luid: [u8; 8]) -> Option<&crate::Gpu> {
     gpus.iter().find(|g| g.luid() == Some(luid))
+}
+
+/// Tells a host when to [`query`] again: the outputs, their modes or
+/// their HDR state changed (a monitor plugged in, "Use HDR" switched, a
+/// new resolution). Cheap enough to ask once a frame.
+///
+/// Windows only (DXGI's `IDXGIFactory1::IsCurrent`): [`DisplayWatch::new`]
+/// is `None` where the platform can't tell.
+pub struct DisplayWatch {
+    #[cfg(windows)]
+    factory: windows::Watch,
+}
+
+impl DisplayWatch {
+    /// A watch from now on; `None` where the platform can't tell.
+    #[must_use]
+    pub fn new() -> Option<Self> {
+        #[cfg(windows)]
+        {
+            windows::Watch::new().map(|factory| Self { factory })
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
+    /// Whether anything changed since the watch was made or last said so;
+    /// once `true`, it watches from now on.
+    pub fn changed(&mut self) -> bool {
+        #[cfg(windows)]
+        {
+            self.factory.changed()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
 }
 
 fn compositor() -> Compositor {
@@ -242,6 +339,13 @@ impl DisplayInfo {
             .filter(|c| c.transfer.is_some_and(Transfer::is_hdr))
     }
 
+    /// Which of `gpus` scans the monitor out, by [`adapter_luid`](Self::adapter_luid):
+    /// [`gpu_for_monitor`] without asking DXGI again.
+    #[must_use]
+    pub fn gpu<'a>(&self, gpus: &'a [crate::Gpu]) -> Option<&'a crate::Gpu> {
+        find_gpu(gpus, self.adapter_luid?)
+    }
+
     /// The VESA `DisplayHDR` tier the peak would reach, a hint only (the
     /// certification tests far more than the peak).
     #[must_use]
@@ -278,6 +382,23 @@ impl DisplayInfo {
                 os.advanced.wide_color_enforced(),
                 os.bits_per_channel,
                 os.sdr_white.map_or("unknown".to_owned(), |w| format!("{w:.0} cd/m2"))
+            ));
+        }
+        let mode = |m: Mode| format!("{}x{} at {:.3} Hz", m.width, m.height, m.refresh);
+        match (self.mode, self.preferred) {
+            (None, None) => {}
+            (now, native) => lines.push(format!(
+                "mode: {}, native {}",
+                now.map_or("unknown".to_owned(), mode),
+                native.map_or("unknown".to_owned(), mode)
+            )),
+        }
+        if let Some(s) = self.specialization {
+            lines.push(format!(
+                "specialization: on {}, monitor can {}, system can {}",
+                s.enabled(),
+                s.available_for_monitor(),
+                s.available_for_system()
             ));
         }
         if let Some(c) = &self.compositor_color {
@@ -350,6 +471,35 @@ mod tests {
             os.supported() && os.enabled() && !os.wide_color_enforced() && !os.force_disabled()
         );
         assert!(info.lines().iter().any(|l| l.starts_with("dxgi: hdr true")));
+    }
+
+    #[test]
+    fn modes_and_specialization_read_and_print() {
+        let mode = Mode {
+            width: 3840,
+            height: 2160,
+            refresh: 120.0,
+        };
+        assert_eq!(
+            mode.frame_time(),
+            Some(std::time::Duration::from_secs_f64(1.0 / 120.0))
+        );
+        assert_eq!(Mode::default().frame_time(), None);
+        let s = Specialization(0b110);
+        assert!(!s.enabled() && s.available_for_monitor() && s.available_for_system());
+        let info = DisplayInfo {
+            mode: Some(mode),
+            specialization: Some(s),
+            ..DisplayInfo::default()
+        };
+        let lines = info.lines();
+        assert!(lines.contains(&"mode: 3840x2160 at 120.000 Hz, native unknown".to_owned()));
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("specialization: on false"))
+        );
+        assert!(info.gpu(&[]).is_none());
     }
 
     #[test]

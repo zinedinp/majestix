@@ -43,7 +43,7 @@ keinbonus = { workspace = true, features = ["display"], optional = true }
 # DXGI swapchain HDR10+ goes through (`present::dxgi`).
 [target.'cfg(windows)'.dependencies]
 numerobis = { workspace = true, features = ["vulkan", "directx"] }
-windows = { version = "0.62.2", default-features = false, optional = true, features = [
+windows = { version = "0.101.0", default-features = false, optional = true, features = [
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D12",
     "Win32_Graphics_Dxgi",
@@ -52,7 +52,7 @@ windows = { version = "0.62.2", default-features = false, optional = true, featu
     "Win32_Security",
     "Win32_System_Threading",
 ] }
-windows-sys = { version = "0.61.2", optional = true, features = [
+windows-sys = { version = "0.101.0", optional = true, features = [
     "Win32_Devices_Display",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
@@ -66,7 +66,7 @@ wayland-protocols = { version = "0.32.13", features = ["client", "staging"], opt
 
 # The swapchain test opens a Win32 window.
 [target.'cfg(windows)'.dev-dependencies]
-windows-sys = { version = "0.61.2", features = [
+windows-sys = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_UI_WindowsAndMessaging",
