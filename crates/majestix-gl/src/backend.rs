@@ -107,9 +107,13 @@ impl Device {
             self.has(Capability::StorageInVertex),
         );
         set(Features::DRAW_INDIRECT, self.has(Capability::DrawIndirect));
+        // A multi-draw's first instances reach the shaders only through
+        // `gl_BaseInstance`: the uniform emulating it holds one per call.
         set(
             Features::MULTI_DRAW_INDIRECT,
-            self.has(Capability::MultiDrawIndirect) && self.has(Capability::BaseInstance),
+            self.has(Capability::MultiDrawIndirect)
+                && self.has(Capability::BaseInstance)
+                && self.has(Capability::ShaderDrawParameters),
         );
         set(
             Features::INDIRECT_COUNT,
