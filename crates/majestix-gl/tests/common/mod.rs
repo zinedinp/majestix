@@ -162,3 +162,27 @@ impl App<'_> {
         (self.each)(&device, &name);
     }
 }
+
+thread_local! {
+    /// This thread is in [`catch_quietly`].
+    static QUIET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `f`'s panic caught, without its message: a check that a misuse panics
+/// reads as one, not as a failure. Panics on other threads (the parallel
+/// tests') still print.
+pub fn catch_quietly<R>(f: impl FnOnce() -> R) -> std::thread::Result<R> {
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        let loud = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if !QUIET.with(std::cell::Cell::get) {
+                loud(info);
+            }
+        }));
+    });
+    QUIET.with(|q| q.set(true));
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    QUIET.with(|q| q.set(false));
+    caught
+}

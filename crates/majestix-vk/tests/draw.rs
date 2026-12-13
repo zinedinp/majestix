@@ -5,8 +5,6 @@
 
 mod common;
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
-
 use common::{Gpu, both};
 use majestix_vk::ash::vk;
 use majestix_vk::sync::barrier::{ImageBarrier, MemoryBarrier, Scope};
@@ -222,11 +220,11 @@ fn triangle_with_descriptors() {
         // The set names the buffer: it goes with it.
         assert!(device.retire(color));
         assert!(!device.is_live(&set), "set outlived its buffer");
-        let bound = catch_unwind(AssertUnwindSafe(|| {
+        let bound = common::catch_quietly(|| {
             device.run_now(queue, |rec| {
                 rec.bind_descriptor_sets(vk::PipelineBindPoint::GRAPHICS, layout, 0, &[set], &[]);
             })
-        }));
+        });
         assert!(bound.is_err(), "a stale set was bound");
         assert!(!device.retire(set), "already retired with its buffer");
         drop((readback, target, pass));
@@ -347,7 +345,7 @@ fn compute_and_dynamic_offsets() {
             .unwrap();
         assert_eq!(set.dynamic_count(), 1);
         let bind = |offset: u32| {
-            catch_unwind(AssertUnwindSafe(|| {
+            common::catch_quietly(|| {
                 device
                     .run_now(queue, |rec| {
                         rec.bind_descriptor_sets(
@@ -359,7 +357,7 @@ fn compute_and_dynamic_offsets() {
                         );
                     })
                     .unwrap();
-            }))
+            })
             .is_ok()
         };
         assert!(bind(768), "the last 256 bytes");
@@ -577,7 +575,7 @@ fn uploads_and_byte_writes() {
                 assert_eq!(&bytes[3..7], 0xAABB_CCDDu32.to_le_bytes());
                 assert_eq!(&bytes[256..260], 1.0f32.to_le_bytes());
                 drop(bytes);
-                let past = catch_unwind(AssertUnwindSafe(|| uniforms.write(frame, 510, &0u32)));
+                let past = common::catch_quietly(|| uniforms.write(frame, 510, &0u32));
                 assert!(past.is_err(), "a write past the range");
 
                 let mut own = Mapped::<u32>::for_slot(
@@ -605,9 +603,9 @@ fn uploads_and_byte_writes() {
         .unwrap();
         drop(frame);
         let next = frames.begin().unwrap();
-        let reached = catch_unwind(AssertUnwindSafe(|| {
+        let reached = common::catch_quietly(|| {
             other.get_mut(&next).fill(1);
-        }));
+        });
         assert!(
             reached.is_err(),
             "a buffer of one slot reached from another"

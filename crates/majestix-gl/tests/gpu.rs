@@ -618,7 +618,7 @@ fn stale_handles_panic(device: &Device) {
         })
         .expect("a buffer");
     device.retire(buffer);
-    let stale = catch_unwind(AssertUnwindSafe(|| device.write_buffer(buffer, 0, &[0; 4])));
+    let stale = common::catch_quietly(|| device.write_buffer(buffer, 0, &[0; 4]));
     assert!(stale.is_err(), "a retired buffer was written");
 }
 
@@ -861,9 +861,9 @@ fn queries_time_and_count(device: &Device) {
         if device.timestamps() {
             pass.write_timestamp(marks[1]);
         }
-        let twice = catch_unwind(AssertUnwindSafe(|| {
+        let twice = common::catch_quietly(|| {
             pass.end_query(Counter::AnySamplesPassed);
-        }));
+        });
         assert!(twice.is_err(), "a query ended twice");
     });
     assert_eq!(
@@ -885,7 +885,7 @@ fn queries_time_and_count(device: &Device) {
     for q in marks.into_iter().chain([any, vertices, fragments]) {
         device.retire(q);
     }
-    let stale = catch_unwind(AssertUnwindSafe(|| device.query_results(&[any])));
+    let stale = common::catch_quietly(|| device.query_results(&[any]));
     assert!(stale.is_err(), "a retired query was read");
     device.retire(pipeline);
     device.retire(target);

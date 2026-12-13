@@ -2,7 +2,6 @@
 //! textures, read back subresource by subresource.
 
 use std::io::Cursor;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
 
 use majestix_core::backend::Texture as _;
@@ -415,7 +414,7 @@ pub fn compressed_blocks<B: Shaders>(device: &B::Device, frames: &mut B::Frames)
             ..BufferDesc::new(64, BufferUsage::COPY_SRC)
         })
         .expect("a buffer");
-    let split = catch_unwind(AssertUnwindSafe(|| {
+    let split = crate::common::catch_quietly(|| {
         device.submit(&[&up], |rec| {
             let region = Region {
                 x: 2,
@@ -424,7 +423,7 @@ pub fn compressed_blocks<B: Shaders>(device: &B::Device, frames: &mut B::Frames)
             rec.copy_buffer_to_texture(up_buffer, 0, texture, region);
             Ok(())
         })
-    }));
+    });
     assert!(split.is_err(), "a copy off the blocks panics");
     device.retire_buffer(up_buffer);
     // Byte for byte back, where the API copies compressed textures out.

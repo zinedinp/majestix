@@ -7,9 +7,9 @@
 //! A frame: a barrier into the pass, 5000 draws that bind one of two sets
 //! each, 5000 that push 48 bytes of constants each, a barrier out.
 //!
-//! `cargo run -p majestix-vk --example record_cost --release`
+//! `cargo run -p majestix-conformance --example record_cost --release`
 
-#[path = "../tests/common/mod.rs"]
+#[path = "../../majestix-vk/tests/common/mod.rs"]
 mod common;
 
 use std::time::{Duration, Instant};
@@ -38,13 +38,9 @@ const STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
 
 macro_rules! spirv {
     ($file:literal) => {{
-        // SAFETY: glslc's output for Vulkan 1.0 (majestix-conformance's).
+        // SAFETY: glslc's output for Vulkan 1.0 (this crate's).
         static CODE: Spirv<'static> = unsafe {
-            Spirv::from_bytes(include_bytes!(concat!(
-                "../../majestix-conformance/shaders/vulkan/",
-                $file,
-                ".spv"
-            )))
+            Spirv::from_bytes(include_bytes!(concat!("../shaders/vulkan/", $file, ".spv")))
         };
         &CODE
     }};

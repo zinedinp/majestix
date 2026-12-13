@@ -38,5 +38,11 @@ name = "opengl"
 harness = false
 required-features = ["opengl"]
 
+# What recording costs through the traits against majestix-vk's own
+# calls, on this crate's shaders.
+[[example]]
+name = "record_cost"
+required-features = ["vulkan"]
+
 [lints]
 workspace = true

@@ -3,7 +3,6 @@
 
 mod common;
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
@@ -278,12 +277,12 @@ fn a_panic_while_recording_gives_everything_back() {
         device.trim_memory();
         assert_eq!(device.staging_chunks(), 0);
         let in_flight = device.submissions_in_flight();
-        let panicked = catch_unwind(AssertUnwindSafe(|| {
+        let panicked = common::catch_quietly(|| {
             device.run_now(queue, |rec| {
                 rec.write_buffer(dst, 0, &[7u8; 1024]).unwrap();
                 panic!("on purpose, after staging");
             })
-        }));
+        });
         assert!(panicked.is_err());
         assert_eq!(device.submissions_in_flight(), in_flight);
         device.wait_idle().unwrap();
