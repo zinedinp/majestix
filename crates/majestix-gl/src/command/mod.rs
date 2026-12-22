@@ -381,11 +381,15 @@ impl Commands<'_> {
                     Resource::UniformDynamic { .. } => unreachable!("made static above"),
                     Resource::Image { texture, mip } => {
                         self.device.check(texture.id, "texture");
+                        // Every slice of a 3D texture, every layer of an
+                        // array or cube: one alone binds a 2D image.
+                        let layered = texture.layers > 1
+                            || texture.dimension != majestix_core::desc::Dimension::D2;
                         gl.bind_image_texture(
                             unit,
                             Some(texture.raw),
                             int32(mip),
-                            texture.layers > 1,
+                            layered,
                             0,
                             glow::READ_WRITE,
                             crate::convert::texel(texture.format).internal,

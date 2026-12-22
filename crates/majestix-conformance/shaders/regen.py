@@ -15,7 +15,7 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SOURCES = ["quad.vert", "quad.frag", "sample.vert", "sample.frag",
-           "instance.vert", "instance.frag", "fill.comp"]
+           "instance.vert", "instance.frag", "fill.comp", "general.comp"]
 
 
 def tool(name):

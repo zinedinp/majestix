@@ -317,6 +317,16 @@ pub(crate) fn scope(access: Access) -> Scope {
         })
 }
 
+/// `layout`, or `GENERAL` for a texture made with
+/// [`TextureUsage::GENERAL`], which stays in it.
+pub(crate) fn kept(usage: TextureUsage, layout: vk::ImageLayout) -> vk::ImageLayout {
+    if usage.contains(TextureUsage::GENERAL) && layout != vk::ImageLayout::UNDEFINED {
+        vk::ImageLayout::GENERAL
+    } else {
+        layout
+    }
+}
+
 /// The layout a texture is in for `access`: `UNDEFINED` before its first
 /// use, `GENERAL` where uses with different layouts mix.
 pub(crate) fn layout(access: Access) -> vk::ImageLayout {
@@ -367,6 +377,15 @@ mod tests {
             vk::ImageLayout::GENERAL
         );
         assert_eq!(layout(Access::PRESENT), vk::ImageLayout::PRESENT_SRC_KHR);
+        let general = TextureUsage::SAMPLED | TextureUsage::GENERAL;
+        assert_eq!(
+            kept(general, layout(Access::SAMPLED_READ)),
+            vk::ImageLayout::GENERAL
+        );
+        assert_eq!(
+            kept(general, layout(Access::NONE)),
+            vk::ImageLayout::UNDEFINED
+        );
     }
 
     #[test]

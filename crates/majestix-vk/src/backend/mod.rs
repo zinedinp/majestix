@@ -705,6 +705,15 @@ fn corners(region: Region) -> [vk::Offset3D; 2] {
 
 /// The copy of `region` of `texture` to or from a buffer at `offset`,
 /// tightly packed; a combined depth and stencil texture copies its depth.
+/// The layouts a copy reads `texture` in and writes it in.
+fn copy_src(texture: Texture) -> vk::ImageLayout {
+    convert::kept(texture.usage, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+}
+
+fn copy_dst(texture: Texture) -> vk::ImageLayout {
+    convert::kept(texture.usage, vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+}
+
 fn image_copy(texture: Texture, region: Region, offset: u64) -> vk::BufferImageCopy {
     let aspect = texture.image.aspect();
     // A combined depth and stencil image takes its depth.
@@ -829,7 +838,8 @@ impl<'a> b::Recording<'a, Vulkan> for Recording<'a> {
         let images: Small<ImageBarrier, 8> =
             Small::collect(barriers.iter().filter_map(|b| match *b {
                 Barrier::Texture(texture, t) => {
-                    let (old, new) = (convert::layout(t.before), convert::layout(t.after));
+                    let layout = |a| convert::kept(texture.usage, convert::layout(a));
+                    let (old, new) = (layout(t.before), layout(t.after));
                     (old != new || t.needs_barrier()).then(|| {
                         let (src, dst) = scopes(t);
                         ImageBarrier::whole(texture.image, src, dst, old, new)
@@ -843,7 +853,7 @@ impl<'a> b::Recording<'a, Vulkan> for Recording<'a> {
                         src,
                         dst,
                         old,
-                        convert::layout(t.after),
+                        convert::kept(texture.usage, convert::layout(t.after)),
                     ))
                 }
                 _ => None,
@@ -880,12 +890,7 @@ impl<'a> b::Recording<'a, Vulkan> for Recording<'a> {
 
     fn copy_buffer_to_texture(&mut self, src: Buffer, offset: u64, dst: Texture, region: Region) {
         let copy = image_copy(dst, region, offset);
-        self.copy_buffer_to_image(
-            src,
-            dst.image,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            &[copy],
-        );
+        self.copy_buffer_to_image(src, dst.image, copy_dst(dst), &[copy]);
     }
 
     fn copy_buffer_to_texture_regions(
@@ -902,22 +907,12 @@ impl<'a> b::Recording<'a, Vulkan> for Recording<'a> {
                 .iter()
                 .map(|&(offset, region)| image_copy(dst, region, offset)),
         );
-        self.copy_buffer_to_image(
-            src,
-            dst.image,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            &copies,
-        );
+        self.copy_buffer_to_image(src, dst.image, copy_dst(dst), &copies);
     }
 
     fn copy_texture_to_buffer(&mut self, src: Texture, region: Region, dst: Buffer, offset: u64) {
         let copy = image_copy(src, region, offset);
-        self.copy_image_to_buffer(
-            src.image,
-            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-            dst,
-            &[copy],
-        );
+        self.copy_image_to_buffer(src.image, copy_src(src), dst, &[copy]);
     }
 
     fn copy_texture(&mut self, src: Texture, src_region: Region, dst: Texture, dst_region: Region) {
@@ -932,13 +927,7 @@ impl<'a> b::Recording<'a, Vulkan> for Recording<'a> {
                 depth: src_region.extent.depth,
             },
         };
-        self.copy_image(
-            src.image,
-            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-            dst.image,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            &[copy],
-        );
+        self.copy_image(src.image, copy_src(src), dst.image, copy_dst(dst), &[copy]);
     }
 
     fn blit_texture(
@@ -962,9 +951,9 @@ impl<'a> b::Recording<'a, Vulkan> for Recording<'a> {
         };
         self.blit_image(
             src.image,
-            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            copy_src(src),
             dst.image,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            copy_dst(dst),
             &[blit],
             convert::filter(filter),
         );
@@ -976,7 +965,7 @@ impl<'a> b::Recording<'a, Vulkan> for Recording<'a> {
             "clearing a {:?} texture: compressed textures take copies only",
             texture.block
         );
-        let layout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+        let layout = copy_dst(texture);
         let range = texture.image.whole();
         match value {
             ClearValue::Color(c) => {
@@ -1004,8 +993,8 @@ impl<'a> b::Recording<'a, Vulkan> for Recording<'a> {
         Self::generate_mips(
             self,
             texture.image,
-            (convert::layout(before), src),
-            (convert::layout(after), dst),
+            (convert::kept(texture.usage, convert::layout(before)), src),
+            (convert::kept(texture.usage, convert::layout(after)), dst),
         );
     }
 

@@ -224,9 +224,14 @@ impl Device {
                         offset: 0,
                         range: size,
                     },
-                    Resource::Sampled { texture, sampler } => {
-                        Descriptor::sampled(texture.whole_view(), sampler)
-                    }
+                    Resource::Sampled { texture, sampler } => Descriptor::Sampled {
+                        view: texture.whole_view(),
+                        sampler,
+                        layout: convert::kept(
+                            texture.usage,
+                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        ),
+                    },
                     Resource::Texels(view) => Descriptor::Texels(view),
                     Resource::Image { texture, mip } => Descriptor::Image {
                         view: self.subview(texture, mip, None)?,

@@ -39,6 +39,7 @@ pub enum Name {
     InstanceVert,
     InstanceFrag,
     FillComp,
+    GeneralComp,
 }
 
 /// A backend with the cases' shaders in its own form.
@@ -56,7 +57,7 @@ type Case<B> = (
     fn(&<B as Backend>::Device, &mut <B as Backend>::Frames) -> bool,
 );
 
-fn cases<B: Shaders>() -> [Case<B>; 17] {
+fn cases<B: Shaders>() -> [Case<B>; 18] {
     [
         ("rows and push constants", rows_and_push_constants::<B>),
         ("textures through sets", textures_through_sets::<B>),
@@ -68,6 +69,10 @@ fn cases<B: Shaders>() -> [Case<B>; 17] {
         ("depth clears in a pass", depth_clears_in_a_pass::<B>),
         ("copies and blits", copies_and_blits::<B>),
         ("compute fills storage", compute_fills_storage::<B>),
+        (
+            "sampled and stored in one dispatch",
+            sampled_and_stored::<B>,
+        ),
         ("arena ranges", arena_ranges::<B>),
         ("a mapped region of one slot", mapped_region_of_a_slot::<B>),
         ("textures cleared outside passes", textures_cleared::<B>),
@@ -789,6 +794,107 @@ fn compute_fills_storage<B: Shaders>(device: &B::Device, frames: &mut B::Frames)
     device.retire_pipeline(pipeline);
     device.retire_bind_set(set);
     device.retire_buffer(storage);
+    true
+}
+
+/// A 3D texture kept in one layout ([`TextureUsage::GENERAL`]), sampled
+/// and stored in the same dispatch, twice: a quarter added each time.
+fn sampled_and_stored<B: Shaders>(device: &B::Device, frames: &mut B::Frames) -> bool {
+    let needs = Features::COMPUTE | Features::STORAGE_TEXTURE;
+    if !device.features().contains(needs) {
+        return false;
+    }
+    let side = 4;
+    let extent = Extent {
+        width: side,
+        height: side,
+        depth: side,
+    };
+    let texture = device
+        .create_texture(&TextureDesc {
+            extent,
+            dimension: majestix_core::desc::Dimension::D3,
+            ..TextureDesc::d2(
+                Format::Rgba8Unorm,
+                side,
+                side,
+                TextureUsage::STORAGE
+                    | TextureUsage::SAMPLED
+                    | TextureUsage::GENERAL
+                    | TextureUsage::COPY_SRC
+                    | TextureUsage::COPY_DST,
+            )
+        })
+        .expect("a texture");
+    let sampler = device
+        .create_sampler(&SamplerDesc::default())
+        .expect("a sampler");
+    let layout = [
+        LayoutEntry {
+            binding: 0,
+            kind: BindingKind::StorageTexture,
+        },
+        LayoutEntry {
+            binding: 1,
+            kind: BindingKind::SampledTexture,
+        },
+    ];
+    let set = device
+        .create_bind_set(
+            &layout,
+            &[
+                (0, Resource::Image { texture, mip: 0 }),
+                (1, Resource::Sampled { texture, sampler }),
+            ],
+        )
+        .expect("a set");
+    let pipeline = device
+        .create_compute_pipeline(&Compute {
+            shader: shader::<B>(Name::GeneralComp),
+            sets: &[&layout],
+            push: 0,
+        })
+        .expect("a pipeline");
+    let texels = (side * side * side) as usize;
+    let mut readback = device
+        .create_readback::<[u8; 4]>(frames, texels, BufferUsage::COPY_DST)
+        .expect("a readback ring");
+    let (to, at) = (readback.buffer(), readback.offset(SLOT));
+    let both = Access::STORAGE_WRITE | Access::SAMPLED_READ;
+    let read = run_frame::<B, _>(
+        frames,
+        |_, rec| {
+            rec.barrier(&[Barrier::discard(texture, Access::NONE, Access::COPY_WRITE)]);
+            rec.clear_texture(texture, ClearValue::Color([0.0; 4]));
+            rec.barrier(&[Barrier::texture(texture, Access::COPY_WRITE, both)]);
+            rec.bind_compute_pipeline(pipeline);
+            rec.bind_set(0, &set, &[]);
+            rec.dispatch(1, 1, 1);
+            rec.barrier(&[Barrier::texture(texture, both, both)]);
+            rec.dispatch(1, 1, 1);
+            rec.barrier(&[Barrier::texture(texture, both, Access::COPY_READ)]);
+            // A slice at a time, as GL reads them.
+            let slice = u64::from(side * side * 4);
+            for z in 0..side {
+                let region = Region {
+                    z,
+                    ..Region::whole(Extent::new(side, side))
+                };
+                rec.copy_texture_to_buffer(texture, region, to, at + u64::from(z) * slice);
+            }
+            rec.barrier(&[Barrier::buffer(to, Access::COPY_WRITE, Access::HOST_READ)]);
+        },
+        |frame| readback.read(frame).to_vec(),
+    );
+    assert!(
+        read.iter()
+            .all(|t| t.iter().all(|&c| (127..=129).contains(&c))),
+        "a half everywhere: {read:?}"
+    );
+    device.retire_pipeline(pipeline);
+    device.retire_bind_set(set);
+    device.retire_sampler(sampler);
+    device.retire_texture(texture);
     true
 }
 

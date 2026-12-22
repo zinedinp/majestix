@@ -20,6 +20,7 @@ impl Shaders for OpenGl {
             Name::InstanceVert => include_str!("../shaders/opengl/instance.vert.glsl"),
             Name::InstanceFrag => include_str!("../shaders/opengl/instance.frag.glsl"),
             Name::FillComp => include_str!("../shaders/opengl/fill.comp.glsl"),
+            Name::GeneralComp => include_str!("../shaders/opengl/general.comp.glsl"),
         }
     }
 }

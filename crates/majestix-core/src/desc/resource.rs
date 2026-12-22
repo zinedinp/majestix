@@ -28,6 +28,10 @@ crate::flags! {
         /// An attachment no pass keeps and nothing else reads: a tiled GPU
         /// needs no memory for it. Only with the attachment uses.
         TRANSIENT = 1 << 6,
+        /// Kept in one layout for every use: sampled while a shader writes
+        /// it as storage, in one draw or dispatch (Vulkan's `GENERAL`; the
+        /// other APIs have no layouts). Not with the attachment uses.
+        GENERAL = 1 << 7,
     }
 }
 

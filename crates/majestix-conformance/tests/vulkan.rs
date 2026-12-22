@@ -34,6 +34,7 @@ impl Shaders for Vulkan {
             Name::InstanceVert => spirv!("instance.vert"),
             Name::InstanceFrag => spirv!("instance.frag"),
             Name::FillComp => spirv!("fill.comp"),
+            Name::GeneralComp => spirv!("general.comp"),
         }
     }
 }
