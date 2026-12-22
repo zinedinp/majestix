@@ -218,9 +218,11 @@ impl Device {
         policy::fill_architecture(&mut identity);
         let extensions: Vec<String> = gl.supported_extensions().iter().cloned().collect();
         let limits = limits(&gl, info.version, &extensions);
+        let [vertex_images, fragment_images] = image_uniforms(&gl, info.version, &extensions);
         let compression = Compression::of(info.version, &extensions);
-        let offer =
-            Offer::new(info, identity, extensions.iter().map(String::as_str)).with_limits(limits);
+        let offer = Offer::new(info, identity, extensions.iter().map(String::as_str))
+            .with_limits(limits)
+            .with_image_uniforms(vertex_images, fragment_images);
         // Sync is the floor's own (GL 3.2, GLES 3.0); an empty list would
         // mean every capability to the plan.
         let wanted: Vec<Capability> = std::iter::once(Capability::Sync)
@@ -702,6 +704,29 @@ unsafe fn binary_formats(gl: &glow::Context) -> Vec<u32> {
         gl.get_parameter_i32_slice(glow::PROGRAM_BINARY_FORMATS, &mut formats);
         formats.into_iter().map(i32::cast_unsigned).collect()
     }
+}
+
+/// `GL_MAX_VERTEX_IMAGE_UNIFORMS` and `GL_MAX_FRAGMENT_IMAGE_UNIFORMS`;
+/// zero without image load and store.
+fn image_uniforms(gl: &glow::Context, version: GlVersion, extensions: &[String]) -> [u32; 2] {
+    let images = match version.api {
+        Api::Gl => version.at_least(GlVersion::gl(4, 2)),
+        Api::Es => version.at_least(GlVersion::es(3, 1)),
+    } || extensions
+        .iter()
+        .any(|e| e == "GL_ARB_shader_image_load_store");
+    if !images {
+        return [0; 2];
+    }
+    [
+        glow::MAX_VERTEX_IMAGE_UNIFORMS,
+        glow::MAX_FRAGMENT_IMAGE_UNIFORMS,
+    ]
+    .map(|pname| {
+        // SAFETY: valid with image load and store.
+        let v = unsafe { gl.get_parameter_i32(pname) };
+        u32::try_from(v).unwrap_or(0)
+    })
 }
 
 fn limits(gl: &glow::Context, version: GlVersion, extensions: &[String]) -> Limits {

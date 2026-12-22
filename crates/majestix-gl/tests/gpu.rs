@@ -73,7 +73,7 @@ mod common;
 
 type Case = (&'static str, fn(&Device));
 
-const CASES: [Case; 15] = [
+const CASES: [Case; 16] = [
     ("rows lie as in Vulkan", rows_lie_as_in_vulkan),
     ("winding follows Vulkan", winding_follows_vulkan),
     ("sets bind by name", sets_bind_by_name),
@@ -95,6 +95,10 @@ const CASES: [Case; 15] = [
     ("compressed uploads", compressed_uploads),
     ("queries time and count", queries_time_and_count),
     ("program cache and batches", program_cache_and_batches),
+    (
+        "image features follow the plan",
+        image_features_follow_the_plan,
+    ),
 ];
 
 fn main() {
@@ -999,4 +1003,31 @@ fn program_cache_and_batches(device: &Device) {
     let mut dropped = PipelineBatch::new(device);
     dropped.add_graphics(&flat);
     drop(dropped);
+}
+
+/// The image features follow what numerobis granted, the stages' limits
+/// read from the context.
+fn image_features_follow_the_plan(device: &Device) {
+    use majestix_core::backend::Features;
+    let features = device.features();
+    for (cap, feature) in [
+        (Capability::ImageInVertex, Features::STORES_IN_VERTEX),
+        (Capability::ImageInFragment, Features::STORES_IN_FRAGMENT),
+        (
+            Capability::ImageExtendedFormats,
+            Features::STORAGE_TEXTURE_EXTENDED_FORMATS,
+        ),
+        (
+            Capability::ImageWriteWithoutFormat,
+            Features::STORAGE_TEXTURE_WRITE_WITHOUT_FORMAT,
+        ),
+        (
+            Capability::ImageReadWithoutFormat,
+            Features::STORAGE_TEXTURE_READ_WITHOUT_FORMAT,
+        ),
+    ] {
+        let granted = device.has(cap);
+        println!("        ({cap:?}: {granted})");
+        assert_eq!(features.contains(feature), granted, "{cap:?}");
+    }
 }

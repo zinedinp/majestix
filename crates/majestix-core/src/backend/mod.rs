@@ -96,6 +96,19 @@ crate::flags! {
         TEXTURE_ETC2 = 1 << 9,
         /// Sampled textures of the ASTC LDR formats.
         TEXTURE_ASTC_LDR = 1 << 10,
+        /// Vertex shaders write storage buffers and textures (and their
+        /// atomics).
+        STORES_IN_VERTEX = 1 << 11,
+        /// Fragment shaders write storage buffers and textures.
+        STORES_IN_FRAGMENT = 1 << 12,
+        /// Storage textures in the formats beyond the floor's (`R8Uint`,
+        /// `Rg16Float`, ...); each format still answers to
+        /// [`Device::supports`].
+        STORAGE_TEXTURE_EXTENDED_FORMATS = 1 << 13,
+        /// Shaders write storage textures declared without a format.
+        STORAGE_TEXTURE_WRITE_WITHOUT_FORMAT = 1 << 14,
+        /// Shaders read storage textures declared without a format.
+        STORAGE_TEXTURE_READ_WITHOUT_FORMAT = 1 << 15,
     }
 }
 

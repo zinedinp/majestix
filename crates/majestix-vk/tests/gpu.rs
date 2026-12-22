@@ -548,3 +548,46 @@ fn blit_copy_and_timestamps() {
         device.wait_idle().unwrap();
     });
 }
+
+/// The store and storage-texture features follow what numerobis granted:
+/// on where the host asked and the device gives, off where it didn't ask.
+#[test]
+fn store_features_follow_the_plan() {
+    use majestix_core::backend::Features;
+    use majestix_vk::numerobis::vulkan::Capability as Cap;
+    const PAIRS: [(Cap, Features); 5] = [
+        (Cap::VertexPipelineStores, Features::STORES_IN_VERTEX),
+        (Cap::FragmentStores, Features::STORES_IN_FRAGMENT),
+        (
+            Cap::StorageImageExtendedFormats,
+            Features::STORAGE_TEXTURE_EXTENDED_FORMATS,
+        ),
+        (
+            Cap::StorageImageWriteWithoutFormat,
+            Features::STORAGE_TEXTURE_WRITE_WITHOUT_FORMAT,
+        ),
+        (
+            Cap::StorageImageReadWithoutFormat,
+            Features::STORAGE_TEXTURE_READ_WITHOUT_FORMAT,
+        ),
+    ];
+    let asked = PAIRS.map(|(cap, _)| cap);
+    for wanted in [&asked[..], &[]] {
+        let Some(gpu) = common::gpu(wanted) else {
+            eprintln!("no Vulkan device: skipped");
+            return;
+        };
+        let device = gpu.device();
+        let features = device.features();
+        for (cap, feature) in PAIRS {
+            let granted = device.plan().has(cap);
+            eprintln!("{cap:?}: {granted}");
+            assert_eq!(features.contains(feature), granted, "{cap:?}");
+            if wanted.is_empty() {
+                assert!(!granted, "{cap:?} granted unasked");
+            }
+        }
+        drop(gpu);
+    }
+    assert_eq!(common::ERRORS.load(std::sync::atomic::Ordering::SeqCst), 0);
+}

@@ -167,6 +167,27 @@ impl Device {
         if self.has_draw_indirect_count() {
             f |= Features::INDIRECT_COUNT;
         }
+        // Granted where the host asked numerobis for them.
+        for (capability, feature) in [
+            (Capability::VertexPipelineStores, Features::STORES_IN_VERTEX),
+            (Capability::FragmentStores, Features::STORES_IN_FRAGMENT),
+            (
+                Capability::StorageImageExtendedFormats,
+                Features::STORAGE_TEXTURE_EXTENDED_FORMATS,
+            ),
+            (
+                Capability::StorageImageWriteWithoutFormat,
+                Features::STORAGE_TEXTURE_WRITE_WITHOUT_FORMAT,
+            ),
+            (
+                Capability::StorageImageReadWithoutFormat,
+                Features::STORAGE_TEXTURE_READ_WITHOUT_FORMAT,
+            ),
+        ] {
+            if self.plan().has(capability) {
+                f |= feature;
+            }
+        }
         for (family, feature) in [
             (Family::Bc, Features::TEXTURE_BC),
             (Family::Etc2, Features::TEXTURE_ETC2),

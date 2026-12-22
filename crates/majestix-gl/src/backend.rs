@@ -124,6 +124,24 @@ impl Device {
             Features::STORAGE_TEXTURE,
             self.has(Capability::ImageLoadStore),
         );
+        for (capability, feature) in [
+            (Capability::ImageInVertex, Features::STORES_IN_VERTEX),
+            (Capability::ImageInFragment, Features::STORES_IN_FRAGMENT),
+            (
+                Capability::ImageExtendedFormats,
+                Features::STORAGE_TEXTURE_EXTENDED_FORMATS,
+            ),
+            (
+                Capability::ImageWriteWithoutFormat,
+                Features::STORAGE_TEXTURE_WRITE_WITHOUT_FORMAT,
+            ),
+            (
+                Capability::ImageReadWithoutFormat,
+                Features::STORAGE_TEXTURE_READ_WITHOUT_FORMAT,
+            ),
+        ] {
+            set(feature, self.has(capability));
+        }
         set(Features::DEPTH_ZERO_TO_ONE, self.depth_zero_to_one());
         let c = self.compression();
         let storage = self.has(Capability::TextureStorage);

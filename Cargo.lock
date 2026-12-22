@@ -712,14 +712,14 @@ dependencies = [
 
 [[package]]
 name = "majestix-core"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "numerobis",
 ]
 
 [[package]]
 name = "majestix-gl"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "glow",
  "glutin",
@@ -732,7 +732,7 @@ dependencies = [
 
 [[package]]
 name = "majestix-vk"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "ash",
  "ash-window",
@@ -835,9 +835,9 @@ dependencies = [
 
 [[package]]
 name = "numerobis"
-version = "0.10.2"
+version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "086669073df82be53611e74afcf730ac9e24d68eb19bc4010fc711240312fbc8"
+checksum = "af0b955b95f968e1cd6e9fcc2eff2fc0174ad61a4c65d4a00e55e2c51222825e"
 dependencies = [
  "keinbonus",
  "libc",
