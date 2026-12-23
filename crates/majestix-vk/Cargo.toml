@@ -1,6 +1,6 @@
 [package]
 name = "majestix-vk"
-version = "0.10.2"
+version = "0.11.0"
 authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -20,12 +20,12 @@ default = ["window", "display", "wayland", "dxgi"]
 window = ["dep:ash-window", "dep:raw-window-handle"]
 # What a monitor says about itself (`present::display`): its EDID and
 # HDR range, how the compositor shows it, the GPU driving it.
-display = ["dep:keinbonus", "dep:windows", "dep:windows-sys"]
+display = ["dep:majestix-display"]
 # What a Wayland compositor shows an output as, in `present::display` on
 # Linux (else the EDID from sysfs only).
-wayland = ["display", "dep:wayland-client", "dep:wayland-protocols"]
+wayland = ["display", "majestix-display/wayland"]
 # HDR10+ through a DXGI swapchain on Windows (`present::dxgi`).
-dxgi = ["dep:windows"]
+dxgi = ["dep:majestix-dxgi", "dep:windows"]
 
 [dependencies]
 # The handle registry, retire queue and SPIR-V shared with the other backends.
@@ -36,33 +36,20 @@ ash-window = { version = "0.13.0", optional = true }
 raw-window-handle = { version = "0.6.2", optional = true }
 # The waterfall (`Plan`), `Pod`, memory types per use.
 numerobis = { workspace = true, features = ["vulkan"] }
-# Colour: the display's EDID and mastering data (`present::display`).
-keinbonus = { workspace = true, features = ["display"], optional = true }
+# What a monitor says (`present::display`).
+majestix-display = { workspace = true, optional = true }
 
-# What Windows says about a display's HDR (`present::display`), and the
-# DXGI swapchain HDR10+ goes through (`present::dxgi`).
+# The DXGI swapchain HDR10+ goes through (`present::dxgi`).
 [target.'cfg(windows)'.dependencies]
 numerobis = { workspace = true, features = ["vulkan", "directx"] }
+majestix-dxgi = { workspace = true, optional = true }
 windows = { version = "0.101.0", default-features = false, optional = true, features = [
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D12",
-    "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
-    "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_System_Threading",
 ] }
-windows-sys = { version = "0.101.0", optional = true, features = [
-    "Win32_Devices_Display",
-    "Win32_Foundation",
-    "Win32_Graphics_Gdi",
-    "Win32_System_Registry",
-] }
-
-# What a Wayland compositor shows an output as (`present::display`).
-[target.'cfg(target_os = "linux")'.dependencies]
-wayland-client = { version = "0.31.15", optional = true }
-wayland-protocols = { version = "0.32.13", features = ["client", "staging"], optional = true }
 
 # The swapchain test opens a Win32 window.
 [target.'cfg(windows)'.dev-dependencies]
@@ -72,11 +59,6 @@ windows-sys = { version = "0.101.0", features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_System_LibraryLoader",
 ] }
-
-# What a monitor says needs `display`.
-[[test]]
-name = "display"
-required-features = ["display"]
 
 [lints]
 workspace = true

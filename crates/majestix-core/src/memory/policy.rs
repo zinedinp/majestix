@@ -1,6 +1,5 @@
 //! How much of the GPU's memory a device may take, and what happens past
-//! that: [`MemoryPolicy`], set per device with
-//! [`Device::set_memory_policy`](crate::Device::set_memory_policy).
+//! that: [`MemoryPolicy`], set per device.
 //!
 //! The default suits a renderer that owns the GPU: past a heap's budget
 //! what may live in host memory goes there, so a frame still draws. A
@@ -18,8 +17,7 @@ pub enum OverBudget {
     /// but it works): a renderer's choice.
     #[default]
     SpillToHost,
-    /// Fails with [`Error::OverBudget`](crate::Error::OverBudget): the
-    /// caller frees memory, waits for retired resources, or works in
+    /// Fails with the backend's over-budget error: the caller frees memory, waits for retired resources, or works in
     /// smaller pieces.
     Fail,
 }
@@ -32,12 +30,11 @@ pub struct MemoryPolicy {
     /// The share (1 to 100) of each device-local heap the process may fill
     /// before this device's allocations are refused (or spill), counting
     /// the allocation asked for. Of the heap's budget and the process's
-    /// usage with `VK_EXT_memory_budget`, which count every device of the
+    /// usage where the API tells them, which count every device of the
     /// process on that GPU (a renderer's too); of the heap's size and this
-    /// device's own allocations without it. `None`: no cap but the budget.
+    /// device's own allocations where not. `None`: no cap but the budget.
     pub cap_percent: Option<u8>,
-    /// The largest shared block (`vkAllocateMemory`) a memory type grows
-    /// by; resources of more than half of it get one of their own. Smaller
+    /// The largest shared block a kind of memory grows by; resources of more than half of it get one of their own. Smaller
     /// blocks return memory sooner and fit under a cap more closely.
     pub block_cap: u64,
 }
@@ -68,7 +65,7 @@ impl MemoryPolicy {
     /// Whether `used + size` bytes stay under the cap of a heap that may
     /// hold `limit` bytes (its budget, or its size).
     #[must_use]
-    pub(crate) fn fits(&self, limit: u64, used: u64, size: u64) -> bool {
+    pub fn fits(&self, limit: u64, used: u64, size: u64) -> bool {
         let Some(percent) = self.cap_percent else {
             return true;
         };
@@ -79,7 +76,7 @@ impl MemoryPolicy {
 
     /// The block size, at least 1 MiB.
     #[must_use]
-    pub(crate) fn block_cap(&self) -> u64 {
+    pub fn block_cap(&self) -> u64 {
         self.block_cap.max(1 << 20)
     }
 }

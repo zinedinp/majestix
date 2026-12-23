@@ -646,9 +646,9 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "libc"
-version = "0.2.191"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "libloading"
@@ -703,6 +703,7 @@ dependencies = [
  "glutin",
  "glutin-winit",
  "majestix-core",
+ "majestix-dx12",
  "majestix-gl",
  "majestix-vk",
  "numerobis",
@@ -712,14 +713,45 @@ dependencies = [
 
 [[package]]
 name = "majestix-core"
-version = "0.5.4"
+version = "0.6.0"
 dependencies = [
  "numerobis",
 ]
 
 [[package]]
+name = "majestix-display"
+version = "0.1.0"
+dependencies = [
+ "keinbonus",
+ "numerobis",
+ "wayland-client",
+ "wayland-protocols",
+ "windows",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "majestix-dx12"
+version = "0.1.0"
+dependencies = [
+ "majestix-core",
+ "majestix-dxgi",
+ "majestix-hlsl",
+ "numerobis",
+ "windows",
+]
+
+[[package]]
+name = "majestix-dxgi"
+version = "0.1.0"
+dependencies = [
+ "numerobis",
+ "windows",
+]
+
+[[package]]
 name = "majestix-gl"
-version = "0.5.6"
+version = "0.6.0"
 dependencies = [
  "glow",
  "glutin",
@@ -731,17 +763,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "majestix-hlsl"
+version = "0.1.0"
+dependencies = [
+ "majestix-core",
+ "windows",
+]
+
+[[package]]
 name = "majestix-vk"
-version = "0.10.2"
+version = "0.11.0"
 dependencies = [
  "ash",
  "ash-window",
- "keinbonus",
  "majestix-core",
+ "majestix-display",
+ "majestix-dxgi",
  "numerobis",
  "raw-window-handle",
- "wayland-client",
- "wayland-protocols",
  "windows",
  "windows-sys 0.101.0",
 ]
@@ -772,9 +811,9 @@ dependencies = [
 
 [[package]]
 name = "miraculix"
-version = "0.8.4"
+version = "0.8.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "14dd5d6c2b80fb109c8210131bc4c71c9dfeca85364cea95dfed74dbd3d807f2"
+checksum = "be6f903c25613991a625bfa9baff2fd41c523677cc1ae22b9516abefb678d771"
 dependencies = [
  "libc",
  "raw-cpuid",
@@ -835,9 +874,9 @@ dependencies = [
 
 [[package]]
 name = "numerobis"
-version = "0.10.3"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "af0b955b95f968e1cd6e9fcc2eff2fc0174ad61a4c65d4a00e55e2c51222825e"
+checksum = "99841ebdef1e63031230c7b146621410b6ad230104816ea748d354db236ebcf8"
 dependencies = [
  "keinbonus",
  "libc",
@@ -1866,6 +1905,7 @@ checksum = "6c1de418ec955682054a08c9a2925719c76af9408397fd89fc7c2418bd3b2551"
 dependencies = [
  "windows-core",
  "windows-link 0.101.0",
+ "windows-threading",
 ]
 
 [[package]]
@@ -1967,6 +2007,15 @@ dependencies = [
  "windows_x86_64_gnu",
  "windows_x86_64_gnullvm",
  "windows_x86_64_msvc",
+]
+
+[[package]]
+name = "windows-threading"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4e1e41d72a0564ebe2cbb9487ed918acfc71d541683b84816a424dc3c7939592"
+dependencies = [
+ "windows-link 0.101.0",
 ]
 
 [[package]]

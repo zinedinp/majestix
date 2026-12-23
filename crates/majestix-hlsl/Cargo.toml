@@ -1,0 +1,45 @@
+[package]
+name = "majestix-hlsl"
+version = "0.1.0"
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "SPIR-V to DXIL for Direct3D backends: SPIRV-Cross and DXC at build or run time, one register rule, and what a DXIL container binds"
+license.workspace = true
+categories = ["graphics", "compilers"]
+repository.workspace = true
+
+[features]
+default = []
+# Through the Vulkan SDK's `spirv-cross` and `dxc`, for build scripts.
+cli = ["dep:majestix-core"]
+# Through `spirv-cross-c-shared.dll` and `dxcompiler.dll`, loaded on first
+# use, for shaders that only exist at run time. Windows only.
+library = ["dep:majestix-core", "dep:windows"]
+
+[dependencies]
+majestix-core = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.101.0", default-features = false, optional = true, features = [
+    "std",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D_Dxc",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+] }
+
+[[test]]
+name = "translate"
+required-features = ["cli"]
+
+[[example]]
+name = "dxil"
+required-features = ["cli"]
+
+[[example]]
+name = "tree"
+required-features = ["library"]
+
+[lints]
+workspace = true

@@ -50,7 +50,7 @@ pub mod submit;
 pub use arena::Arena;
 pub use command::{Commands, InPass, Recording};
 pub use desc::{Barrier, Compute, Graphics, Resource, Shader, View};
-pub use device::{Budget, Device};
+pub use device::{Budget, Device, IndirectLayout};
 pub use frame::{Frame, Frames, Mapped, Slot, Staging};
 pub use present::{Acquired, Pacing, Presenter};
 pub use submit::Submission;

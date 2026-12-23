@@ -226,6 +226,13 @@ pub struct Gpu {
     pub families: Vec<vk::QueueFamilyProperties>,
 }
 
+#[cfg(feature = "display")]
+impl majestix_display::HasLuid for Gpu {
+    fn luid(&self) -> Option<[u8; 8]> {
+        Gpu::luid(self)
+    }
+}
+
 impl Gpu {
     /// Its limits, without Vulkan's types.
     #[must_use]

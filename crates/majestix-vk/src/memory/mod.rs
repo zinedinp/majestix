@@ -37,20 +37,17 @@ mod alloc;
 pub mod arena;
 mod coherence;
 pub mod mapped;
-pub mod policy;
 mod scratch;
 pub mod staging;
 
 pub(crate) use alloc::{Allocation, Allocator, Mapping, Owner, Request};
 pub use arena::{Arena, Range};
+/// The rules shared by every backend.
+pub use majestix_core::memory as policy;
+pub use majestix_core::memory::{BLOCK_CAP, MemoryPolicy, OverBudget};
 pub use mapped::Mapped;
-pub use policy::{MemoryPolicy, OverBudget};
 pub(crate) use scratch::Scratch;
 pub use staging::Staging;
-
-/// The largest block by default ([`MemoryPolicy`]'s `block_cap`): what
-/// Melon's renderer settled on.
-pub const BLOCK_CAP: u64 = 64 << 20;
 
 /// What a resource's memory is for: numerobis's [`Usage`]s and
 /// [`Staging`](Self::Staging).

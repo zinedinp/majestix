@@ -17,10 +17,12 @@
 //! old swapchain goes, as a present then has no fence to say when the
 //! presentation engine is done with its semaphores.
 
-#[cfg(feature = "display")]
-pub mod display;
 #[cfg(all(windows, feature = "dxgi"))]
 mod dxgi;
+
+/// What the monitor, the OS and the compositor say about the display.
+#[cfg(feature = "display")]
+pub use majestix_display as display;
 
 use std::sync::Arc;
 

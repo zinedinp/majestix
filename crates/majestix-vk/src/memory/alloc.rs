@@ -1,5 +1,6 @@
-//! Blocks per memory type and ranges in them, placed by numerobis's
-//! `alloc` logic; see the [module](super) docs.
+//! Vulkan's side of majestix-core's [`memory`](majestix_core::memory):
+//! which memory type, `vkAllocateMemory` and its chains, the budget query;
+//! see the [module](super) docs.
 
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -7,6 +8,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use ash::vk;
+use majestix_core::memory::{Block, Budgets, Place, Pools, Range};
 use numerobis::pci::bar::{Placement, UploadPath};
 use numerobis::ram::Ram;
 use numerobis::vulkan::alloc::{self, AllocationCount, Tiling, Usage};
@@ -24,104 +26,11 @@ const RAM_MAX_AGE: Duration = Duration::from_secs(1);
 /// The last read of the RAM and when it was made.
 type LastRead = Option<(Instant, Option<Ram>)>;
 
-/// One `vkAllocateMemory`.
-struct BlockState {
-    memory: vk::DeviceMemory,
-    ranges: alloc::Block,
-    /// The block's mapping, for host-visible types.
-    mapped: Option<NonNull<u8>>,
-    /// Made for one resource: freed with it, never shared.
-    dedicated: bool,
-    size: u64,
-}
-
-#[derive(Default)]
-struct TypePool {
-    blocks: Vec<Option<BlockState>>,
-    free: Vec<u32>,
-    /// The shared blocks' indices: where a range is looked for (dedicated
-    /// ones never have room).
-    shared: Vec<u32>,
-    /// An empty shared block kept for the next allocation, so a resource
-    /// made and retired over and over doesn't allocate and free a block
-    /// each time.
-    spare: Option<u32>,
-}
-
-impl TypePool {
-    /// A range in one of the shared blocks.
-    fn place(
-        &mut self,
-        pool: usize,
-        req: &vk::MemoryRequirements,
-        tiling: Tiling,
-        coherent: bool,
-    ) -> Option<Allocation> {
-        let align = req.alignment.max(1);
-        for &index in &self.shared {
-            let index = index as usize;
-            let Some(b) = self.blocks[index].as_mut() else {
-                continue;
-            };
-            if let Some(offset) = b.ranges.alloc(req.size, align, tiling) {
-                if self.spare == u32::try_from(index).ok() {
-                    self.spare = None;
-                }
-                return Some(range(pool, index, b, offset, coherent));
-            }
-        }
-        None
-    }
-
-    /// Files `state` under a free index.
-    fn insert(&mut self, state: BlockState) -> usize {
-        let dedicated = state.dedicated;
-        let index = if let Some(i) = self.free.pop() {
-            i as usize
-        } else {
-            self.blocks.push(None);
-            self.blocks.len() - 1
-        };
-        self.blocks[index] = Some(state);
-        if !dedicated {
-            #[expect(clippy::cast_possible_truncation, reason = "keys hold u32 indices")]
-            self.shared.push(index as u32);
-        }
-        index
-    }
-
-    /// Takes the block at `index` out.
-    fn remove(&mut self, index: usize) -> Option<BlockState> {
-        let block = self.blocks.get_mut(index)?.take()?;
-        #[expect(clippy::cast_possible_truncation, reason = "keys hold u32 indices")]
-        let index = index as u32;
-        if let Some(at) = self.shared.iter().position(|&i| i == index) {
-            self.shared.swap_remove(at);
-        }
-        if self.spare == Some(index) {
-            self.spare = None;
-        }
-        self.free.push(index);
-        Some(block)
-    }
-}
-
-/// The last budget read, in atomics: every allocation looks at it, and
-/// only the read once a second takes a lock.
-struct Budgets {
+/// The budget query and its last read.
+struct BudgetSource {
     cache: Mutex<BudgetCache>,
-    /// When the atomics were filled, in nanoseconds since `since`.
-    read_at: AtomicU64,
-    since: Instant,
-    /// Per heap: `u64::MAX` where the driver said nothing.
-    budget: Vec<AtomicU64>,
-    usage: Vec<AtomicU64>,
-    /// This device's own bytes per heap at the read: what it allocated
-    /// since is added to the usage read, which can't know it yet.
-    own_at_read: Vec<AtomicU64>,
+    read: Budgets,
 }
-
-const UNKNOWN: u64 = u64::MAX;
 
 /// A range of a block.
 #[derive(Debug, Clone, Copy)]
@@ -183,10 +92,10 @@ unsafe impl Sync for Allocation {}
 pub(crate) struct Allocator {
     memory: Memory,
     /// One per memory type and [`Priority`]: blocks of one priority each.
-    pools: Vec<Mutex<TypePool>>,
+    pools: Pools<vk::DeviceMemory>,
     pub count: AllocationCount,
     granularity: u64,
-    budget: Option<Budgets>,
+    budget: Option<BudgetSource>,
     /// How uploads reach the device's memory. With
     /// [`ZeroCopy`](UploadPath::ZeroCopy) buffers the GPU uses are mapped
     /// too, so they are written without a staging copy.
@@ -266,29 +175,15 @@ impl Allocator {
                 plan.memory()
                     .is_some_and(|m| m.heaps.iter().any(|h| h.budget.is_some()))
             })
-            .map(|cache| {
-                let heaps = || {
-                    (0..memory.heaps.len())
-                        .map(|_| AtomicU64::new(UNKNOWN))
-                        .collect()
-                };
-                Budgets {
-                    cache: Mutex::new(cache),
-                    // Old enough that the first look reads.
-                    read_at: AtomicU64::new(u64::MAX),
-                    since: Instant::now(),
-                    budget: heaps(),
-                    usage: heaps(),
-                    own_at_read: (0..memory.heaps.len()).map(|_| AtomicU64::new(0)).collect(),
-                }
+            .map(|cache| BudgetSource {
+                cache: Mutex::new(cache),
+                read: Budgets::new(memory.heaps.len()),
             });
         let path = upload_path(&memory, plan);
         Self {
             ram: (path == UploadPath::ZeroCopy && budget.is_none()).then(|| Mutex::new(None)),
             path,
-            pools: (0..memory.types.len() * Priority::COUNT)
-                .map(|_| Mutex::default())
-                .collect(),
+            pools: Pools::new(memory.types.len() * Priority::COUNT),
             count,
             granularity: granularity.max(1),
             budget,
@@ -326,11 +221,7 @@ impl Allocator {
         let Some(b) = &self.budget else {
             return;
         };
-        let age = |at: u64| {
-            let elapsed = u64::try_from(b.since.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            elapsed.checked_sub(at)
-        };
-        if age(b.read_at.load(Relaxed)).is_some_and(|ns| ns < BUDGET_MAX_AGE_NS) {
+        if !b.read.is_stale(BUDGET_MAX_AGE) {
             return;
         }
         let Ok(mut cache) = b.cache.try_lock() else {
@@ -348,30 +239,17 @@ impl Allocator {
             return;
         };
         for (h, heap) in read.heaps.iter().enumerate() {
-            if let (Some(budget), Some(usage), Some(own)) =
-                (b.budget.get(h), b.usage.get(h), own.get(h))
-            {
-                budget.store(heap.budget.unwrap_or(UNKNOWN), Relaxed);
-                usage.store(heap.usage.unwrap_or(UNKNOWN), Relaxed);
-                b.own_at_read[h].store(*own, Relaxed);
-            }
+            b.read
+                .store(h, heap.budget, heap.usage, own.get(h).copied().unwrap_or(0));
         }
-        let at = u64::try_from(b.since.elapsed().as_nanos()).unwrap_or(u64::MAX - 1);
-        b.read_at.store(at, Relaxed);
+        b.read.mark_read();
     }
 
     /// `heap`'s budget and the process's usage of it as of the last read,
     /// plus what this device allocated since.
     fn budget_of(&self, heap: usize) -> Option<(u64, u64)> {
-        let b = self.budget.as_ref()?;
-        let budget = b.budget.get(heap)?.load(Relaxed);
-        let usage = b.usage.get(heap)?.load(Relaxed);
-        if budget == UNKNOWN || usage == UNKNOWN {
-            return None;
-        }
         let own = self.used.get(heap).map_or(0, |u| u.load(Relaxed));
-        let since = own.saturating_sub(b.own_at_read[heap].load(Relaxed));
-        Some((budget, usage.saturating_add(since)))
+        self.budget.as_ref()?.read.current(heap, own)
     }
 
     /// Whether `size` more bytes in `heap` stay under the policy's cap:
@@ -413,9 +291,7 @@ impl Allocator {
         let mut heaps = self.memory.heaps.clone();
         if let Some(b) = &self.budget {
             for (h, heap) in heaps.iter_mut().enumerate() {
-                let known = |v: &AtomicU64| Some(v.load(Relaxed)).filter(|&v| v != UNKNOWN);
-                heap.budget = known(&b.budget[h]);
-                heap.usage = known(&b.usage[h]);
+                (heap.budget, heap.usage) = b.read.read(h);
             }
         }
         heaps
@@ -563,7 +439,6 @@ impl Allocator {
         request: &Request,
     ) -> Result<Allocation> {
         let req = request.req;
-        let tiling = request.tiling;
         let heap_index = self.memory.types[ty as usize].heap;
         let heap = self.memory.heaps[heap_index].size;
         if req.size > self.max_allocation {
@@ -580,11 +455,13 @@ impl Allocator {
         let dedicated =
             requires || lazy || alloc::dedicated(req.size, block_size, prefers && !near_limit);
         let pool_index = self.pool_of(ty, request.priority);
-        let coherent = self.coherent(ty as usize);
-        if !dedicated
-            && let Some(a) = lock(&self.pools[pool_index]).place(pool_index, &req, tiling, coherent)
-        {
-            return Ok(a);
+        let place = Place {
+            size: req.size,
+            align: req.alignment,
+            tiling: request.tiling,
+        };
+        if !dedicated && let Some(range) = self.pools.place(pool_index, place) {
+            return Ok(self.allocation(range));
         }
         let size = if dedicated {
             req.size
@@ -600,17 +477,27 @@ impl Allocator {
         // one that is only large doesn't.
         let owner =
             (dedicated && (prefers || requires) && self.dedicated_info).then_some(request.owner);
-        let mut state = self.new_block(device, ty, size, dedicated, request.priority, owner)?;
+        let block = self.new_block(device, ty, size, dedicated, request.priority, owner)?;
         // A fresh block holds the resource it was made for.
-        let Some(offset) = state.ranges.alloc(req.size, req.alignment.max(1), tiling) else {
-            // SAFETY: fresh, unused.
-            unsafe { self.free_block(device, ty as usize, &state) };
-            return Err(Error::Vulkan(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY));
-        };
-        let mut pool = lock(&self.pools[pool_index]);
-        let index = pool.insert(state);
-        let block = pool.blocks[index].as_ref().expect("just filed");
-        Ok(range(pool_index, index, block, offset, coherent))
+        match self.pools.file(pool_index, block, place) {
+            Ok(range) => Ok(self.allocation(range)),
+            Err(block) => {
+                // SAFETY: fresh, unused.
+                unsafe { self.free_block(device, ty as usize, &block) };
+                Err(Error::Vulkan(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY))
+            }
+        }
+    }
+
+    fn allocation(&self, range: Range<vk::DeviceMemory>) -> Allocation {
+        let ty = Pools::<vk::DeviceMemory>::pool_of(range.key) / Priority::COUNT;
+        Allocation {
+            memory: range.memory,
+            offset: range.offset,
+            mapped: range.mapped,
+            coherent: self.coherent(ty),
+            key: range.key,
+        }
     }
 
     fn new_block(
@@ -621,7 +508,7 @@ impl Allocator {
         dedicated: bool,
         priority: Priority,
         owner: Option<Owner>,
-    ) -> Result<BlockState> {
+    ) -> Result<Block<vk::DeviceMemory>> {
         if !self.count.has_room() {
             return Err(Error::AllocationLimit);
         }
@@ -673,13 +560,13 @@ impl Allocator {
         if let Some(used) = self.used.get(self.memory.types[ty as usize].heap) {
             used.fetch_add(size, Relaxed);
         }
-        Ok(BlockState {
+        Ok(Block::new(
             memory,
-            ranges: alloc::Block::new(size, self.granularity),
+            size,
+            self.granularity,
             mapped,
             dedicated,
-            size,
-        })
+        ))
     }
 
     /// Frees the range at `offset` of the block `key` names, and the block
@@ -691,55 +578,25 @@ impl Allocator {
     ///
     /// Nothing uses the range any more (its resource is destroyed).
     pub unsafe fn free(&self, device: &ash::Device, key: u64, offset: u64) {
-        let (pool_index, index) = unkey(key);
-        let ty = pool_index / Priority::COUNT;
+        let ty = Pools::<vk::DeviceMemory>::pool_of(key) / Priority::COUNT;
         let heap = self.memory.types[ty].heap;
-        let mut pool = lock(&self.pools[pool_index]);
-        let Some(Some(block)) = pool.blocks.get_mut(index) else {
-            return;
-        };
-        block.ranges.free(offset);
-        if !block.ranges.is_empty() {
-            return;
-        }
-        let keep = !block.dedicated
-            && pool.spare.is_none()
-            && self.over_budget.load(Relaxed) & (1 << (heap % 32)) == 0
+        let keep = self.over_budget.load(Relaxed) & (1 << (heap % 32)) == 0
             && self.policy().cap_percent.is_none();
-        if keep {
-            pool.spare = u32::try_from(index).ok();
-            return;
+        if let Some(block) = self.pools.free(key, offset, keep) {
+            // SAFETY: no range of it is used (the caller's promise for the
+            // last one).
+            unsafe { self.free_block(device, ty, &block) };
         }
-        let Some(block) = pool.remove(index) else {
-            return;
-        };
-        drop(pool);
-        // SAFETY: no range of it is used (the caller's promise for the
-        // last one).
-        unsafe { self.free_block(device, ty, &block) };
     }
 
     /// Frees the empty blocks kept for later, of every heap or of `heap`.
     pub fn release_spares(&self, device: &ash::Device, heap: Option<usize>) {
-        for (pool_index, pool) in self.pools.iter().enumerate() {
-            let ty = pool_index / Priority::COUNT;
+        for pool in 0..self.pools.len() {
+            let ty = pool / Priority::COUNT;
             if heap.is_some_and(|h| self.memory.types[ty].heap != h) {
                 continue;
             }
-            let mut pool = lock(pool);
-            let Some(index) = pool.spare else {
-                continue;
-            };
-            let empty = pool.blocks[index as usize]
-                .as_ref()
-                .is_some_and(|b| b.ranges.is_empty());
-            if !empty {
-                pool.spare = None;
-                continue;
-            }
-            let block = pool.remove(index as usize);
-            drop(pool);
-            if let Some(block) = block {
+            if let Some(block) = self.pools.take_spare(pool) {
                 // SAFETY: empty, so nothing uses it.
                 unsafe { self.free_block(device, ty, &block) };
             }
@@ -751,7 +608,7 @@ impl Allocator {
     /// # Safety
     ///
     /// Nothing uses it; freeing unmaps it.
-    unsafe fn free_block(&self, device: &ash::Device, ty: usize, block: &BlockState) {
+    unsafe fn free_block(&self, device: &ash::Device, ty: usize, block: &Block<vk::DeviceMemory>) {
         let (memory, size) = (block.memory, block.size);
         // SAFETY: the caller's promise.
         unsafe { device.free_memory(memory, None) };
@@ -764,20 +621,13 @@ impl Allocator {
     /// Where the range at `offset` of the block `key` names is mapped;
     /// `None` for memory the CPU doesn't map, or a key of no live block.
     pub fn mapping(&self, key: u64, offset: u64) -> Option<Mapping> {
-        if key == 0 {
-            return None;
-        }
-        let (pool, index) = unkey(key);
-        let ty = pool / Priority::COUNT;
-        let pool = lock(self.pools.get(pool)?);
-        let block = pool.blocks.get(index)?.as_ref()?;
-        let at = usize::try_from(offset).ok()?;
+        let range = self.pools.get(key, offset)?;
+        let ty = Pools::<vk::DeviceMemory>::pool_of(key) / Priority::COUNT;
         Some(Mapping {
-            // SAFETY: inside the block's mapping (a live range of it).
-            ptr: unsafe { block.mapped?.add(at) },
-            memory: block.memory,
+            ptr: range.mapped?,
+            memory: range.memory,
             offset,
-            block: block.size,
+            block: range.block,
             coherent: self.coherent(ty),
         })
     }
@@ -813,13 +663,10 @@ impl Allocator {
     ///
     /// Nothing uses any of them.
     pub unsafe fn drain(&mut self, device: &ash::Device) {
-        for pool in &mut self.pools {
-            let pool = pool.get_mut().unwrap_or_else(PoisonError::into_inner);
-            for block in pool.blocks.drain(..).flatten() {
-                // SAFETY: the caller's promise.
-                unsafe { device.free_memory(block.memory, None) };
-                self.count.freed();
-            }
+        for block in self.pools.drain() {
+            // SAFETY: the caller's promise.
+            unsafe { device.free_memory(block.memory, None) };
+            self.count.freed();
         }
         for used in &self.used {
             used.store(0, Relaxed);
@@ -829,33 +676,7 @@ impl Allocator {
     /// The blocks live of each kind, for tests and an F3 line: (shared,
     /// dedicated).
     pub fn blocks(&self) -> (usize, usize) {
-        let mut shared = 0;
-        let mut dedicated = 0;
-        for pool in &self.pools {
-            for b in lock(pool).blocks.iter().flatten() {
-                if b.dedicated {
-                    dedicated += 1;
-                } else {
-                    shared += 1;
-                }
-            }
-        }
-        (shared, dedicated)
-    }
-}
-
-fn range(pool: usize, index: usize, block: &BlockState, offset: u64, coherent: bool) -> Allocation {
-    Allocation {
-        memory: block.memory,
-        offset,
-        mapped: block.mapped.and_then(|p| {
-            let at = usize::try_from(offset).ok()?;
-            // SAFETY: inside the block's mapping, which fits the address
-            // space.
-            Some(unsafe { p.add(at) })
-        }),
-        coherent,
-        key: key(pool, index),
+        self.pools.count()
     }
 }
 
@@ -864,35 +685,19 @@ fn pool_of(ty: u32, priority: Priority) -> usize {
     ty as usize * Priority::COUNT + priority.index()
 }
 
-/// How old a budget read may be, in nanoseconds.
-const BUDGET_MAX_AGE_NS: u64 = 1_000_000_000;
-
-/// Pool and block index, never 0 (which means "no allocation").
-fn key(pool: usize, index: usize) -> u64 {
-    (pool as u64 + 1) << 32 | index as u64
-}
-
-fn unkey(key: u64) -> (usize, usize) {
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "built from a u32 and a block index"
-    )]
-    (((key >> 32) - 1) as usize, (key & 0xFFFF_FFFF) as usize)
-}
+/// How old a budget read may be.
+const BUDGET_MAX_AGE: Duration = Duration::from_secs(1);
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn keys_round_trip() {
-        assert_eq!(unkey(key(0, 0)), (0, 0));
-        assert_eq!(unkey(key(31, 77)), (31, 77));
+    fn a_pool_per_type_and_priority() {
         assert_eq!(
-            unkey(key(pool_of(5, Priority::High), 3)),
-            (5 * Priority::COUNT + 2, 3)
+            pool_of(5, Priority::High),
+            5 * Priority::COUNT + Priority::High.index()
         );
-        assert_ne!(key(0, 0), 0);
     }
 
     #[test]

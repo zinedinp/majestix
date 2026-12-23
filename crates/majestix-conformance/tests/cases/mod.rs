@@ -7,6 +7,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+mod draws;
 mod texture;
 
 use majestix_core::backend::{
@@ -38,7 +39,10 @@ pub enum Name {
     SampleFrag,
     InstanceVert,
     InstanceFrag,
+    HandoffVert,
+    HandoffFrag,
     FillComp,
+    LengthComp,
     GeneralComp,
 }
 
@@ -57,7 +61,7 @@ type Case<B> = (
     fn(&<B as Backend>::Device, &mut <B as Backend>::Frames) -> bool,
 );
 
-fn cases<B: Shaders>() -> [Case<B>; 18] {
+fn cases<B: Shaders>() -> [Case<B>; 25] {
     [
         ("rows and push constants", rows_and_push_constants::<B>),
         ("textures through sets", textures_through_sets::<B>),
@@ -73,6 +77,13 @@ fn cases<B: Shaders>() -> [Case<B>; 18] {
             "sampled and stored in one dispatch",
             sampled_and_stored::<B>,
         ),
+        ("draws from a buffer", draws::indirect::<B>),
+        ("several draws of one call", draws::multi_indirect::<B>),
+        ("a dispatch over a fill", draws::dispatch::<B>),
+        ("a scissor", draws::scissor::<B>),
+        ("fragments that skip what they get", draws::handoff::<B>),
+        ("mips of layers", draws::mips::<B>),
+        ("copied depth", draws::copied_depth::<B>),
         ("arena ranges", arena_ranges::<B>),
         ("a mapped region of one slot", mapped_region_of_a_slot::<B>),
         ("textures cleared outside passes", textures_cleared::<B>),
@@ -691,6 +702,11 @@ fn copies_and_blits<B: Shaders>(device: &B::Device, frames: &mut B::Frames) -> b
                 pass.draw(6, 1, 0, 0);
             }
             rec.barrier(&[
+                // Says less than the texture's own, and may stand beside it.
+                Barrier::memory(
+                    Access::COLOR_WRITE | Access::DEPTH_WRITE,
+                    Access::SAMPLED_READ | Access::COPY_READ,
+                ),
                 Barrier::texture(drawn, Access::COLOR_WRITE, Access::COPY_READ),
                 Barrier::texture(copied, Access::NONE, Access::COPY_WRITE),
             ]);
@@ -724,7 +740,8 @@ fn copies_and_blits<B: Shaders>(device: &B::Device, frames: &mut B::Frames) -> b
 }
 
 /// A compute pipeline writes a storage buffer through a set, with a push
-/// constant; a copy brings it back.
+/// constant and a part of a second one it only reads, whose length it
+/// asks for; a copy brings it back.
 fn compute_fills_storage<B: Shaders>(device: &B::Device, frames: &mut B::Frames) -> bool {
     if !device.features().contains(Features::COMPUTE) {
         return false;
@@ -735,26 +752,43 @@ fn compute_fills_storage<B: Shaders>(device: &B::Device, frames: &mut B::Frames)
             BufferUsage::STORAGE | BufferUsage::COPY_SRC,
         ))
         .expect("a buffer");
-    let layout = [LayoutEntry {
-        binding: 0,
+    let more = device
+        .create_buffer(&BufferDesc::new(
+            512,
+            BufferUsage::STORAGE | BufferUsage::COPY_DST,
+        ))
+        .expect("a buffer");
+    let added: [u32; 32] = std::array::from_fn(|i| 100 + u32::try_from(i).expect("small"));
+    let layout = [0, 1].map(|binding| LayoutEntry {
+        binding,
         kind: BindingKind::Storage,
-    }];
+    });
     let set = device
         .create_bind_set(
             &layout,
-            &[(
-                0,
-                Resource::Storage {
-                    buffer: storage,
-                    offset: 0,
-                    size: 1024,
-                },
-            )],
+            &[
+                (
+                    0,
+                    Resource::Storage {
+                        buffer: storage,
+                        offset: 0,
+                        size: 1024,
+                    },
+                ),
+                (
+                    1,
+                    Resource::Storage {
+                        buffer: more,
+                        offset: 256,
+                        size: 128,
+                    },
+                ),
+            ],
         )
         .expect("a set");
     let pipeline = device
         .create_compute_pipeline(&Compute {
-            shader: shader::<B>(Name::FillComp),
+            shader: shader::<B>(Name::LengthComp),
             sets: &[&layout],
             push: 16,
         })
@@ -766,6 +800,12 @@ fn compute_fills_storage<B: Shaders>(device: &B::Device, frames: &mut B::Frames)
     let words = run_frame::<B, _>(
         frames,
         |_, rec| {
+            rec.update_buffer(more, 256, bytes(&added).as_slice());
+            rec.barrier(&[Barrier::buffer(
+                more,
+                Access::COPY_WRITE,
+                Access::STORAGE_READ,
+            )]);
             rec.bind_compute_pipeline(pipeline);
             rec.bind_set(0, &set, &[]);
             rec.push(0, &[3u32, 0, 0, 0]);
@@ -789,11 +829,12 @@ fn compute_fills_storage<B: Shaders>(device: &B::Device, frames: &mut B::Frames)
         |frame| readback.read(frame).to_vec(),
     );
     for (i, &w) in (0u32..).zip(&words) {
-        assert_eq!(w, i * 3, "word {i}");
+        assert_eq!(w, i * 3 + 32 + 100 + i % 32, "word {i}");
     }
     device.retire_pipeline(pipeline);
     device.retire_bind_set(set);
     device.retire_buffer(storage);
+    device.retire_buffer(more);
     true
 }
 
@@ -1278,14 +1319,19 @@ fn bytes<T: Pod>(data: &[T]) -> Vec<u8> {
     as_bytes(data).to_vec()
 }
 
-/// Runs every case, counting what ran and failed.
+/// Runs every case, or those the first argument is part of the name of,
+/// counting what ran and failed.
 pub fn run_cases<B: Shaders>(
     device: &B::Device,
     frames: &mut B::Frames,
     ran: &mut u32,
     failed: &mut u32,
 ) {
+    let only = std::env::args().nth(1).unwrap_or_default();
     for (name, case) in cases::<B>() {
+        if !name.contains(&only) {
+            continue;
+        }
         match catch_unwind(AssertUnwindSafe(|| case(device, frames))) {
             Ok(true) => {
                 *ran += 1;

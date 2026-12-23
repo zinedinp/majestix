@@ -1,0 +1,42 @@
+[package]
+name = "majestix-display"
+version = "0.1.0"
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "What a monitor, its OS and compositor say about HDR and colour: EDID, DXGI, DisplayConfig, Wayland"
+license.workspace = true
+categories = ["graphics", "os"]
+repository.workspace = true
+
+[features]
+default = ["wayland"]
+# What a Wayland compositor shows an output as (Linux; else the EDID from
+# sysfs only).
+wayland = ["dep:wayland-client", "dep:wayland-protocols"]
+
+[dependencies]
+# Colour: the display's EDID and mastering data.
+keinbonus = { workspace = true, features = ["display"] }
+
+[target.'cfg(windows)'.dependencies]
+# `DXGI_OUTPUT_DESC1`, decoded.
+numerobis = { workspace = true, features = ["directx"] }
+windows = { version = "0.101.0", default-features = false, features = [
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+] }
+windows-sys = { version = "0.101.0", features = [
+    "Win32_Devices_Display",
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Registry",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wayland-client = { version = "0.31.15", optional = true }
+wayland-protocols = { version = "0.32.13", features = ["client", "staging"], optional = true }
+
+[lints]
+workspace = true

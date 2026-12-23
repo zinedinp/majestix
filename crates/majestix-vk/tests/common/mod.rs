@@ -269,6 +269,8 @@ pub const MODERN: &[Cap] = &[
     Cap::TextureCompressionBc,
     Cap::TextureCompressionEtc2,
     Cap::TextureCompressionAstcLdr,
+    Cap::MultiDrawIndirect,
+    Cap::DrawIndirectCount,
     // The texture cache's host copies, sparse textures.
     Cap::HostImageCopy,
     Cap::SparseImage2D,

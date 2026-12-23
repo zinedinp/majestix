@@ -11,6 +11,7 @@
 //! - [`image`]: images on the CPU: where their mips and layers lie, their
 //!   bytes, and writing them into staging.
 //! - [`flags!`]: flag sets.
+//! - [`memory`]: device memory in shared blocks, its budget and policy.
 //! - [`registry`]: the generation table that says which handles are live.
 //! - [`arena`]: an arena's free ranges, by epoch, and its queued copies.
 //! - [`retire`]: handles waiting for the GPU to finish with them.
@@ -27,6 +28,7 @@ pub mod backend;
 pub mod deps;
 pub mod desc;
 pub mod image;
+pub mod memory;
 pub mod registry;
 pub mod retire;
 pub mod small;

@@ -1,0 +1,25 @@
+[package]
+name = "majestix-dxgi"
+version = "0.1.0"
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "DXGI for graphics backends: adapters, the video memory budget, flip-model swap chains with HDR10 and HDR10+"
+license.workspace = true
+categories = ["graphics", "os::windows-apis"]
+repository.workspace = true
+
+# An empty crate elsewhere.
+[target.'cfg(windows)'.dependencies]
+# Formats, colour spaces, sync intervals, the adapter's description.
+numerobis = { workspace = true, features = ["directx"] }
+windows = { version = "0.101.0", default-features = false, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Threading",
+] }
+
+[lints]
+workspace = true

@@ -21,10 +21,86 @@ pub struct Budget {
     pub used: Option<u64>,
 }
 
+/// How indirect draws lie in their buffer. Vulkan and OpenGL take the
+/// draws alone. Direct3D below shader model 6.8 doesn't tell a vertex
+/// shader the draw's first vertex and instance (`SV_VertexID` and
+/// `SV_InstanceID` count from 0), so each draw comes after a copy of the
+/// two, which the backend hands the shader. The host writes the buffer (or
+/// its shader does), so it asks [`Device::indirect_layout`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct IndirectLayout {
+    /// Bytes before each draw's arguments: 0, or 8 for its first vertex
+    /// (the vertex offset of an indexed draw) and first instance.
+    pub prefix: u32,
+}
+
+impl IndirectLayout {
+    /// The draws alone.
+    pub const PLAIN: Self = Self { prefix: 0 };
+    /// Each after its first vertex and first instance.
+    pub const WITH_BASES: Self = Self { prefix: 8 };
+
+    /// Bytes from one draw to the next, packed: `VkDrawIndirectCommand`'s
+    /// 16 and the prefix.
+    #[must_use]
+    pub const fn stride(self) -> u32 {
+        self.prefix + 16
+    }
+
+    /// The same for indexed draws (`VkDrawIndexedIndirectCommand`, 20).
+    #[must_use]
+    pub const fn indexed_stride(self) -> u32 {
+        self.prefix + 20
+    }
+
+    /// Appends an indexed draw's words to `out`.
+    pub fn push_indexed(
+        self,
+        out: &mut Vec<u32>,
+        (indices, instances): (u32, u32),
+        first_index: u32,
+        vertex_offset: i32,
+        first_instance: u32,
+    ) {
+        let base = vertex_offset.cast_unsigned();
+        if self.prefix != 0 {
+            out.extend([base, first_instance]);
+        }
+        out.extend([indices, instances, first_index, base, first_instance]);
+    }
+
+    /// Appends a draw's words to `out`.
+    pub fn push(
+        self,
+        out: &mut Vec<u32>,
+        (vertices, instances): (u32, u32),
+        first_vertex: u32,
+        first_instance: u32,
+    ) {
+        if self.prefix != 0 {
+            out.extend([first_vertex, first_instance]);
+        }
+        out.extend([vertices, instances, first_vertex, first_instance]);
+    }
+}
+
 /// What makes a backend's resources. Cheap to clone; every clone is the
 /// same device.
 pub trait Device<B: Backend>: Clone {
     fn features(&self) -> Features;
+
+    /// How the draws of [`InPass::draw_indirect`](super::InPass::draw_indirect)
+    /// and its kin lie in their buffer.
+    fn indirect_layout(&self) -> IndirectLayout {
+        IndirectLayout::PLAIN
+    }
+
+    /// Whether a shader may write what the CPU maps
+    /// ([`create_mapped`](Self::create_mapped)). Direct3D 12 doesn't let it:
+    /// a buffer both write is device memory there, the CPU's part copied in.
+    fn shaders_write_mapped(&self) -> bool {
+        true
+    }
 
     /// Whether textures of `format` can be made for `usage`.
     fn supports(&self, format: Format, usage: TextureUsage) -> bool;
@@ -378,5 +454,25 @@ pub trait Device<B: Backend>: Clone {
         // Freed once the submission is done.
         self.retire_buffer(buffer);
         Ok(submitted?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_draw_follows_its_bases() {
+        for layout in [IndirectLayout::PLAIN, IndirectLayout::WITH_BASES] {
+            let mut words = Vec::new();
+            layout.push_indexed(&mut words, (6, 2), 3, -4, 5);
+            assert_eq!(words.len() * 4, layout.indexed_stride() as usize);
+            let draw = &words[layout.prefix as usize / 4..];
+            assert_eq!(draw, [6, 2, 3, (-4_i32).cast_unsigned(), 5]);
+            words.clear();
+            layout.push(&mut words, (3, 1), 7, 8);
+            assert_eq!(words.len() * 4, layout.stride() as usize);
+            assert_eq!(words[words.len() - 4..], [3, 1, 7, 8]);
+        }
     }
 }

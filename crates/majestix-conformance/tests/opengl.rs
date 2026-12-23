@@ -19,7 +19,10 @@ impl Shaders for OpenGl {
             Name::SampleFrag => include_str!("../shaders/opengl/sample.frag.glsl"),
             Name::InstanceVert => include_str!("../shaders/opengl/instance.vert.glsl"),
             Name::InstanceFrag => include_str!("../shaders/opengl/instance.frag.glsl"),
+            Name::HandoffVert => include_str!("../shaders/opengl/handoff.vert.glsl"),
+            Name::HandoffFrag => include_str!("../shaders/opengl/handoff.frag.glsl"),
             Name::FillComp => include_str!("../shaders/opengl/fill.comp.glsl"),
+            Name::LengthComp => include_str!("../shaders/opengl/length.comp.glsl"),
             Name::GeneralComp => include_str!("../shaders/opengl/general.comp.glsl"),
         }
     }

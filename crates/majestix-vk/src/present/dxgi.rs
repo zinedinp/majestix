@@ -3,17 +3,21 @@
 //!
 //! Vulkan draws into images whose memory is a D3D12 texture's (shared
 //! handles, `VK_KHR_external_memory_win32`); a D3D12 queue on the same
-//! adapter copies each into the DXGI swapchain's back buffer and presents.
+//! adapter copies each into the DXGI swapchain's back buffer (majestix-dxgi)
+//! and presents.
 //! Two shared D3D12 fences, imported as timeline semaphores, order the
 //! APIs: `drawn` (Vulkan done with an image) and `copied` (D3D12 done
 //! reading it).
 
 use std::mem::ManuallyDrop;
+use std::time::Duration;
 
 use ash::vk::{self, Handle as _};
+use majestix_dxgi::{After, Desc, Factory, Swapchain, candidates};
+use numerobis::directx::modern::format::dxgi;
 use numerobis::keinbonus::hdr::formats::Hdr10;
-use numerobis::vulkan::swapchain::{Output, Pacing, Precision, PresentMode};
-use windows::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE, HWND, LUID};
+use numerobis::vulkan::swapchain::{Extent, Output, Pacing, Precision, PresentMode};
+use windows::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12_FENCE_FLAG_SHARED,
@@ -27,23 +31,8 @@ use windows::Win32::Graphics::Direct3D12::{
     ID3D12CommandAllocator, ID3D12CommandList, ID3D12CommandQueue, ID3D12Device, ID3D12Fence,
     ID3D12GraphicsCommandList, ID3D12Resource,
 };
-use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_UNSPECIFIED, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
-    DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_SAMPLE_DESC,
-};
-use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_FEATURE_PRESENT_ALLOW_TEARING,
-    DXGI_HDR_METADATA_HDR10, DXGI_HDR_METADATA_HDR10PLUS, DXGI_HDR_METADATA_TYPE_HDR10,
-    DXGI_HDR_METADATA_TYPE_HDR10PLUS, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT,
-    DXGI_PRESENT_ALLOW_TEARING, DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT,
-    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
-    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIFactory4, IDXGIFactory5, IDXGIOutput,
-    IDXGISwapChain4,
-};
-use windows::Win32::System::Threading::{
-    CreateEventW, INFINITE, WaitForSingleObject, WaitForSingleObjectEx,
-};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 use windows::core::Interface as _;
 
 use crate::base::handle::{Image, ImageView, Kind, Semaphore};
@@ -53,9 +42,9 @@ use crate::device::{Device, Queue};
 pub const FORMAT: vk::Format = vk::Format::A2B10G10R10_UNORM_PACK32;
 /// The output a DXGI chain gives.
 pub const OUTPUT: Output = Output::Hdr10(Precision::Bits10);
-/// The longest wait for DXGI's frame latency object, ms: a hung present
-/// shows as a slow frame, not a frozen game.
-const LATENCY_WAIT_MS: u32 = 1000;
+/// The longest wait for DXGI's frame latency object: a hung present shows
+/// as a slow frame, not a frozen game.
+const LATENCY_WAIT: Duration = Duration::from_secs(1);
 
 /// The window and queue a DXGI chain presents for.
 #[derive(Clone)]
@@ -74,7 +63,7 @@ fn fail(what: &str, e: impl std::fmt::Display) -> String {
 struct D3d {
     device: ID3D12Device,
     queue: ID3D12CommandQueue,
-    swapchain: IDXGISwapChain4,
+    swapchain: Swapchain,
     back_buffers: Vec<ID3D12Resource>,
     /// The textures Vulkan draws into.
     shared: Vec<ID3D12Resource>,
@@ -85,8 +74,6 @@ struct D3d {
     drawn: ID3D12Fence,
     copied: ID3D12Fence,
     event: HANDLE,
-    waitable: HANDLE,
-    tearing: bool,
 }
 
 /// A DXGI swapchain with the Vulkan images that feed it.
@@ -112,7 +99,6 @@ pub(super) struct Chain {
     next: usize,
     pub extent: vk::Extent2D,
     pub mode: PresentMode,
-    sync_interval: u32,
     /// HDR10+ to send with the next present.
     pub dynamic: Option<[u8; 72]>,
 }
@@ -148,6 +134,7 @@ impl Chain {
         // made here, released in `Drop` after both queues are done.
         unsafe {
             let d3d = D3d::new(device, target.hwnd, extent, count, latency, pacing)?;
+            let mode = d3d.swapchain.mode();
             let mut chain = Self {
                 d3d,
                 device: device.clone(),
@@ -165,11 +152,9 @@ impl Chain {
                 value: 0,
                 next: 0,
                 extent,
-                mode: PresentMode::Fifo,
-                sync_interval: 1,
+                mode,
                 dynamic: None,
             };
-            (chain.mode, chain.sync_interval) = present_mode(pacing, chain.d3d.tearing);
             chain.import(usage)?;
             Ok(chain)
         }
@@ -391,10 +376,7 @@ impl Chain {
     pub fn acquire(&mut self, acquire: vk::Semaphore) -> crate::Result<usize> {
         let i = self.next;
         self.next = (i + 1) % self.images.len();
-        if !self.d3d.waitable.is_invalid() {
-            // SAFETY: the swapchain's own waitable object.
-            unsafe { WaitForSingleObjectEx(self.d3d.waitable, LATENCY_WAIT_MS, true) };
-        }
+        let _ = self.d3d.swapchain.wait(LATENCY_WAIT);
         let waits = [self.copied];
         let values = [self.free_at[i]];
         let stages = [vk::PipelineStageFlags::ALL_COMMANDS];
@@ -418,10 +400,7 @@ impl Chain {
         self.submit(&waits, &[0], &stages, &buffers, &signals, &[v])?;
         // SAFETY: D3D12 calls on this chain's live objects; the allocator is
         // reused only once `copied` passed its last submit.
-        let presented = unsafe {
-            self.d3d
-                .copy_and_present(i, v, self.sync_interval, hdr, self.dynamic.take())
-        };
+        let presented = unsafe { self.d3d.copy_and_present(i, v, hdr, self.dynamic.take()) };
         self.free_at[i] = v;
         Ok(presented)
     }
@@ -455,24 +434,6 @@ impl Chain {
     }
 }
 
-/// The present mode and sync interval for `pacing` (tearing only where
-/// DXGI allows it).
-fn present_mode(
-    (pacing, requested): (Pacing, Option<PresentMode>),
-    tearing: bool,
-) -> (PresentMode, u32) {
-    let immediate = if tearing {
-        PresentMode::Immediate
-    } else {
-        PresentMode::Mailbox
-    };
-    match (requested, pacing) {
-        (Some(PresentMode::Immediate), _) | (None, Pacing::Uncapped) => (immediate, 0),
-        (Some(PresentMode::Mailbox), _) | (None, Pacing::LowLatency) => (PresentMode::Mailbox, 0),
-        _ => (PresentMode::Fifo, 1),
-    }
-}
-
 /// A timeline semaphore on the D3D12 fence `handle`.
 unsafe fn import_fence(
     d: &ash::Device,
@@ -500,7 +461,7 @@ unsafe fn import_fence(
 }
 
 /// The LUID of the device's GPU, to open the same adapter in DXGI.
-fn luid(device: &Device) -> Option<LUID> {
+fn luid(device: &Device) -> Option<[u8; 8]> {
     let s = &*device.shared;
     let mut id = vk::PhysicalDeviceIDProperties::default();
     let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut id);
@@ -509,20 +470,7 @@ fn luid(device: &Device) -> Option<LUID> {
         s.instance
             .get_physical_device_properties2(s.physical, &mut props);
     }
-    (id.device_luid_valid == vk::TRUE).then(|| LUID {
-        LowPart: u32::from_le_bytes([
-            id.device_luid[0],
-            id.device_luid[1],
-            id.device_luid[2],
-            id.device_luid[3],
-        ]),
-        HighPart: i32::from_le_bytes([
-            id.device_luid[4],
-            id.device_luid[5],
-            id.device_luid[6],
-            id.device_luid[7],
-        ]),
-    })
+    (id.device_luid_valid == vk::TRUE).then_some(id.device_luid)
 }
 
 impl D3d {
@@ -538,13 +486,10 @@ impl D3d {
         // SAFETY: plain COM and D3D12 calls; every object is released when
         // dropped, the handles in `Drop`.
         unsafe {
-            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))
-                .map_err(|e| fail("CreateDXGIFactory2", e))?;
-            let adapter: IDXGIAdapter1 = factory
-                .EnumAdapterByLuid(luid)
-                .map_err(|e| fail("EnumAdapterByLuid", e))?;
+            let factory = Factory::new(false).map_err(|e| e.to_string())?;
+            let adapter = factory.by_luid(luid).map_err(|e| e.to_string())?;
             let mut d3d: Option<ID3D12Device> = None;
-            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &raw mut d3d)
+            D3D12CreateDevice(adapter.raw(), D3D_FEATURE_LEVEL_11_0, &raw mut d3d)
                 .map_err(|e| fail("D3D12CreateDevice", e))?;
             let d3d = d3d.ok_or("D3D12CreateDevice gave no device")?;
             let queue: ID3D12CommandQueue = d3d
@@ -553,43 +498,26 @@ impl D3d {
                     ..Default::default()
                 })
                 .map_err(|e| fail("CreateCommandQueue", e))?;
-            let tearing =
-                allows_tearing(&factory) && present_mode(pacing, true).0 == PresentMode::Immediate;
-            let mut flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0;
-            if tearing {
-                flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0;
-            }
-            let desc = DXGI_SWAP_CHAIN_DESC1 {
-                Width: extent.width,
-                Height: extent.height,
-                Format: DXGI_FORMAT_R10G10B10A2_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: count.max(2),
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                AlphaMode: DXGI_ALPHA_MODE_UNSPECIFIED,
-                Flags: flags.cast_unsigned(),
-                ..Default::default()
+            // The back buffers must be copies of `FORMAT`: its format only.
+            let mut outputs = candidates(&[OUTPUT]);
+            outputs.retain(|(_, f)| f.buffer == dxgi::R10G10B10A2_UNORM);
+            let desc = Desc {
+                outputs: &outputs,
+                extent: Extent::new(extent.width, extent.height),
+                in_flight: count.saturating_sub(1),
+                pacing: pacing.0,
+                mode: pacing.1,
+                latency,
             };
-            let window = HWND(hwnd as *mut core::ffi::c_void);
-            let swapchain: IDXGISwapChain4 = factory
-                .CreateSwapChainForHwnd(&queue, window, &raw const desc, None, None::<&IDXGIOutput>)
-                .map_err(|e| fail("CreateSwapChainForHwnd", e))?
-                .cast()
-                .map_err(|e| fail("IDXGISwapChain4", e))?;
-            let _ = factory.MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER);
-            set_hdr10(&swapchain)?;
-            let _ = swapchain.SetMaximumFrameLatency(latency.max(1));
-            let waitable = swapchain.GetFrameLatencyWaitableObject();
-            let back_buffers = (0..desc.BufferCount)
-                .map(|i| swapchain.GetBuffer::<ID3D12Resource>(i))
-                .collect::<windows::core::Result<Vec<_>>>()
-                .map_err(|e| fail("GetBuffer", e))?;
+            let unknown = queue.cast().map_err(|e| fail("IUnknown", e))?;
+            let swapchain = Swapchain::new(&factory, &unknown, hwnd, &desc)
+                .map_err(|e| format!("{e} (is Windows HDR on?)"))?;
+            let back_buffers = (0..swapchain.len())
+                .map(|i| swapchain.buffer::<ID3D12Resource>(i))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
             let shared = shared_textures(&d3d, extent, count)?;
-            let allocators = (0..desc.BufferCount)
+            let allocators = (0..swapchain.len())
                 .map(|_| {
                     d3d.CreateCommandAllocator::<ID3D12CommandAllocator>(
                         D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -621,8 +549,6 @@ impl D3d {
                 drawn,
                 copied,
                 event,
-                waitable,
-                tearing,
             })
         }
     }
@@ -643,13 +569,12 @@ impl D3d {
         &mut self,
         image: usize,
         value: u64,
-        sync_interval: u32,
         hdr: Option<&Hdr10>,
         dynamic: Option<[u8; 72]>,
     ) -> Result<(), String> {
         // SAFETY: the caller's promise (see `Chain::present`).
         unsafe {
-            let back = self.swapchain.GetCurrentBackBufferIndex() as usize;
+            let back = self.swapchain.current() as usize;
             let k = back % self.allocators.len();
             self.wait_copied(self.allocator_values[k]);
             let allocator = &self.allocators[k];
@@ -681,51 +606,23 @@ impl D3d {
                     .map_err(|e| fail("cast", e))?,
             )]);
             if let Some(hdr) = hdr {
-                let metadata = hdr10(hdr);
-                let bytes = std::slice::from_raw_parts(
-                    std::ptr::from_ref(&metadata).cast::<u8>(),
-                    size_of::<DXGI_HDR_METADATA_HDR10>(),
-                );
-                let _ = self
-                    .swapchain
-                    .SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, Some(bytes));
+                let _ = self.swapchain.set_hdr10(Some(hdr));
             }
             if let Some(data) = dynamic {
-                let metadata = DXGI_HDR_METADATA_HDR10PLUS { Data: data };
-                let _ = self
-                    .swapchain
-                    .SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10PLUS, Some(&metadata.Data));
+                let _ = self.swapchain.set_hdr10_plus(&data);
             }
-            let flags = if sync_interval == 0 && self.tearing {
-                DXGI_PRESENT_ALLOW_TEARING
-            } else {
-                DXGI_PRESENT(0)
-            };
-            let presented = self.swapchain.Present(sync_interval, flags);
+            let presented = self.swapchain.present();
             self.queue
                 .Signal(&self.copied, value)
                 .map_err(|e| fail("queue Signal", e))?;
             self.allocator_values[k] = value;
-            presented.ok().map_err(|e| fail("Present", e))
+            match presented {
+                After::Presented | After::Occluded | After::Busy => Ok(()),
+                After::DeviceLost => Err("Present: the D3D12 device is lost".to_owned()),
+                After::Failed(e) => Err(format!("Present: {e:#010x}")),
+            }
         }
     }
-}
-
-/// Puts `swapchain` in HDR10's colour space (PQ, BT.2020).
-unsafe fn set_hdr10(swapchain: &IDXGISwapChain4) -> Result<(), String> {
-    let space = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
-    // SAFETY: a live swapchain.
-    let support = unsafe { swapchain.CheckColorSpaceSupport(space) }.unwrap_or(0);
-    if support
-        & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT
-            .0
-            .cast_unsigned()
-        == 0
-    {
-        return Err("the swapchain can't present HDR10 (is Windows HDR on?)".to_owned());
-    }
-    // SAFETY: as above, a space it presents.
-    unsafe { swapchain.SetColorSpace1(space) }.map_err(|e| fail("SetColorSpace1", e))
 }
 
 /// `count` textures in `extent` that Vulkan can import.
@@ -775,31 +672,6 @@ unsafe fn shared_textures(
         .collect()
 }
 
-/// `DXGI_HDR_METADATA_HDR10` from the HDR10 metadata: chromaticities in
-/// 0.000 02, the mastering peak in cd/m² and its black in 0.0001.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "clamped to the fields' ranges first"
-)]
-fn hdr10(hdr: &Hdr10) -> DXGI_HDR_METADATA_HDR10 {
-    let m = &hdr.mastering;
-    let c = |v: f64| (v * 50_000.0).round().clamp(0.0, 50_000.0) as u16;
-    let xy = |p: numerobis::keinbonus::primaries::Xy| [c(p.x), c(p.y)];
-    DXGI_HDR_METADATA_HDR10 {
-        RedPrimary: xy(m.primaries.red),
-        GreenPrimary: xy(m.primaries.green),
-        BluePrimary: xy(m.primaries.blue),
-        WhitePoint: xy(m.primaries.white),
-        MaxMasteringLuminance: m.max_luminance.round().clamp(0.0, f64::from(u32::MAX)) as u32,
-        MinMasteringLuminance: (m.min_luminance * 10_000.0)
-            .round()
-            .clamp(0.0, f64::from(u32::MAX)) as u32,
-        MaxContentLightLevel: hdr.content.max_cll,
-        MaxFrameAverageLightLevel: hdr.content.max_fall,
-    }
-}
-
 fn transition(
     resource: &ID3D12Resource,
     before: D3D12_RESOURCE_STATES,
@@ -819,23 +691,6 @@ fn transition(
             }),
         },
     }
-}
-
-/// Whether DXGI lets a windowed swapchain tear (variable refresh).
-fn allows_tearing(factory: &IDXGIFactory4) -> bool {
-    let Ok(factory) = factory.cast::<IDXGIFactory5>() else {
-        return false;
-    };
-    let mut allowed = windows::core::BOOL(0);
-    // SAFETY: a BOOL-sized buffer for this feature.
-    let checked = unsafe {
-        factory.CheckFeatureSupport(
-            DXGI_FEATURE_PRESENT_ALLOW_TEARING,
-            std::ptr::from_mut(&mut allowed).cast(),
-            u32::try_from(size_of::<windows::core::BOOL>()).unwrap_or(4),
-        )
-    };
-    checked.is_ok() && allowed.as_bool()
 }
 
 impl Drop for Chain {
@@ -865,62 +720,6 @@ impl Drop for Chain {
             s.raw.destroy_semaphore(self.copied, None);
             s.raw.destroy_command_pool(self.pool, None);
             let _ = CloseHandle(self.d3d.event);
-            if !self.d3d.waitable.is_invalid() {
-                let _ = CloseHandle(self.d3d.waitable);
-            }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pacing_maps_to_sync_intervals() {
-        assert_eq!(
-            present_mode((Pacing::Vsync, None), true),
-            (PresentMode::Fifo, 1)
-        );
-        assert_eq!(
-            present_mode((Pacing::Uncapped, None), true),
-            (PresentMode::Immediate, 0)
-        );
-        assert_eq!(
-            present_mode((Pacing::Uncapped, None), false),
-            (PresentMode::Mailbox, 0)
-        );
-        assert_eq!(
-            present_mode((Pacing::Vsync, Some(PresentMode::Mailbox)), true),
-            (PresentMode::Mailbox, 0)
-        );
-    }
-
-    #[test]
-    fn hdr10_metadata_is_in_dxgi_units() {
-        let hdr = Hdr10 {
-            mastering: numerobis::keinbonus::hdr::formats::MasteringDisplay {
-                primaries: numerobis::keinbonus::cicp::ColourPrimaries::Bt2020
-                    .chromaticities()
-                    .expect("named"),
-                max_luminance: 1000.0,
-                min_luminance: 0.005,
-            },
-            content: numerobis::keinbonus::hdr::formats::ContentLight {
-                max_cll: 1000,
-                max_fall: 400,
-            },
-        };
-        let m = hdr10(&hdr);
-        assert_eq!(m.RedPrimary, [35_400, 14_600]);
-        assert_eq!(m.WhitePoint, [15_635, 16_450]);
-        assert_eq!(
-            (m.MaxMasteringLuminance, m.MinMasteringLuminance),
-            (1000, 50)
-        );
-        assert_eq!(
-            (m.MaxContentLightLevel, m.MaxFrameAverageLightLevel),
-            (1000, 400)
-        );
     }
 }

@@ -2,7 +2,8 @@
 with glslc (Vulkan 1.0) into `vulkan/`, and from it GLSL with SPIRV-Cross
 into `opengl/`, the way a host feeds majestix-gl (push constants as the
 `_push` uniform block, no `layout(binding)`; graphics stages as GLSL 330,
-compute as 430).
+compute as 430) and DXIL with majestix-hlsl's `dxil` example into
+`directx12/`.
 
 Run from anywhere with the Vulkan SDK's tools on PATH or under VULKAN_SDK:
     python regen.py
@@ -15,7 +16,9 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SOURCES = ["quad.vert", "quad.frag", "sample.vert", "sample.frag",
-           "instance.vert", "instance.frag", "fill.comp", "general.comp"]
+           "instance.vert", "instance.frag",
+           "handoff.vert", "handoff.frag", "fill.comp", "length.comp",
+           "general.comp"]
 
 
 def tool(name):
@@ -47,6 +50,11 @@ def main():
                         "--glsl-emit-push-constant-as-ubo",
                         "--no-420pack-extension", "--output", out], check=True)
         print(src, "->", os.path.relpath(spv, HERE), os.path.relpath(out, HERE))
+    # Extra arguments go to cargo (`--profile ...`).
+    subprocess.run(["cargo", "run", "-p", "majestix-hlsl", "--features", "cli",
+                    *sys.argv[1:], "--example", "dxil", "--",
+                    os.path.join(HERE, "vulkan"), os.path.join(HERE, "directx12")],
+                   check=True, cwd=HERE)
 
 
 if __name__ == "__main__":

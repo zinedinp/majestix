@@ -1,8 +1,8 @@
 //! What the display, the OS and the compositor say about HDR and colour,
 //! beside the swapchain's HDR metadata: the monitor's EDID, Windows' DXGI
 //! output and advanced colour state, the compositor. A host reads it once
-//! (at start, or when asked to look again), not per frame. Vulkan's side
-//! (the surface's formats) is the presenter's.
+//! (at start, or when asked to look again), not per frame. The swapchain's
+//! side (its formats and colour spaces) is each backend's presenter's.
 
 use keinbonus::hdr::formats::MasteringDisplay;
 use keinbonus::hdr::formats::edid::Edid;
@@ -16,6 +16,14 @@ mod linux;
 mod wayland;
 #[cfg(windows)]
 mod windows;
+
+/// A GPU that knows its LUID: each backend's, so [`gpu_for_monitor`] picks
+/// among them.
+pub trait HasLuid {
+    /// The adapter's LUID as bytes (Vulkan's `deviceLUID`, DXGI's
+    /// `AdapterLuid`, little-endian); `None` where the driver has none.
+    fn luid(&self) -> Option<[u8; 8]>;
+}
 
 /// Everything known about the window's display.
 #[derive(Debug, Clone, Default)]
@@ -230,11 +238,11 @@ pub fn adapter_luid(monitor: &MonitorId) -> Option<[u8; 8]> {
 /// (not Windows, a Vulkan 1.0 driver, a monitor DXGI doesn't list): rank as
 /// usual then.
 #[must_use]
-pub fn gpu_for_monitor<'a>(gpus: &'a [crate::Gpu], monitor: &MonitorId) -> Option<&'a crate::Gpu> {
+pub fn gpu_for_monitor<'a, G: HasLuid>(gpus: &'a [G], monitor: &MonitorId) -> Option<&'a G> {
     find_gpu(gpus, adapter_luid(monitor)?)
 }
 
-fn find_gpu(gpus: &[crate::Gpu], luid: [u8; 8]) -> Option<&crate::Gpu> {
+fn find_gpu<G: HasLuid>(gpus: &[G], luid: [u8; 8]) -> Option<&G> {
     gpus.iter().find(|g| g.luid() == Some(luid))
 }
 
@@ -342,7 +350,7 @@ impl DisplayInfo {
     /// Which of `gpus` scans the monitor out, by [`adapter_luid`](Self::adapter_luid):
     /// [`gpu_for_monitor`] without asking DXGI again.
     #[must_use]
-    pub fn gpu<'a>(&self, gpus: &'a [crate::Gpu]) -> Option<&'a crate::Gpu> {
+    pub fn gpu<'a, G: HasLuid>(&self, gpus: &'a [G]) -> Option<&'a G> {
         find_gpu(gpus, self.adapter_luid?)
     }
 
@@ -438,6 +446,13 @@ fn nits(v: Option<f64>) -> String {
 mod tests {
     use super::*;
 
+    struct Gpu(Option<[u8; 8]>);
+    impl HasLuid for Gpu {
+        fn luid(&self) -> Option<[u8; 8]> {
+            self.0
+        }
+    }
+
     #[test]
     fn the_peak_falls_back_to_the_edid_and_names_a_tier() {
         let mut info = DisplayInfo::default();
@@ -499,7 +514,13 @@ mod tests {
                 .iter()
                 .any(|l| l.starts_with("specialization: on false"))
         );
-        assert!(info.gpu(&[]).is_none());
+        let gpus = [Gpu(None), Gpu(Some([1; 8])), Gpu(Some([2; 8]))];
+        assert!(info.gpu(&gpus).is_none());
+        let on = DisplayInfo {
+            adapter_luid: Some([2; 8]),
+            ..DisplayInfo::default()
+        };
+        assert!(on.gpu(&gpus).is_some_and(|g| g.0 == Some([2; 8])));
     }
 
     #[test]

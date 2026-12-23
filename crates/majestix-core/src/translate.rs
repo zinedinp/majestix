@@ -1,6 +1,8 @@
-//! What backends that translate SPIR-V into a language binding by name
-//! (GL's GLSL; HLSL for D3D11) agree on, and the pass that writes those
-//! names into SPIR-V before a translator such as SPIRV-Cross reads it:
+//! Passes over SPIR-V before a translator such as SPIRV-Cross reads it.
+//!
+//! [`push_as_uniform`] gives push constants a set and binding, for a
+//! language that binds everything by number (HLSL). [`rename`] writes the
+//! names that backends binding by name (GL's GLSL) agree on:
 //!
 //! - a uniform or storage block of set `S`, binding `B`: its block (the
 //!   struct type) named [`binding_name`]`(S, B)`, `_s0_b1`;
@@ -10,11 +12,19 @@
 //!   fragment inputs): [`varying_name`]`(N)`, so stages link by name where
 //!   Vulkan links them by location.
 //!
-//! The pass takes the decorations, not the names a compiler kept (an
+//! [`merge_aliases`] makes one of the textures that share a binding, which
+//! HLSL doesn't allow.
+//!
+//! [`specialize`] writes specialization constants down, for a target that
+//! has none (DXIL).
+//!
+//! [`rename`] takes the decorations, not the names a compiler kept (an
 //! optimizing `glslc -O` keeps none), so the sources may name things as
 //! they like.
 
 use std::collections::HashMap;
+
+use crate::desc::Constant;
 
 /// The block push constants live in.
 pub const PUSH_BLOCK: &str = "_push";
@@ -35,6 +45,14 @@ mod op {
     pub const NAME: u16 = 5;
     pub const ENTRY_POINT: u16 = 15;
     pub const TYPE_POINTER: u16 = 32;
+    pub const FUNCTION_CALL: u16 = 57;
+    pub const IMAGE_TEXEL_POINTER: u16 = 60;
+    pub const LOAD: u16 = 61;
+    /// `OpAccessChain` and its in-bounds and pointer forms.
+    pub const CHAINS: [u16; 4] = [65, 66, 67, 70];
+    pub const SPEC_CONSTANT_TRUE: u16 = 48;
+    pub const SPEC_CONSTANT_FALSE: u16 = 49;
+    pub const SPEC_CONSTANT: u16 = 50;
     pub const VARIABLE: u16 = 59;
     pub const DECORATE: u16 = 71;
     /// What may come before names: capabilities, extensions, imports,
@@ -43,6 +61,9 @@ mod op {
 }
 
 mod decoration {
+    pub const SPEC_ID: u32 = 1;
+    pub const NON_WRITABLE: u32 = 24;
+    pub const NON_READABLE: u32 = 25;
     pub const LOCATION: u32 = 30;
     pub const BINDING: u32 = 33;
     pub const SET: u32 = 34;
@@ -174,6 +195,175 @@ pub fn rename(words: &[u32]) -> Vec<u32> {
     out
 }
 
+/// `words` with its push constant block, if it has one, as the uniform
+/// block of set `set`, binding `binding`; everything else as it was.
+///
+/// # Panics
+///
+/// When `words` isn't SPIR-V.
+#[must_use]
+pub fn push_as_uniform(words: &[u32], set: u32, binding: u32) -> Vec<u32> {
+    assert!(words.len() >= 5 && words[0] == 0x0723_0203, "not SPIR-V");
+    let block = instructions(words).find_map(|(_, opcode, ops)| {
+        (opcode == op::VARIABLE && ops.len() >= 3 && ops[2] == class::PUSH_CONSTANT).then(|| ops[1])
+    });
+    let Some(block) = block else {
+        return words.to_vec();
+    };
+    let mut out = words[..5].to_vec();
+    let mut placed = false;
+    for (at, opcode, ops) in instructions(words) {
+        // Decorations go after the debug names, among the others: a push
+        // constant block is itself decorated, so there is one.
+        if !placed && opcode == op::DECORATE {
+            for (what, value) in [(decoration::SET, set), (decoration::BINDING, binding)] {
+                out.extend([(4 << 16) | u32::from(op::DECORATE), block, what, value]);
+            }
+            placed = true;
+        }
+        let from = out.len();
+        out.extend_from_slice(&words[at..at + 1 + ops.len()]);
+        // The storage class: a pointer type's second operand, a variable's
+        // third.
+        let class_at = match opcode {
+            op::TYPE_POINTER => 2,
+            op::VARIABLE => 3,
+            _ => continue,
+        };
+        if out.get(from + class_at) == Some(&class::PUSH_CONSTANT) {
+            out[from + class_at] = class::UNIFORM;
+        }
+    }
+    assert!(placed, "a push constant block without decorations");
+    out
+}
+
+/// `words` with one variable for all textures, samplers and images of the
+/// same set, binding, type and access (GLSL lets several names share a
+/// binding); everything else as it was. Aliases of other types stay.
+///
+/// # Panics
+///
+/// When `words` isn't SPIR-V.
+#[must_use]
+pub fn merge_aliases(words: &[u32]) -> Vec<u32> {
+    assert!(words.len() >= 5 && words[0] == 0x0723_0203, "not SPIR-V");
+    let mut decorations: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut first = HashMap::new();
+    let mut merged: HashMap<u32, u32> = HashMap::new();
+    for (_, opcode, ops) in instructions(words) {
+        match (opcode, ops) {
+            (op::DECORATE, &[target, what, ref value @ ..]) => {
+                decorations.insert((target, what), value.first().copied().unwrap_or(0));
+            }
+            (op::VARIABLE, &[pointer, id, class::UNIFORM_CONSTANT, ..]) => {
+                let of = |what| decorations.get(&(id, what)).copied();
+                let (Some(set), Some(binding)) = (of(decoration::SET), of(decoration::BINDING))
+                else {
+                    continue;
+                };
+                let access = [decoration::NON_WRITABLE, decoration::NON_READABLE].map(of);
+                let kept = *first.entry((set, binding, pointer, access)).or_insert(id);
+                if kept != id {
+                    merged.insert(id, kept);
+                }
+            }
+            _ => {}
+        }
+    }
+    if merged.is_empty() {
+        return words.to_vec();
+    }
+    let kept = |id: &mut u32| *id = merged.get(id).copied().unwrap_or(*id);
+    let mut out = words[..5].to_vec();
+    for (at, opcode, ops) in instructions(words) {
+        let from = out.len();
+        let names = match opcode {
+            op::NAME | op::DECORATE => ops.first(),
+            op::VARIABLE => ops.get(1),
+            _ => None,
+        };
+        if names.is_some_and(|id| merged.contains_key(id)) {
+            continue;
+        }
+        out.extend_from_slice(&words[at..at + 1 + ops.len()]);
+        let copied = &mut out[from + 1..];
+        match opcode {
+            op::LOAD | op::IMAGE_TEXEL_POINTER => copied[2..].iter_mut().take(1).for_each(kept),
+            op::FUNCTION_CALL => copied[3..].iter_mut().for_each(kept),
+            _ if op::CHAINS.contains(&opcode) => copied[2..].iter_mut().take(1).for_each(kept),
+            op::ENTRY_POINT => {
+                // The model, the function and the name, then the interface,
+                // which from SPIR-V 1.4 on lists these variables too.
+                let name = (ops.iter().skip(2))
+                    .position(|w| w.to_le_bytes().contains(&0))
+                    .expect("a name ends");
+                let listed = from + 1 + 2 + name + 1;
+                let interface = out.split_off(listed);
+                out.extend(interface.iter().filter(|id| !merged.contains_key(id)));
+                let count = u32::try_from(out.len() - from).expect("it only shrank");
+                out[from] = (count << 16) | u32::from(op::ENTRY_POINT);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// `words` with `constants` as the defaults of its specialization
+/// constants, `(constant_id, value)`, for a target that has none (DXIL).
+/// Ids the module lacks are skipped, as Vulkan does.
+///
+/// # Panics
+///
+/// When `words` aren't SPIR-V.
+#[must_use]
+pub fn specialize(words: &[u32], constants: &[(u32, Constant)]) -> Vec<u32> {
+    assert!(words.len() >= 5 && words[0] == 0x0723_0203, "not SPIR-V");
+    let mut out = words.to_vec();
+    // Decorations come before the constants they name.
+    let mut ids = HashMap::new();
+    for (at, opcode, ops) in instructions(words) {
+        match (opcode, ops) {
+            (op::DECORATE, &[target, decoration::SPEC_ID, id]) => {
+                ids.insert(target, id);
+            }
+            (op::SPEC_CONSTANT_TRUE | op::SPEC_CONSTANT_FALSE | op::SPEC_CONSTANT, ops)
+                if ops.len() >= 2 =>
+            {
+                let value = ids
+                    .get(&ops[1])
+                    .and_then(|id| constants.iter().find(|(c, _)| c == id));
+                let Some((_, value)) = value else { continue };
+                if opcode == op::SPEC_CONSTANT {
+                    out[at + 3] = value.bits();
+                } else {
+                    let of = if value.bits() == 0 {
+                        op::SPEC_CONSTANT_FALSE
+                    } else {
+                        op::SPEC_CONSTANT_TRUE
+                    };
+                    out[at] = (words[at] & 0xFFFF_0000) | u32::from(of);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The execution model of the one entry point in `words` (0 vertex, 4
+/// fragment, 5 compute); `None` when they aren't SPIR-V or have none.
+#[must_use]
+pub fn execution_model(words: &[u32]) -> Option<u32> {
+    if words.first() != Some(&0x0723_0203) {
+        return None;
+    }
+    instructions(words)
+        .find(|&(_, opcode, ops)| opcode == op::ENTRY_POINT && !ops.is_empty())
+        .map(|(_, _, ops)| ops[0])
+}
+
 /// The names `words` gives, by id: what [`rename`] leaves, for tests and
 /// checks.
 #[must_use]
@@ -227,6 +417,91 @@ mod tests {
         w.extend(i(op::VARIABLE, &[33, 23, class::INPUT]));
         w.extend(i(op::VARIABLE, &[34, 24, class::OUTPUT]));
         w
+    }
+
+    #[test]
+    fn push_constants_become_a_uniform() {
+        let out = push_as_uniform(&module(), 7, 3);
+        let of = |code: u16| {
+            instructions(&out)
+                .filter(|&(_, op, _)| op == code)
+                .map(|(_, _, ops)| ops.to_vec())
+                .collect::<Vec<_>>()
+        };
+        assert!(of(op::VARIABLE).contains(&vec![32, 22, class::UNIFORM]));
+        assert!(of(op::TYPE_POINTER).contains(&vec![32, class::UNIFORM, 12]));
+        let decorations = of(op::DECORATE);
+        assert!(decorations.contains(&vec![22, decoration::SET, 7]));
+        assert!(decorations.contains(&vec![22, decoration::BINDING, 3]));
+        // Nothing left to move: the same module back.
+        assert_eq!(push_as_uniform(&out, 1, 1), out);
+    }
+
+    #[test]
+    fn textures_of_one_binding_become_one() {
+        let i = |op: u16, ops: &[u32]| {
+            let mut v = vec![(u32::try_from(1 + ops.len()).unwrap() << 16) | u32::from(op)];
+            v.extend_from_slice(ops);
+            v
+        };
+        let module = |interface: &[u32], doubled: bool| {
+            let mut w = vec![0x0723_0203, 0x0001_0400, 0, 100, 0];
+            let mut entry = vec![FRAGMENT, 1, 0x6E69_616D, 0];
+            entry.extend_from_slice(interface);
+            w.extend(i(op::ENTRY_POINT, &entry));
+            // 22 is of another type, 23 of another binding.
+            for (id, binding) in [(20, 0), (21, 0), (22, 0), (23, 1)] {
+                if doubled || id != 21 {
+                    w.extend(i(op::DECORATE, &[id, decoration::SET, 0]));
+                    w.extend(i(op::DECORATE, &[id, decoration::BINDING, binding]));
+                }
+            }
+            for (id, pointer) in [(20, 30), (21, 30), (22, 31), (23, 30)] {
+                if doubled || id != 21 {
+                    w.extend(i(op::VARIABLE, &[pointer, id, class::UNIFORM_CONSTANT]));
+                }
+            }
+            let second = if doubled { 21 } else { 20 };
+            // Its number as a type and a result isn't the variable.
+            w.extend(i(op::LOAD, &[21, 40, second]));
+            w.extend(i(op::LOAD, &[10, 41, 22]));
+            w.extend(i(op::FUNCTION_CALL, &[2, 42, 5, 23, second]));
+            w
+        };
+        let one = module(&[20, 22, 23], false);
+        assert_eq!(merge_aliases(&module(&[20, 21, 22, 23], true)), one);
+        assert_eq!(merge_aliases(&one), one);
+    }
+
+    #[test]
+    fn constants_become_the_defaults() {
+        let i = |op: u16, ops: &[u32]| {
+            let mut v = vec![(u32::try_from(1 + ops.len()).unwrap() << 16) | u32::from(op)];
+            v.extend_from_slice(ops);
+            v
+        };
+        let module = |float: f32, flag: u16| {
+            let mut w = vec![0x0723_0203, 0x0001_0000, 0, 100, 0];
+            for (target, id) in [(20, 0), (21, 1), (22, 7)] {
+                w.extend(i(op::DECORATE, &[target, decoration::SPEC_ID, id]));
+            }
+            w.extend(i(op::SPEC_CONSTANT, &[10, 20, float.to_bits()]));
+            w.extend(i(flag, &[11, 21]));
+            w.extend(i(op::SPEC_CONSTANT, &[12, 22, 5]));
+            w
+        };
+        let words = module(0.1, op::SPEC_CONSTANT_FALSE);
+        let given = [
+            (0, Constant::Float(0.5)),
+            (1, Constant::Bool(true)),
+            (3, Constant::Uint(9)),
+        ];
+        // The third keeps its default; id 3 isn't there.
+        assert_eq!(
+            specialize(&words, &given),
+            module(0.5, op::SPEC_CONSTANT_TRUE)
+        );
+        assert_eq!(specialize(&words, &[]), words);
     }
 
     #[test]

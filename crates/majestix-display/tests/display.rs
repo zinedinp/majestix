@@ -3,7 +3,7 @@
 
 #![cfg(windows)]
 
-use majestix_vk::present::display::{self, Compositor, DisplayWatch, MonitorId};
+use majestix_display::{self as display, Compositor, DisplayWatch, MonitorId};
 use windows_sys::Win32::Foundation::POINT;
 use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
 

@@ -33,7 +33,10 @@ impl Shaders for Vulkan {
             Name::SampleFrag => spirv!("sample.frag"),
             Name::InstanceVert => spirv!("instance.vert"),
             Name::InstanceFrag => spirv!("instance.frag"),
+            Name::HandoffVert => spirv!("handoff.vert"),
+            Name::HandoffFrag => spirv!("handoff.frag"),
             Name::FillComp => spirv!("fill.comp"),
+            Name::LengthComp => spirv!("length.comp"),
             Name::GeneralComp => spirv!("general.comp"),
         }
     }
