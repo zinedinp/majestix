@@ -4,15 +4,16 @@ version = "0.1.0"
 authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "SPIR-V to DXIL for Direct3D backends: SPIRV-Cross and DXC at build or run time, one register rule, and what a DXIL container binds"
+description = "SPIR-V to DXIL and DXBC for Direct3D backends: SPIRV-Cross with DXC or Windows' compiler, at build or run time, and what a shader binds"
 license.workspace = true
 categories = ["graphics", "compilers"]
 repository.workspace = true
 
 [features]
 default = []
-# Through the Vulkan SDK's `spirv-cross` and `dxc`, for build scripts.
-cli = ["dep:majestix-core"]
+# Through the Vulkan SDK's `spirv-cross` and `dxc`, for build scripts;
+# shader model 5.0 through Windows' `d3dcompiler_47.dll`.
+cli = ["dep:majestix-core", "dep:windows"]
 # Through `spirv-cross-c-shared.dll` and `dxcompiler.dll`, loaded on first
 # use, for shaders that only exist at run time. Windows only.
 library = ["dep:majestix-core", "dep:windows"]
@@ -24,6 +25,7 @@ majestix-core = { workspace = true, optional = true }
 windows = { version = "0.101.0", default-features = false, optional = true, features = [
     "std",
     "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D_Dxc",
     "Win32_System_Com",
     "Win32_System_LibraryLoader",

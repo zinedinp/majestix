@@ -2,7 +2,7 @@
 //! and lists what fails and how long one takes:
 //!
 //! ```text
-//! cargo run -p majestix-hlsl --features library --example tree -- <dir> [6_8]
+//! cargo run -p majestix-hlsl --features library --example tree -- <dir> [5_0|6_8]
 //! ```
 
 #[cfg(not(windows))]
@@ -33,11 +33,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut args = std::env::args().skip(1);
-    let dir = args.next().ok_or("usage: tree <dir> [6_8]")?;
-    let model = if args.next().as_deref() == Some("6_8") {
-        Model::DRAW_PARAMETERS
-    } else {
-        Model::FLOOR
+    let dir = args.next().ok_or("usage: tree <dir> [5_0|6_8]")?;
+    let model = match args.next().as_deref() {
+        Some("5_0") => Model::FLAT,
+        Some("6_8") => Model::DRAW_PARAMETERS,
+        _ => Model::FLOOR,
     };
     let sdk = std::env::var_os("VULKAN_SDK").map(|s| Path::new(&s).join("Bin"));
     let library = Library::load(sdk.as_deref())?;
@@ -61,7 +61,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         _ => continue,
                     };
                     let one = Instant::now();
-                    let built = library.build_for(&words, stage, model);
+                    let built = if model == Model::FLAT {
+                        library.build_flat(&words, stage).map(|f| f.code)
+                    } else {
+                        library.build_for(&words, stage, model)
+                    };
                     times.lock().expect("no panic").push(one.elapsed());
                     if let Err(e) = built {
                         let said = e.to_string();

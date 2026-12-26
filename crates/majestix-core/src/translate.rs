@@ -15,6 +15,9 @@
 //! [`merge_aliases`] makes one of the textures that share a binding, which
 //! HLSL doesn't allow.
 //!
+//! [`number_bindings`] gives every resource a binding of its own, for a
+//! language without sets (HLSL below shader model 5.1).
+//!
 //! [`specialize`] writes specialization constants down, for a target that
 //! has none (DXIL).
 //!
@@ -310,6 +313,37 @@ pub fn merge_aliases(words: &[u32]) -> Vec<u32> {
     out
 }
 
+/// `words` with every resource in set 0 at a binding of its own, and what
+/// each of these was before, `(set, binding)`: for a target that numbers
+/// anew. Resources that shared a binding no longer do.
+///
+/// # Panics
+///
+/// When `words` aren't SPIR-V.
+#[must_use]
+pub fn number_bindings(words: &[u32]) -> (Vec<u32>, Vec<(u32, u32)>) {
+    assert!(words.len() >= 5 && words[0] == 0x0723_0203, "not SPIR-V");
+    let mut sets = HashMap::new();
+    for (_, opcode, ops) in instructions(words) {
+        if let (op::DECORATE, &[target, decoration::SET, set]) = (opcode, ops) {
+            sets.insert(target, set);
+        }
+    }
+    let mut out = words.to_vec();
+    let mut places = Vec::new();
+    for (at, opcode, ops) in instructions(words) {
+        match (opcode, ops) {
+            (op::DECORATE, &[_, decoration::SET, _]) => out[at + 3] = 0,
+            (op::DECORATE, &[target, decoration::BINDING, binding]) => {
+                out[at + 3] = u32::try_from(places.len()).expect("few resources");
+                places.push((sets.get(&target).copied().unwrap_or(0), binding));
+            }
+            _ => {}
+        }
+    }
+    (out, places)
+}
+
 /// `words` with `constants` as the defaults of its specialization
 /// constants, `(constant_id, value)`, for a target that has none (DXIL).
 /// Ids the module lacks are skipped, as Vulkan does.
@@ -435,6 +469,21 @@ mod tests {
         assert!(decorations.contains(&vec![22, decoration::BINDING, 3]));
         // Nothing left to move: the same module back.
         assert_eq!(push_as_uniform(&out, 1, 1), out);
+    }
+
+    #[test]
+    fn resources_get_bindings_of_their_own() {
+        let (out, places) = number_bindings(&push_as_uniform(&module(), 7, 3));
+        // In the order they are decorated, push constants before all.
+        assert_eq!(places, [(7, 3), (0, 1), (1, 2)]);
+        let decorated: Vec<_> = instructions(&out)
+            .filter(|&(_, code, ops)| code == op::DECORATE && ops[1] != decoration::LOCATION)
+            .map(|(_, _, ops)| (ops[0], ops[1], ops[2]))
+            .collect();
+        for (number, id) in (0..).zip([22, 20, 21]) {
+            assert!(decorated.contains(&(id, decoration::BINDING, number)));
+            assert!(decorated.contains(&(id, decoration::SET, 0)));
+        }
     }
 
     #[test]

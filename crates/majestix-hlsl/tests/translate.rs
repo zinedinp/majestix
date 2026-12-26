@@ -110,3 +110,43 @@ void main() {
     // What the test doesn't reach changes nothing.
     assert_eq!(never, build(&[(0, Constant::Float(0.5))]));
 }
+
+/// Shader model 5.0: the same shaders bind the same, by registers dealt
+/// out per stage.
+#[test]
+#[cfg(windows)]
+fn flat_shaders_say_where_things_are() {
+    use majestix_hlsl::flat::{Class, Flat};
+
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    for (name, stage, (written, push, bases)) in SHADERS {
+        let words = spirv(name);
+        let flat = match Tools::default().build_flat(&words, stage, dir, name) {
+            Err(Error::Missing { what, why }) => {
+                println!("no {what} ({why}): skipped");
+                return;
+            }
+            other => other.expect(name),
+        };
+        let wrote: Vec<_> = (flat.places.iter())
+            .filter(|p| p.class == Class::Write)
+            .map(|p| (p.set, p.binding))
+            .collect();
+        assert_eq!(wrote, written, "{name}");
+        assert_eq!((flat.push.is_some(), flat.bases.is_some()), (push, bases));
+        assert_eq!(Flat::open(&flat.seal()).expect("sealed"), flat);
+        if name == "sample.frag" {
+            let texture = flat.places.iter().find(|p| p.class == Class::Read);
+            let texture = texture.expect("a texture");
+            assert_eq!((texture.set, texture.binding), (0, 0));
+            assert_eq!((texture.register, texture.sampler), (0, Some(0)));
+        }
+        #[cfg(feature = "library")]
+        {
+            let sdk = std::env::var_os("VULKAN_SDK").map(|s| Path::new(&s).join("Bin"));
+            let library =
+                majestix_hlsl::library::Library::load_flat(sdk.as_deref()).expect("the SDK's DLL");
+            assert_eq!(library.build_flat(&words, stage).expect(name), flat);
+        }
+    }
+}

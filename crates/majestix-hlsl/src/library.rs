@@ -1,5 +1,6 @@
 //! With `spirv-cross-c-shared.dll` and `dxcompiler.dll`, for shaders that
-//! only exist at run time. The host ships both; nothing is linked, so a
+//! only exist at run time; for shader model 5.0 the first and Windows'
+//! `d3dcompiler_47.dll`. The host ships them; nothing is linked, so a
 //! program without them only lacks this.
 
 use std::ffi::{CStr, c_char, c_void};
@@ -17,6 +18,7 @@ use windows::Win32::System::LibraryLoader::{
 use windows::core::{HSTRING, Interface, PCSTR, PCWSTR, s};
 
 use crate::error::{Error, Result};
+use crate::flat::{self, Flat, Numbered};
 use crate::{BASES_REGISTER, Built, DXC_ARGS, Model, PUSH_SPACE, Stage, both, prepare};
 
 type Handle = *mut c_void;
@@ -50,15 +52,22 @@ mod option {
 /// place it, as the command line can.
 const BLOCK: &str = "cbuffer SPIRV_Cross_VertexInfo";
 
-/// Both libraries, loaded for the rest of the process.
+/// `DxcCreateInstance`.
+type Create = unsafe extern "system" fn(
+    *const windows::core::GUID,
+    *const windows::core::GUID,
+    *mut *mut c_void,
+) -> windows::core::HRESULT;
+
+const CROSS: &str = "spirv-cross-c-shared.dll";
+const DXC: &str = "dxcompiler.dll";
+
+/// The libraries, loaded for the rest of the process.
 #[derive(Clone, Copy)]
 pub struct Library {
     cross: Cross,
-    dxc: unsafe extern "system" fn(
-        *const windows::core::GUID,
-        *const windows::core::GUID,
-        *mut *mut c_void,
-    ) -> windows::core::HRESULT,
+    /// None when only shader model 5.0 is wanted.
+    dxc: Option<Create>,
 }
 
 impl std::fmt::Debug for Library {
@@ -118,11 +127,25 @@ impl Library {
     ///
     /// [`Error::Missing`] names the one that isn't there.
     pub fn load(dir: Option<&Path>) -> Result<Self> {
-        const CROSS: &str = "spirv-cross-c-shared.dll";
-        const DXC: &str = "dxcompiler.dll";
-        let cross = open(dir, CROSS)?;
+        let this = Self::load_flat(dir)?;
         let dxc = open(dir, DXC)?;
-        // SAFETY: the signatures of `spirv_cross_c.h` and `dxcapi.h`.
+        // SAFETY: the signature of `dxcapi.h`.
+        let dxc = unsafe { function(dxc, s!("DxcCreateInstance"), DXC) }?;
+        Ok(Self {
+            dxc: Some(dxc),
+            ..this
+        })
+    }
+
+    /// Loads what [`build_flat`](Self::build_flat) needs alone, SPIRV-Cross,
+    /// likewise.
+    ///
+    /// # Errors
+    ///
+    /// As [`load`](Self::load).
+    pub fn load_flat(dir: Option<&Path>) -> Result<Self> {
+        let cross = open(dir, CROSS)?;
+        // SAFETY: the signatures of `spirv_cross_c.h`.
         unsafe {
             Ok(Self {
                 cross: Cross {
@@ -145,7 +168,7 @@ impl Library {
                     )?,
                     compile: function(cross, s!("spvc_compiler_compile"), CROSS)?,
                 },
-                dxc: function(dxc, s!("DxcCreateInstance"), DXC)?,
+                dxc: None,
             })
         }
     }
@@ -173,7 +196,25 @@ impl Library {
         self.dxil(&hlsl, stage, model)
     }
 
+    /// `spirv` for shader model 5.0.
+    ///
+    /// # Errors
+    ///
+    /// What a compiler said.
+    pub fn build_flat(&self, spirv: &[u32], stage: Stage) -> Result<Flat> {
+        let numbered = Numbered::new(spirv);
+        let hlsl = self.cross(&numbered.words, stage, Model::FLAT)?;
+        let placed = format!("{BLOCK} : register(b{})", numbered.bases());
+        flat::build(&hlsl.replacen(BLOCK, &placed, 1), stage, &numbered)
+    }
+
     fn hlsl(&self, words: &[u32], stage: Stage, model: Model) -> Result<String> {
+        let hlsl = self.cross(words, stage, model)?;
+        let placed = format!("{BLOCK} : register(b{BASES_REGISTER}, space{PUSH_SPACE})");
+        Ok(crate::finish(&hlsl.replacen(BLOCK, &placed, 1), stage))
+    }
+
+    fn cross(&self, words: &[u32], stage: Stage, model: Model) -> Result<String> {
         let c = self.cross;
         let mut raw = null_mut();
         // SAFETY: an out pointer.
@@ -207,16 +248,19 @@ impl Library {
         }
         // SAFETY: the context's string, copied before it goes.
         let hlsl = unsafe { CStr::from_ptr(source) }.to_string_lossy();
-        let placed = format!("{BLOCK} : register(b{BASES_REGISTER}, space{PUSH_SPACE})");
-        Ok(crate::finish(&hlsl.replacen(BLOCK, &placed, 1), stage))
+        Ok(hlsl.into_owned())
     }
 
     fn dxil(&self, hlsl: &str, stage: Stage, model: Model) -> Result<Vec<u8>> {
         let failed = |e: windows::core::Error| Error::Compile(e.message());
+        let create = self.dxc.ok_or_else(|| Error::Missing {
+            what: DXC,
+            why: "it wasn't loaded".to_owned(),
+        })?;
         let mut raw = null_mut();
         // SAFETY: the class and an interface it has; the reference is ours.
         let compiler = unsafe {
-            (self.dxc)(&CLSID_DxcCompiler, &IDxcCompiler3::IID, &raw mut raw)
+            create(&CLSID_DxcCompiler, &IDxcCompiler3::IID, &raw mut raw)
                 .ok()
                 .map_err(failed)?;
             IDxcCompiler3::from_raw(raw)

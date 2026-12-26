@@ -1,0 +1,37 @@
+[package]
+name = "majestix-dx11"
+version = "0.1.0"
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "A safe Direct3D 11 call layer from feature level 11_0 up, with the majestix handle and frame rules"
+license.workspace = true
+categories = ["graphics", "rendering::graphics-api"]
+repository.workspace = true
+
+# An empty crate elsewhere.
+[target.'cfg(windows)'.dependencies]
+majestix-core.workspace = true
+majestix-dxgi.workspace = true
+majestix-hlsl.workspace = true
+numerobis = { workspace = true, features = ["directx", "vulkan"] }
+windows = { version = "0.101.0", default-features = false, features = [
+    "std",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Security",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.101.0", default-features = false, features = [
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[lints]
+workspace = true

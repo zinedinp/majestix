@@ -8,9 +8,9 @@ pub enum Error {
     Missing { what: &'static str, why: String },
     /// SPIRV-Cross refused the SPIR-V.
     Cross(String),
-    /// DXC refused the HLSL.
+    /// The HLSL compiler (DXC, or Windows' own) refused the HLSL.
     Compile(String),
-    /// Not a DXIL container, or one cut short.
+    /// Not a shader container, or one cut short.
     Container(&'static str),
 }
 
@@ -21,8 +21,8 @@ impl std::fmt::Display for Error {
         match self {
             Self::Missing { what, why } => write!(f, "{what} can't be used: {why}"),
             Self::Cross(e) => write!(f, "SPIRV-Cross: {e}"),
-            Self::Compile(e) => write!(f, "DXC: {e}"),
-            Self::Container(e) => write!(f, "DXIL container: {e}"),
+            Self::Compile(e) => write!(f, "the HLSL compiler: {e}"),
+            Self::Container(e) => write!(f, "shader container: {e}"),
         }
     }
 }

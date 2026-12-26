@@ -1,9 +1,11 @@
 //! SPIR-V for Direct3D: SPIRV-Cross turns it into HLSL, DXC that into
-//! signed DXIL. The input is always SPIR-V and the target a value
+//! signed DXIL for Direct3D 12, Windows' own compiler into DXBC for
+//! Direct3D 11 ([`flat`]). The input is always SPIR-V and the target a value
 //! ([`Model`]), so whatever makes SPIR-V (glslc, shaderc, a translator of
 //! older bytecode) can stand in front.
 //!
-//! One register rule, which `majestix-dx12`'s root signatures follow:
+//! One register rule for DXIL, which `majestix-dx12`'s root signatures
+//! follow:
 //!
 //! - Set `S`, binding `B` is register `B` of space `S`: `b` for uniform
 //!   buffers, `t` and `s` for a texture and its sampler, `t` for texel
@@ -13,6 +15,10 @@
 //! - Below shader model 6.8 the first vertex and instance of a draw are
 //!   `b1` of it ([`BASES_REGISTER`]), as `SV_VertexID` and `SV_InstanceID`
 //!   count from 0; from 6.8 on they are system values.
+//!
+//! Shader model 5.0 has no spaces, so there the registers are dealt out per
+//! stage and told with the code ([`flat::Flat`]). For both:
+//!
 //! - What a vertex shader hands on lies by its location, the position
 //!   first, so any fragment shader that may follow in Vulkan links.
 //! - `atan2(0, 0)` is what C and Vulkan's drivers have, not HLSL's.
@@ -25,6 +31,9 @@
 
 mod container;
 mod error;
+pub mod flat;
+#[cfg(any(feature = "cli", all(feature = "library", windows)))]
+mod fxc;
 #[cfg(any(feature = "cli", all(feature = "library", windows), test))]
 mod link;
 #[cfg(any(feature = "cli", all(feature = "library", windows), test))]
@@ -54,7 +63,7 @@ pub enum Stage {
     Compute,
 }
 
-/// A shader model of DXIL.
+/// A shader model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Model {
     pub major: u8,
@@ -62,6 +71,8 @@ pub struct Model {
 }
 
 impl Model {
+    /// Direct3D 11's, as DXBC ([`flat`]).
+    pub const FLAT: Self = Self { major: 5, minor: 0 };
     /// The first with DXIL: every Direct3D 12 driver that has it.
     pub const FLOOR: Self = Self { major: 6, minor: 0 };
     /// The first and last draw parameters as system values.

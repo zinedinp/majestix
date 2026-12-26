@@ -257,9 +257,82 @@ pub fn fragment(hlsl: &str) -> String {
     out
 }
 
+/// [`vertex`]'s HLSL with the integers it hands on out of FXC's sight: that
+/// makes any it knows to be small 0, constant or not (`id & 255`), as a
+/// float of their bits is denormal. Vertex indices end below 2^31, which it
+/// doesn't know: their sign, spread over all bits, is a 0 it can't see.
+pub fn unfolded(hlsl: &str) -> String {
+    const HEAD: &str = "SPIRV_Cross_Output main(";
+    const TO: &str = "    stage_output.";
+    const BITS: &str = " = asfloat(";
+    let is_bits = |line: &str| line.starts_with(TO) && line.contains(BITS);
+    if !hlsl.contains(HEAD) || !hlsl.lines().any(is_bits) {
+        return hlsl.to_owned();
+    }
+    let input = members(hlsl, "SPIRV_Cross_Input").map_or_else(Vec::new, |(_, members)| members);
+    let named = input.iter().find(|m| m.line.contains(" : SV_VertexID"));
+    let name = format!("{FILLER}_vertex");
+    let (index, parameter) = named.map_or_else(
+        || {
+            let comma = if hlsl.contains("SPIRV_Cross_Output main()") {
+                ""
+            } else {
+                ", "
+            };
+            let parameter = format!("uint {name} : SV_VertexID{comma}");
+            (name.clone(), parameter)
+        },
+        |m| (format!("stage_input.{}", m.name), String::new()),
+    );
+    let mut out = String::with_capacity(hlsl.len() + 256);
+    for line in hlsl.split_inclusive('\n') {
+        match (line.split_once(BITS), line.split_once(");")) {
+            (Some((to, _)), Some((all, end))) if is_bits(line) => {
+                let value = &all[to.len() + BITS.len()..];
+                write!(
+                    out,
+                    "{to}{BITS}asuint({value}) | asuint(asint({index}) >> 31));{end}"
+                )
+                .expect("a string takes it");
+            }
+            _ => out.push_str(line),
+        }
+    }
+    out.replacen(HEAD, &format!("{HEAD}{parameter}"), 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn integers_are_not_folded() {
+        let hlsl = "SPIRV_Cross_Output main()
+{
+    stage_output.id = asfloat(uint4(id, 0, 0, 0));
+    stage_output.uv = float4(uv, 0, 0);
+}
+";
+        let expected = "SPIRV_Cross_Output main(uint majestix_unused_vertex : SV_VertexID)
+{
+    stage_output.id = asfloat(asuint(uint4(id, 0, 0, 0)) | asuint(asint(majestix_unused_vertex) >> 31));
+    stage_output.uv = float4(uv, 0, 0);
+}
+";
+        assert_eq!(unfolded(hlsl), expected);
+        let input = "struct SPIRV_Cross_Input
+{
+    uint gl_VertexIndex : SV_VertexID;
+};
+SPIRV_Cross_Output main(SPIRV_Cross_Input stage_input)
+    stage_output.id = asfloat(int4(id));
+";
+        let expected = "    stage_output.id = \
+            asfloat(asuint(int4(id)) | asuint(asint(stage_input.gl_VertexIndex) >> 31));";
+        assert!(unfolded(input).contains(expected));
+        let other = "SPIRV_Cross_Output main()\n    stage_output.uv = float4(uv, 0, 0);\n";
+        assert_eq!(unfolded(other), other);
+    }
 
     #[test]
     fn outputs_fill_a_register_each() {

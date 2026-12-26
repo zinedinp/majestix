@@ -703,6 +703,7 @@ dependencies = [
  "glutin",
  "glutin-winit",
  "majestix-core",
+ "majestix-dx11",
  "majestix-dx12",
  "majestix-gl",
  "majestix-vk",
@@ -728,6 +729,17 @@ dependencies = [
  "wayland-protocols",
  "windows",
  "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "majestix-dx11"
+version = "0.1.0"
+dependencies = [
+ "majestix-core",
+ "majestix-dxgi",
+ "majestix-hlsl",
+ "numerobis",
+ "windows",
 ]
 
 [[package]]

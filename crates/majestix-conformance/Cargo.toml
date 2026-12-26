@@ -11,9 +11,10 @@ publish = false
 
 # One test binary per backend, each built with its backend only.
 [features]
-default = ["vulkan", "opengl", "directx12"]
+default = ["vulkan", "opengl", "directx11", "directx12"]
 vulkan = ["dep:majestix-vk"]
 # Windows only; nothing elsewhere.
+directx11 = ["dep:majestix-dx11"]
 directx12 = ["dep:majestix-dx12"]
 opengl = ["dep:majestix-gl", "dep:glutin", "dep:glutin-winit", "dep:raw-window-handle", "dep:winit"]
 
@@ -23,6 +24,7 @@ majestix-core.workspace = true
 numerobis = { workspace = true }
 majestix-vk = { path = "../majestix-vk", optional = true }
 majestix-gl = { path = "../majestix-gl", optional = true }
+majestix-dx11 = { path = "../majestix-dx11", optional = true }
 majestix-dx12 = { path = "../majestix-dx12", optional = true }
 # The GL context (majestix-gl's test harness, included).
 glutin = { version = "0.32.3", optional = true }
@@ -34,6 +36,11 @@ winit = { version = "0.30.13", optional = true }
 name = "vulkan"
 harness = false
 required-features = ["vulkan"]
+
+[[test]]
+name = "directx11"
+harness = false
+required-features = ["directx11"]
 
 [[test]]
 name = "directx12"

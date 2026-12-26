@@ -2,8 +2,8 @@
 with glslc (Vulkan 1.0) into `vulkan/`, and from it GLSL with SPIRV-Cross
 into `opengl/`, the way a host feeds majestix-gl (push constants as the
 `_push` uniform block, no `layout(binding)`; graphics stages as GLSL 330,
-compute as 430) and DXIL with majestix-hlsl's `dxil` example into
-`directx12/`.
+compute as 430) and DXIL and DXBC with majestix-hlsl's `dxil` example into
+`directx12/` and `directx11/`.
 
 Run from anywhere with the Vulkan SDK's tools on PATH or under VULKAN_SDK:
     python regen.py
@@ -53,7 +53,8 @@ def main():
     # Extra arguments go to cargo (`--profile ...`).
     subprocess.run(["cargo", "run", "-p", "majestix-hlsl", "--features", "cli",
                     *sys.argv[1:], "--example", "dxil", "--",
-                    os.path.join(HERE, "vulkan"), os.path.join(HERE, "directx12")],
+                    os.path.join(HERE, "vulkan"), os.path.join(HERE, "directx12"),
+                    os.path.join(HERE, "directx11")],
                    check=True, cwd=HERE)
 
 
