@@ -1,7 +1,7 @@
 //! Scaled copies and mips, drawn: Direct3D 11 has no command for the first,
 //! and one for the second that leaves out formats and views.
 
-use majestix_core::desc::{Class, Dimension, Filter, Region};
+use majestix_core::desc::{Class, Dimension, Filter, Region, TextureUsage};
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D11::*;
 
@@ -133,7 +133,11 @@ impl Recording<'_> {
         self.own();
         let s = self.s;
         let blits = s.blits()?;
-        let source = s.read_part(src, from.mip, from.layer)?;
+        let source = if src.data().read.is_none() && src.usage.contains(TextureUsage::COPY_SRC) {
+            s.read_copy(src)?
+        } else {
+            s.read_part(src, from.mip, from.layer)?
+        };
         let target = s.color_part(dst, (to.mip, Some(to.layer)))?;
         let size = src.extent.mip(from.mip);
         let constants = [

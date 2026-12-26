@@ -733,7 +733,7 @@ dependencies = [
 
 [[package]]
 name = "majestix-dx11"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "majestix-core",
  "majestix-dxgi",
@@ -776,7 +776,7 @@ dependencies = [
 
 [[package]]
 name = "majestix-hlsl"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "majestix-core",
  "windows",

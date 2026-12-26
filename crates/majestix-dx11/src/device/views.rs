@@ -380,6 +380,18 @@ impl Shared {
         Ok(())
     }
 
+    /// A copy of `t` as it is now, to read: shaders can't sample a swap
+    /// chain's buffer.
+    pub fn read_copy(&self, t: &Texture) -> Result<ID3D11ShaderResourceView> {
+        self.make_twin(t)?;
+        let data = t.data();
+        let twin = data.twin.borrow();
+        let twin = twin.as_ref().ok_or(Error::OutOfMemory)?;
+        // SAFETY: live textures of the same format and size.
+        unsafe { self.context.CopyResource(&twin.raw, &data.raw) };
+        Ok(twin.read.clone())
+    }
+
     /// Files a swap chain's buffer as a texture; it goes as it is retired.
     pub fn adopt_texture(
         &self,

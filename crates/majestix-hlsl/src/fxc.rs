@@ -24,9 +24,12 @@ pub fn compile(hlsl: &str, stage: Stage) -> Result<(Vec<u8>, Vec<Used>)> {
     let flags = system::OPTIMIZE | system::IEEE_STRICT;
     let made = compiler.compile(hlsl, stage, flags).or_else(|first| {
         // Flattening branches makes it fail on some that write.
-        compiler
-            .compile(hlsl, stage, flags | system::KEEP_BRANCHES)
-            .map_err(|_| first)
+        let kept = compiler.compile(hlsl, stage, flags | system::KEEP_BRANCHES);
+        let looped = |_| {
+            let hlsl = crate::loops::first_mips(hlsl).ok_or(first)?;
+            compiler.compile(&hlsl, stage, flags)
+        };
+        kept.or_else(looped)
     })?;
     let used = registers(&made)?;
     Ok((compiler.strip(&made)?, used))

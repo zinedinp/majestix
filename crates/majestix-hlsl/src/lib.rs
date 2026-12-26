@@ -21,6 +21,8 @@
 //!
 //! - What a vertex shader hands on lies by its location, the position
 //!   first, so any fragment shader that may follow in Vulkan links.
+//! - Where Windows' compiler gives up on a shader, textures its loops read
+//!   are read at their first mip.
 //! - `atan2(0, 0)` is what C and Vulkan's drivers have, not HLSL's.
 //! - Clip space `y` is negated at the end of a vertex shader, so images lie
 //!   as Vulkan lays them out.
@@ -36,6 +38,8 @@ pub mod flat;
 mod fxc;
 #[cfg(any(feature = "cli", all(feature = "library", windows), test))]
 mod link;
+#[cfg(any(all(any(feature = "cli", feature = "library"), windows), test))]
+mod loops;
 #[cfg(any(feature = "cli", all(feature = "library", windows), test))]
 mod math;
 

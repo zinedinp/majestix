@@ -7,11 +7,15 @@ mod common;
 
 use majestix_core::backend::{
     Acquired as _, Barrier, Device as _, Frame as _, Frames as _, Mapped as _, Pacing,
-    Presenter as _, Recording as _,
+    Presenter as _, Recording as _, Texture as _,
 };
-use majestix_core::desc::{Access, BufferUsage, ClearValue, Extent, Region};
+use majestix_core::desc::{
+    Access, BufferUsage, ClearValue, Extent, Filter, Region, TextureDesc, TextureUsage,
+};
 use majestix_dx11::numerobis::present::{Encoding, Output};
-use majestix_dx11::{Adapter, Device, Factory, Frames, Options, Presenter, Window};
+use majestix_dx11::{
+    Adapter, Device, Factory, Frames, Options, Presenter, Recording, Texture, Window,
+};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW,
@@ -49,6 +53,29 @@ impl Drop for Hidden {
         // SAFETY: this thread's window, whose presenter is gone.
         let _ = unsafe { DestroyWindow(self.0) };
     }
+}
+
+/// `texture`, scaled to half its size and ready to copy.
+fn halved(device: &Device, rec: &mut Recording<'_>, texture: Texture) -> Texture {
+    let size = texture.extent();
+    let half = Extent::new(size.width / 2, size.height / 2);
+    let small = device
+        .create_texture(&TextureDesc::d2(
+            texture.format(),
+            half.width,
+            half.height,
+            TextureUsage::COPY_DST | TextureUsage::COPY_SRC,
+        ))
+        .expect("a texture");
+    rec.barrier(&[Barrier::texture(small, Access::NONE, Access::COPY_WRITE)]);
+    let (from, to) = (Region::whole(size), Region::whole(half));
+    rec.blit_texture(texture, from, small, to, Filter::Linear);
+    rec.barrier(&[Barrier::texture(
+        small,
+        Access::COPY_WRITE,
+        Access::COPY_READ,
+    )]);
+    small
 }
 
 fn show(factory: &Factory, adapter: &Adapter, options: &Options, encoding: Encoding) {
@@ -119,7 +146,10 @@ fn show(factory: &Factory, adapter: &Adapter, options: &Options, encoding: Encod
             y: 5,
             ..Region::whole(Extent::new(8, 8))
         };
-        rec.copy_texture_to_buffer(texture, part, readback.buffer(), readback.offset(slot));
+        // Every other frame scaled first, as a blurred menu reads it.
+        let small = (n % 2 == 0).then(|| halved(&device, &mut rec, texture));
+        let read = small.unwrap_or(texture);
+        rec.copy_texture_to_buffer(read, part, readback.buffer(), readback.offset(slot));
         rec.barrier(&[
             Barrier::texture(texture, Access::COPY_READ, Access::PRESENT),
             Barrier::buffer(readback.buffer(), Access::COPY_WRITE, Access::HOST_READ),
@@ -128,6 +158,9 @@ fn show(factory: &Factory, adapter: &Adapter, options: &Options, encoding: Encod
         presenter
             .present(frame, recorded, image)
             .expect("presented");
+        if let Some(small) = small {
+            device.retire_texture(small);
+        }
     }
     drop(presenter);
     drop(readback);
